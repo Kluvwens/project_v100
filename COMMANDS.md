@@ -25,6 +25,30 @@ On 2026-11-07 the network had moved to 192.168.1.x: the box was at **192.168.1.1
 
 Before shutting down while friends are using the bot: run `/pause` in Discord, and wait until `/queue` says nothing is running. Waiting jobs come back after the restart; a running job would be lost.
 
+## Backup and history (since 2026-11-09)
+
+| What | Command (on the PC) |
+|---|---|
+| Copy the server's small state here (`server-backup\<date>\`, ~10 MB, 20 s) | `powershell -ExecutionPolicy Bypass -File E:\desktop\ClaudeProjects\project_v100\setup\backup-server.ps1` |
+| What changed in this folder since the last commit | `git -C E:\desktop\ClaudeProjects\project_v100 status` (and `diff`) |
+| Save the current state | `git -C E:\desktop\ClaudeProjects\project_v100 add -A`, then `git -C E:\desktop\ClaudeProjects\project_v100 commit -m "what changed"` |
+
+The backup takes the bot's config, job log and old code backups, the temperature log, ComfyUI's settings and sidebar workflows, the custom nodes, the built attention kernel, every script in the server's home folder, the systemd units and version lists. It leaves out models, venvs, outputs and the Discord token (make a new token in the Discord developer portal if the disk dies). It also refreshes `setup/server-versions/` (pip freeze of both venvs, ComfyUI commit, driver, installed model files), which is in git. Old `server-backup\` folders can be deleted by hand; run it after any day of changes on the server.
+
+Git ignores `outputs/`, `server-backup/` and model files. It lives on the same disk as the folder, so it's history, not a second copy.
+
+## Upgrades (manual since 2026-11-09)
+
+Automatic upgrades are off once `sudo bash ~/upgrades-off-remove-ollama.sh` has been run on the server (it also removes Ollama). An NVIDIA library upgraded under a running system breaks every new GPU process until a reboot, and the box now stays up for days.
+
+| What | Command |
+|---|---|
+| What is waiting | `ssh alara@v100.local "apt list --upgradable 2>/dev/null"` |
+| Upgrade and reboot (run `/pause` first and let the queue empty) | `ssh -t alara@v100.local "sudo apt update && sudo apt full-upgrade && sudo reboot"` |
+| Check the GPU afterwards | the health check below |
+
+**ComfyUI's Python packages:** pip in `~/ComfyUI/venv` is pinned to torch 2.14.1+cu126 (`venv/pip.conf` → `venv/v100-constraints.txt`, source `setup/v100-constraints.txt`). Newer CUDA builds don't run on the V100, so pip refuses to replace torch. To move to a newer cu126 build on purpose, follow the note at the top of that file.
+
 ## Wi-Fi watchdog
 
 The USB Wi-Fi adapter's firmware can lock up during long uploads (it did on 2026-10-30, after ~24 min at full speed). Since then `wifi-watchdog` pings the router every 30 s and, after ~2 min without an answer, resets the adapter the same way unplugging it does. If it still doesn't come back, unplug and replug the adapter.
@@ -92,6 +116,8 @@ After any update, check that the ComfyUI log shows `[v100_fp16] MiniMax H3: fp32
 | Restart as soon as nothing is running (no sudo) | `ssh alara@v100.local "setsid nohup ~/restart-bot-when-idle.sh > ~/restart-bot-when-idle.log 2>&1 < /dev/null &"` |
 | Settings (limits, admins, default model) | `ssh -t alara@v100.local "nano ~/discord-bot/config.toml"`, then restart it |
 | Last 10 jobs | `ssh alara@v100.local "tail -10 ~/discord-bot/jobs.jsonl"` |
+| Jobs that failed or couldn't be posted | `ssh alara@v100.local "grep -E '\"outcome\": \"(failed\|undelivered)\"' ~/discord-bot/jobs.jsonl \| tail"` |
+| Test the network-drop handling (no Discord, no GPU) | `ssh alara@v100.local "rm -rf ~/bot-test; mkdir ~/bot-test && cp ~/discord-bot/{bot,graphs,comfy,media,test-network}.py ~/discord-bot/config.toml ~/bot-test/ && cd ~/bot-test && ~/discord-bot/venv/bin/python test-network.py; rm -rf ~/bot-test"` |
 
 In Discord: `/pause` and `/resume` (owner only). `/character_adapter` (owner only) switches `/imagine character` between SnapRef (default) and the old Ref Adapter. `/queue` shows what's waiting, and `/cancel 12` cancels job #12. React with 🗑️ to a result to delete it.
 

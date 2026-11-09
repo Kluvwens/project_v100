@@ -42,6 +42,13 @@ STATE = os.path.join(HERE, "state.json")      # the queue and the running job, s
 PENDING = os.path.join(HERE, "pending")       # /video attachments of saved jobs not yet sent to ComfyUI
 NO_PINGS = discord.AllowedMentions.none()
 TIMEOUTS = {"image": 15 * 60, "video": {5: 25 * 60, 10: 45 * 60}}
+# What a Discord call raises when the network is down. discord.py only wraps HTTP replies in HTTPException; a Wi-Fi
+# or DNS drop comes out as a plain aiohttp/OS error (2026-10-31, job #163: one raised out of a status edit, the bot
+# reported it as "lost the connection to the image server" and dropped a job ComfyUI was still rendering).
+NET_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, OSError)
+# seconds between tries of a Discord call that matters (a result, a failure notice). The Wi-Fi drops here last
+# 1-4 min (the watchdog resets the adapter after ~2), so this covers ~5 min
+RETRY_DELAYS = (5, 15, 30, 60, 90, 120)
 
 # node id in the graphs -> what the status message says while it runs
 PHASES = {"unet": "loading model", "clip": "loading text encoder", "vae": "loading VAE", "avae": "loading VAE",
@@ -280,7 +287,29 @@ def queue_text(job):
     return f"⏳ **#{job.id}** {job.user.mention} · {safe(clip(job.params['prompt'], 120))}\n-# {describe(job)} · queued, {when}"
 
 
+async def discord_call(what, call, delays=None):
+    """await call() (a function that starts one Discord request), trying again while the network is down or Discord
+    has a server error. -> (result, None), or (None, why) once it gives up. Never raises for a network or Discord
+    error, so a drop can't take the job or the worker with it. A request Discord refuses (4xx) isn't retried."""
+    delays = RETRY_DELAYS if delays is None else delays
+    for i in range(len(delays) + 1):
+        try:
+            return await call(), None
+        except discord.HTTPException as e:
+            if e.status < 500 and e.status != 429:
+                return None, f"Discord refused it ({e.status}: {e.text or e})"
+            error = e
+        except NET_ERRORS as e:
+            error = e
+        if i < len(delays):
+            log.warning("couldn't %s (%s: %s); trying again in %d s", what, type(error).__name__, error, delays[i])
+            await asyncio.sleep(delays[i])
+    log.error("gave up trying to %s (%s: %s)", what, type(error).__name__, error)
+    return None, f"{type(error).__name__}: {error}"
+
+
 async def set_status(job, text, force=False):
+    """Update the job's status message. Cosmetic: it never raises, whatever Discord or the network does."""
     if text == job.status_text or not job.status:
         return
     now = time.monotonic()
@@ -288,9 +317,12 @@ async def set_status(job, text, force=False):
         return  # Discord rate-limits edits; the next update brings it up to date
     job.status_text, job.last_edit = text, now
     try:
-        await job.status.edit(content=text, allowed_mentions=NO_PINGS)
-    except discord.HTTPException:
-        pass
+        # bounded: this runs inside ComfyUI's progress loop, and with the network down a try can hang on DNS
+        await asyncio.wait_for(job.status.edit(content=text, allowed_mentions=NO_PINGS), 10)
+    except (discord.HTTPException, *NET_ERRORS) as e:
+        log.debug("status edit of #%s failed: %s", job.id, e)
+        job.status_text = ""       # it isn't showing, so let a later update through,
+        job.last_edit = now + 27   # but not for 30 s: don't stall the progress loop on every step
 
 
 async def refresh_queue():
@@ -330,7 +362,8 @@ async def submit(interaction, kind, params, uploads=(), ack=""):
     job.status_text = queue_text(job)
     try:
         job.status = await interaction.channel.send(job.status_text, allowed_mentions=NO_PINGS)
-    except discord.HTTPException:
+    except (discord.HTTPException, *NET_ERRORS):
+        # the job is already in the queue: a network error here must still reach save_state() and wake.set()
         log.warning("couldn't post a status message in channel %s", getattr(interaction.channel, "id", None))
     save_state()
     wake.set()
@@ -472,14 +505,14 @@ def shrink(data, limit):
 
 async def deliver(job, files, note):
     seconds = time.time() - job.started
-    attachments, too_big = [], []
+    ready, too_big = [], []  # ready: (file name, bytes) to attach
     for name, data in files:
         if len(data) > job.filesize_limit and job.kind == "image":
             data, name = shrink(data, job.filesize_limit), os.path.splitext(name)[0] + ".jpg"
         if len(data) > job.filesize_limit:
             too_big.append(f"{name} ({len(data) / 2 ** 20:.1f} MB)")
             continue
-        attachments.append(discord.File(io.BytesIO(data), filename=os.path.basename(name)))
+        ready.append((os.path.basename(name), data))
     head = f"{job.user.mention} · "
     tail = f"\n-# {describe(job)} · {seconds:.0f} s · #{job.id}"
     if note:
@@ -492,33 +525,39 @@ async def deliver(job, files, note):
     if len(prompt) > room:
         prompt = prompt[:room - 1].rstrip("\\") + "…"
     text = head + prompt + tail
-    try:
-        await job.channel.send(text, files=attachments, view=result_view(job),
-                               allowed_mentions=discord.AllowedMentions(users=[job.user]))
-    except discord.HTTPException as e:
-        log.error("couldn't post result of #%s: %s", job.id, e)
+    pings = discord.AllowedMentions(users=[job.user])
+
+    def post():
+        # new File objects on every try: discord.py closes them when a send fails
+        return job.channel.send(text, files=[discord.File(io.BytesIO(d), filename=n) for n, d in ready],
+                                view=result_view(job), allowed_mentions=pings)
+
+    # the picture or clip is finished and on disk, so a Wi-Fi drop right now mustn't lose it: keep trying
+    posted, error = await discord_call(f"post the result of #{job.id}", post)
+    if posted is None:
+        log.error("couldn't post the result of #%s: %s", job.id, error)
+        kept = ", ".join(n for n, _ in ready) or "the output"
+        await discord_call(f"tell the user #{job.id} wasn't posted", lambda: job.channel.send(
+            f"⚠️ {job.user.mention} · #{job.id} finished, but I couldn't post it ({safe(clip(error, 300))}). "
+            f"It's kept on the server as {safe(kept)}.", allowed_mentions=pings), delays=(5, 15))
     await delete_status(job)
-    log_job(job, "done", seconds)
+    log_job(job, "done" if posted is not None else "undelivered", seconds, None if posted is not None else error)
 
 
 async def delete_status(job):
     if job.status:
-        try:
-            await job.status.delete()
-        except discord.HTTPException:
-            pass
+        await discord_call(f"delete the status message of #{job.id}", job.status.delete, delays=(5, 20))
         job.status = None
 
 
 async def fail(job, reason):
     log.warning("job #%s failed: %s", job.id, reason)
-    await delete_status(job)
-    try:
-        await job.channel.send(f"❌ {job.user.mention} · #{job.id} failed: {safe(clip(reason, 1500))}",
-                               allowed_mentions=discord.AllowedMentions(users=[job.user]))
-    except discord.HTTPException:
-        pass
+    # log first: telling Discord can fail too, and the failure used to go unrecorded then (job #163)
     log_job(job, "failed", time.time() - job.started if job.started else None, reason)
+    await discord_call(f"post the failure of #{job.id}", lambda: job.channel.send(
+        f"❌ {job.user.mention} · #{job.id} failed: {safe(clip(reason, 1500))}",
+        allowed_mentions=discord.AllowedMentions(users=[job.user])), delays=(5, 15, 30))
+    await delete_status(job)
 
 
 async def cancelled(job):
@@ -529,25 +568,40 @@ async def cancelled(job):
 async def worker():
     global current
     while True:
-        while not queue or paused:
-            wake.clear()
-            await wake.wait()
-        current = queue.pop(0)
-        save_state()
-        await refresh_queue()
+        # nothing in here may end the loop (2026-10-31: a Wi-Fi DNS drop raised out of it and killed the worker
+        # silently; the bot stayed online but ran nothing). worker_done() is the backstop if something still does.
         try:
+            while not queue or paused:
+                wake.clear()
+                await wake.wait()
+            current = queue.pop(0)
+            save_state()
+            await refresh_queue()
             await run_job(current)
         except Exception:
-            log.exception("job #%s crashed", current.id)
-            # reporting can fail too (2026-10-31: a Wi-Fi DNS drop raised out of here and killed this worker
-            # silently; the bot stayed online but ran nothing), so never let it end the loop
-            try:
-                await fail(current, "something went wrong in the bot")
-            except Exception:
-                log.exception("couldn't report the crash of #%s", current.id)
+            log.exception("job #%s crashed", current.id if current else "?")
+            if current:
+                try:
+                    await fail(current, "something went wrong in the bot")
+                except Exception:
+                    log.exception("couldn't report the crash of #%s", current.id)
+            else:
+                await asyncio.sleep(5)  # failed before taking a job: don't spin
         finally:
             current = None
-            save_state()
+            try:
+                save_state()
+            except Exception:
+                log.exception("couldn't save the queue")
+
+
+def worker_done(task):
+    """The worker only returns if something got past its own error handling. A bot that is online but runs nothing
+    is worse than a restart, so exit: systemd starts the bot again (Restart=on-failure) and the queue is restored."""
+    if task.cancelled():
+        return  # normal shutdown
+    log.critical("the worker stopped (%r); exiting so the service restarts", task.exception())
+    os._exit(1)
 
 
 # --- Discord ----------------------------------------------------------------------------------------------------
@@ -698,7 +752,8 @@ class Bot(discord.Client):
             await self.tree.sync()
         else:
             await self.tree.sync()
-        asyncio.create_task(worker())
+        self.worker_task = asyncio.create_task(worker())  # kept: asyncio only holds a weak reference to tasks
+        self.worker_task.add_done_callback(worker_done)
 
     async def sync_guild(self, gid):
         """Register the slash commands in one server. Fails until the bot has been invited there."""

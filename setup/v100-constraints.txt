@@ -1,0 +1,14 @@
+# pip constraints for the ComfyUI venv on the V100 (installed as ~/ComfyUI/venv/v100-constraints.txt, switched on by
+# ~/ComfyUI/venv/pip.conf, so every pip run in that venv obeys it).
+#
+# The Tesla V100 is sm_70. PyTorch builds for CUDA 12.8 and newer (cu128+) dropped sm_70, so torch has to stay on the
+# cu126 builds. Without this file a routine "pip install -r requirements.txt" after a ComfyUI update can replace
+# torch with a build that no longer runs on this card.
+#
+# With it, pip refuses instead ("no matching distribution" or a conflict). To move to a newer cu126 build on
+# purpose: edit the three lines below and install with
+#   ~/ComfyUI/venv/bin/pip install --index-url https://download.pytorch.org/whl/cu126 torch torchvision torchaudio
+# then check ~/gpu-check.py and one H3 job (COMMANDS.md, "After any update").
+torch==2.14.1+cu126
+torchvision==0.29.1+cu126
+torchaudio==2.11.0+cu126

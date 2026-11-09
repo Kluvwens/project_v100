@@ -59,6 +59,12 @@ This bot lets friends on Discord generate images and videos with ComfyUI on the 
   - A job that ComfyUI already had keeps running there. The bot reconnects with the job's websocket ID, so progress shows again, and it posts the result when the job is done.
   - If ComfyUI lost the job (it restarted too), the job fails with a message.
 - **Jobs deleted in ComfyUI.** If a bot job is deleted from ComfyUI's queue before it runs (web UI, or `/cancel` while it waits behind your own web-UI jobs), the bot notices within 15 s and marks it cancelled instead of waiting for the timeout.
+- **Network drops (since 2026-11-09).** The Wi-Fi goes down for a few minutes now and then. A job keeps rendering through that, because ComfyUI is on the same machine:
+  - Status updates that can't reach Discord are skipped (after a failed one the bot waits 30 s before the next).
+  - A finished result is posted again after 5, 15, 30, 60, 90 and 120 s until it goes through (`RETRY_DELAYS` in `bot.py`, ~5 min in all). If it never does, or Discord refuses the upload, the job is logged as `undelivered` in `jobs.jsonl` with the reason, the file stays in `~/ComfyUI/output/discord/`, and the bot says so in the channel if it can.
+  - Failures are written to `jobs.jsonl` before the bot tries to tell Discord.
+  - If the worker that runs jobs ever stops, the bot exits so systemd restarts it, and the queue is restored.
+  - Before this, a DNS failure during a status update dropped the running job (#163 on 2026-10-31) and left no log record. Test without Discord or the GPU: `test-network.py` (run it in a copy of the folder; see its first lines).
 - **Boot.** The bot waits up to 3 minutes for DNS before logging in, since Wi-Fi can come up after the service starts.
   - Job numbers keep counting across restarts.
 
