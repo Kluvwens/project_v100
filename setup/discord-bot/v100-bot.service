@@ -1,0 +1,16 @@
+[Unit]
+Description=V100 Discord bot (ComfyUI images and video)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=alara
+WorkingDirectory=/home/alara/discord-bot
+ExecStart=/home/alara/discord-bot/venv/bin/python bot.py
+Restart=on-failure
+RestartSec=15
+# The bot starts ComfyUI in tmux when it's down; only stop the bot itself so ComfyUI keeps running.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

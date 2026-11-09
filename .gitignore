@@ -1,0 +1,12 @@
+# test results and comparison pages (1.2 GB of images and clips)
+outputs/
+# copies pulled from the server by setup/backup-server.ps1 (dated folders; setup/server-versions/ is the tracked part)
+server-backup/
+# model files
+*.safetensors
+*.gguf
+*.ckpt
+# never commit the Discord token, even if a copy lands here
+token.txt
+__pycache__/
+*.pyc

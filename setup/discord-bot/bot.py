@@ -1,0 +1,1189 @@
+# Discord bot for the V100 ComfyUI box. /imagine and /video share one queue, so only one job uses the GPU at a time.
+# Setup, config and commands: README.md in this folder.
+import asyncio
+import datetime
+import io
+import json
+import logging
+import mimetypes
+import os
+import random
+import re
+import socket
+import time
+import tomllib
+import zoneinfo
+from dataclasses import dataclass, field
+
+import aiohttp
+import discord
+from discord import app_commands
+from PIL import Image
+
+import graphs
+import media
+from comfy import Comfy, ComfyError, Interrupted
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+log = logging.getLogger("v100bot")
+
+with open(os.path.join(HERE, "config.toml"), "rb") as _f:
+    CFG = tomllib.load(_f)
+LIMITS = CFG.get("limits", {})
+TZ = zoneinfo.ZoneInfo(LIMITS["timezone"]) if LIMITS.get("timezone") else None  # None = the server's
+DEFAULTS = CFG.get("defaults", {})
+COMFY_CFG = CFG.get("comfy", {})
+GUILD_IDS = set(CFG.get("guild_ids", []))
+ADMIN_IDS = set(CFG.get("admin_ids", []))
+BLOCKED = re.compile(r"\b(" + "|".join(re.escape(w) for w in CFG.get("blocked_words", [])) + r")\b", re.I) \
+    if CFG.get("blocked_words") else None
+JOB_LOG = os.path.join(HERE, "jobs.jsonl")
+STATE = os.path.join(HERE, "state.json")      # the queue and the running job, so a restart picks them up again
+PENDING = os.path.join(HERE, "pending")       # /video attachments of saved jobs not yet sent to ComfyUI
+NO_PINGS = discord.AllowedMentions.none()
+TIMEOUTS = {"image": 15 * 60, "video": {5: 25 * 60, 10: 45 * 60}}
+
+# node id in the graphs -> what the status message says while it runs
+PHASES = {"unet": "loading model", "clip": "loading text encoder", "vae": "loading VAE", "avae": "loading VAE",
+          "lora": "loading LoRA", "pos": "reading prompt", "neg": "reading prompt", "cond": "reading prompt",
+          "first": "reading start image", "first_fit": "reading start image", "last": "reading end image",
+          "last_fit": "reading end image", **{f"img{i}": "reading pictures" for i in range(1, 7)},
+          "sampler": "drawing",
+          "sample": "generating", "upscale": "upscaling", "sampler_hr": "hi-res pass", "decode": "decoding",
+          "adecode": "decoding audio", "video": "encoding video", "save": "saving"}
+
+
+@dataclass
+class Job:
+    id: int
+    user: discord.abc.User
+    channel: discord.abc.Messageable
+    kind: str                  # "image" or "video"
+    params: dict               # what was asked for; reused by the Again button and written to the log
+    filesize_limit: int
+    # (params key, filename, bytes) of /video attachments not yet sent to ComfyUI; the key is first_frame,
+    # last_frame, ref<i> (file of params["refs"][i]) or sound<i> (its soundtrack)
+    uploads: list = field(default_factory=list)
+    status: discord.Message | discord.PartialMessage | None = None
+    status_text: str = ""
+    prompt_id: str | None = None
+    client_id: str | None = None  # ComfyUI websocket id the job was queued with
+    cancelled: bool = False
+    started: float | None = None  # time.time(), so it survives a restart
+    phase: str = "starting"
+    last_edit: float = 0.0
+    created: float = field(default_factory=time.time)
+
+
+queue: list[Job] = []
+current: Job | None = None
+paused = False
+char_adapter = graphs.CHARACTER_ADAPTER  # /character_adapter (owner), saved in state.json
+wake = asyncio.Event()
+next_id = 1
+comfy = Comfy(COMFY_CFG.get("url", "http://127.0.0.1:8188"))
+
+
+def is_admin(user):
+    return user.id in ADMIN_IDS or getattr(getattr(user, "guild_permissions", None), "administrator", False)
+
+
+def models_for(channel):
+    """The /imagine models offered in a channel: the server list, plus the DM-only ones in DMs (owner only)."""
+    return graphs.ALL_MODELS if getattr(channel, "type", None) == discord.ChannelType.private else graphs.MODELS
+
+
+def clip(text, n):
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def safe(text):
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(text))
+
+
+def describe(job):
+    p = job.params
+    if job.kind == "image":
+        label, family, _ = graphs.ALL_MODELS[p["model"]]
+        il = graphs.IMAGE_LORAS.get(p.get("lora"))
+        lora = f" + {il[0].split(' (')[0]}" if il and family == il[3] else ""
+        if p.get("refs"):
+            n = len(p["refs"])
+            shape = f" · {p['shape']}" if p.get("shape") else ""
+            return (f"{label.split(' (')[0]}{lora} · edit of {n} picture{'s' if n > 1 else ''}{shape} · {p['quality']} · "
+                    f"seed {p['seed']}")
+        rating = f" · {p['rating']}" if family == "anima" and p.get("rating") else ""
+        char = " · with character picture" if family == "anima" and (
+            p.get("character") or any(k == "character" for k, _, _ in job.uploads)) else ""
+        return f"{label}{lora} · {p['quality']} · {p['shape']}{rating}{char} · seed {p['seed']}"
+    has = {k for k, _, _ in job.uploads} | {k for k in ("first_frame", "last_frame") if p.get(k)}
+    frames = " and ".join(n for k, n in (("first_frame", "start"), ("last_frame", "end")) if k in has)
+    extra = f" · from {frames} image" if frames else ""
+    if p.get("refs"):
+        kinds = [r["kind"] for r in p["refs"]]
+        extra = " · refs: " + ", ".join(f"{kinds.count(k)} {k}{'s' if kinds.count(k) > 1 else ''}"
+                                         for k in ("image", "video", "audio") if k in kinds)
+    lora = f" + {graphs.VIDEO_LORAS[p['lora']][0].split(' (')[0]}" if p.get("lora") in graphs.VIDEO_LORAS else ""
+    return f"Pika H3 Flex{lora} video · {p['seconds']} s · {p['shape']}{extra} · seed {p['seed']}"
+
+
+def log_job(job, outcome, seconds=None, reason=None):
+    global last_image_model
+    rec = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "job": job.id, "user_id": job.user.id,
+           "user": str(job.user), "channel_id": getattr(job.channel, "id", None), "kind": job.kind,
+           "params": job.params, "outcome": outcome, "seconds": round(seconds, 1) if seconds else None,
+           "reason": reason}
+    with open(JOB_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    if job.kind == "image" and outcome == "done" and job.params["model"] not in graphs.NO_AUTO_MODELS:
+        last_image_model = job.params["model"]
+
+
+last_image_model = None  # model of the last finished image job; read from jobs.jsonl on first use
+
+
+def loaded_model():
+    """The image model the GPU will have loaded when a new job's turn comes: the newest queued or running image
+    job's, else the last one that ran, else the config default. /imagine uses it when no model is picked."""
+    global last_image_model
+    # slow models (H3, the /edit default) are never picked this way
+    def auto(m):
+        return m in graphs.ALL_MODELS and m not in graphs.NO_AUTO_MODELS
+
+    for j in reversed(([current] if current else []) + queue):
+        if j.kind == "image" and auto(j.params["model"]):
+            return j.params["model"]
+    if last_image_model is None:
+        last_image_model = next((r["params"]["model"] for r in reversed(logged_jobs()) if r["kind"] == "image"
+                                 and r["outcome"] == "done" and auto(r["params"].get("model"))), "")
+    if auto(last_image_model):
+        return last_image_model
+    return DEFAULTS.get("model", "animaika")
+
+
+def logged_jobs():
+    try:
+        with open(JOB_LOG, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def save_state():
+    """Write the running job and the queue to state.json. Called on every change."""
+    os.makedirs(PENDING, exist_ok=True)
+    jobs, keep = [], set()
+    for j in ([current] if current else []) + queue:
+        rec = {"id": j.id, "user_id": j.user.id, "channel_id": j.channel.id, "kind": j.kind, "params": j.params,
+               "filesize_limit": j.filesize_limit, "status_id": j.status.id if j.status else None,
+               "prompt_id": j.prompt_id, "client_id": j.client_id, "started": j.started, "created": j.created}
+        rec["uploads"] = []
+        for key, name, data in j.uploads:
+            path = os.path.join(PENDING, f"{j.id}-{key}-{name}")
+            if not os.path.exists(path):
+                with open(path, "wb") as f:
+                    f.write(data)
+            rec["uploads"].append({"key": key, "name": name, "path": path})
+            keep.add(os.path.basename(path))
+        jobs.append(rec)
+    with open(STATE + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"next_id": next_id, "paused": paused, "char_adapter": char_adapter, "jobs": jobs}, f,
+                  ensure_ascii=False)
+    os.replace(STATE + ".tmp", STATE)
+    for name in set(os.listdir(PENDING)) - keep:
+        os.remove(os.path.join(PENDING, name))
+
+
+async def restore(client):
+    """Put the jobs saved by the previous bot process back in the queue. The one that was running goes first;
+    if ComfyUI already has it, run_job waits for it instead of queueing it again."""
+    global next_id, paused, char_adapter
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            state = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        state = {}
+    # job numbers keep counting across restarts, so the Again button can find a job in jobs.jsonl by number
+    next_id = max([state.get("next_id", 1)] + [r["job"] + 1 for r in logged_jobs()])
+    paused = state.get("paused", False)
+    if state.get("char_adapter") in graphs.CHARACTER_ADAPTERS:
+        char_adapter = state["char_adapter"]
+    for rec in state.get("jobs", []):
+        try:
+            channel = await client.fetch_channel(rec["channel_id"])
+            user = await client.fetch_user(rec["user_id"])
+            saved = rec.get("uploads", [])
+            if rec.get("upload"):  # state.json written before multiple uploads: a start image
+                saved = [{"key": "first_frame", "name": os.path.basename(rec["upload"]).split("-", 1)[1],
+                          "path": rec["upload"]}]
+            uploads = []
+            for u in saved:
+                with open(u["path"], "rb") as f:
+                    uploads.append((u["key"], u["name"], f.read()))
+        except (discord.HTTPException, OSError) as e:
+            log.warning("dropping saved job #%s: %s", rec["id"], e)
+            continue
+        job = Job(rec["id"], user, channel, rec["kind"], rec["params"], rec["filesize_limit"], uploads,
+                  status=channel.get_partial_message(rec["status_id"]) if rec.get("status_id") else None,
+                  prompt_id=rec.get("prompt_id"), client_id=rec.get("client_id"), created=rec["created"])
+        if job.prompt_id:
+            job.started = rec.get("started") or time.time()
+        queue.append(job)
+    if queue:
+        log.info("restored %d saved jobs: %s", len(queue), ", ".join(f"#{j.id}" for j in queue))
+    save_state()
+
+
+def videos_today(user_id):
+    # the server clock is UTC; the day resets at midnight in limits.timezone (log times are server-local)
+    today = datetime.datetime.now(TZ).date()
+    n = sum(1 for j in queue + ([current] if current else []) if j.kind == "video" and j.user.id == user_id)
+    return n + sum(1 for r in logged_jobs() if r["kind"] == "video" and r["user_id"] == user_id
+                   and r["outcome"] == "done"
+                   and datetime.datetime.fromisoformat(r["time"]).astimezone(TZ).date() == today)
+
+
+def refusal(interaction, kind, prompt):
+    """Why this request can't be queued, or None."""
+    user, channel = interaction.user, interaction.channel
+    if interaction.guild is None:
+        if user.id not in ADMIN_IDS:  # DMs are for the owner only
+            return "I only work in servers, not DMs."
+    elif GUILD_IDS and interaction.guild_id not in GUILD_IDS:
+        return "I'm not enabled on this server."
+    if CFG.get("require_nsfw_channel", False) and not getattr(channel, "is_nsfw", lambda: False)():
+        return "I only work in age-restricted channels."
+    if paused and not is_admin(user):
+        return "The owner has paused generation for now. Try again later."
+    if BLOCKED and BLOCKED.search(prompt):
+        return "That prompt has a blocked word in it."
+    mine = sum(1 for j in queue + ([current] if current else []) if j.user.id == user.id)
+    if mine >= LIMITS.get("max_jobs_per_user", 2) and not is_admin(user):
+        return f"You already have {mine} jobs waiting. Wait for one to finish, or `/cancel` one."
+    if len(queue) >= LIMITS.get("max_queue", 15):
+        return "The queue is full right now. Try again in a bit."
+    if kind == "video" and not is_admin(user):
+        users, roles = set(LIMITS.get("video_user_ids", [])), set(LIMITS.get("video_role_ids", []))
+        if (users or roles) and user.id not in users and not roles & {r.id for r in getattr(user, "roles", [])}:
+            return "Video is limited to a few people on this server."
+        cap = LIMITS.get("videos_per_day", 3)
+        if videos_today(user.id) >= cap:
+            return f"You've used your {cap} videos for today."
+    return None
+
+
+def queue_text(job):
+    ahead = queue.index(job) + (1 if current else 0)
+    when = "next up" if ahead == 0 else f"{ahead} ahead"
+    if paused:
+        when += ", queue paused"
+    return f"⏳ **#{job.id}** {job.user.mention} · {safe(clip(job.params['prompt'], 120))}\n-# {describe(job)} · queued, {when}"
+
+
+async def set_status(job, text, force=False):
+    if text == job.status_text or not job.status:
+        return
+    now = time.monotonic()
+    if not force and now - job.last_edit < 3:
+        return  # Discord rate-limits edits; the next update brings it up to date
+    job.status_text, job.last_edit = text, now
+    try:
+        await job.status.edit(content=text, allowed_mentions=NO_PINGS)
+    except discord.HTTPException:
+        pass
+
+
+async def refresh_queue():
+    for job in list(queue):
+        try:
+            await set_status(job, queue_text(job), force=True)
+        except Exception:
+            # one bad job (e.g. a model removed since it was saved) mustn't stop the worker; run_job fails it
+            log.exception("couldn't update the status of #%s", job.id)
+
+
+async def answer(interaction, text):
+    """Private reply, also after the interaction was deferred (commands that read attachments)."""
+    if interaction.response.is_done():
+        await interaction.followup.send(text, ephemeral=True)
+    else:
+        await interaction.response.send_message(text, ephemeral=True)
+
+
+async def submit(interaction, kind, params, uploads=(), ack=""):
+    """Check the request, ack it privately, post a public status message and queue it."""
+    global next_id
+    reason = refusal(interaction, kind, params["prompt"])
+    if reason:
+        await answer(interaction, reason)
+        if BLOCKED and BLOCKED.search(params["prompt"]):
+            log_job(Job(0, interaction.user, interaction.channel, kind, params, 0), "blocked")
+        return
+    if params.get("seed") is None:
+        params["seed"] = random.randrange(2 ** 32)
+    guild = interaction.guild
+    job = Job(next_id, interaction.user, interaction.channel, kind, params,
+              guild.filesize_limit if guild else 10 * 1024 * 1024, list(uploads))
+    next_id += 1
+    await answer(interaction, f"Queued as **#{job.id}**. I'll post the result here and ping you.{ack}")
+    queue.append(job)
+    job.status_text = queue_text(job)
+    try:
+        job.status = await interaction.channel.send(job.status_text, allowed_mentions=NO_PINGS)
+    except discord.HTTPException:
+        log.warning("couldn't post a status message in channel %s", getattr(interaction.channel, "id", None))
+    save_state()
+    wake.set()
+
+
+# --- worker -----------------------------------------------------------------------------------------------------
+
+async def gpu_busy():
+    """True if something else (the LLM) has the GPU, judged by its health URL answering."""
+    s = await comfy.session()
+    for url in COMFY_CFG.get("gpu_busy_urls", []):
+        try:
+            async with s.get(url, timeout=aiohttp.ClientTimeout(total=2)) as r:
+                if r.status == 200:
+                    return True
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+    return False
+
+
+async def start_comfy():
+    script = os.path.expanduser(COMFY_CFG.get("start_script", ""))
+    if not script or not os.path.exists(script):
+        return False
+    log.info("starting ComfyUI with %s", script)
+    proc = await asyncio.create_subprocess_exec("bash", script, stdout=asyncio.subprocess.PIPE,
+                                                stderr=asyncio.subprocess.STDOUT)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), 240)
+        log.info("start script: %s", out.decode(errors="replace").strip()[-500:])
+    except asyncio.TimeoutError:
+        proc.kill()
+    return await comfy.up()
+
+
+async def wait_for_gpu(job):
+    """Hold the job until the GPU is free and ComfyUI answers. False if it can't run."""
+    waiting_since = time.monotonic()
+    while not job.cancelled:
+        if not await gpu_busy():
+            if await comfy.up():
+                return True
+            await set_status(job, f"🔌 **#{job.id}** {job.user.mention} · starting the image server…", force=True)
+            if await start_comfy():
+                return True
+            await fail(job, "the image server is offline and didn't start. Try again later.")
+            log.error("ComfyUI is down and could not be started")
+            return False
+        if time.monotonic() - waiting_since > LIMITS.get("max_gpu_wait_minutes", 60) * 60:
+            await fail(job, "the GPU stayed busy with something else for too long")
+            return False
+        await set_status(job, f"⏸️ **#{job.id}** {job.user.mention} · {safe(clip(job.params['prompt'], 120))}\n"
+                              f"-# {describe(job)} · waiting: the GPU is busy with something else", force=True)
+        await asyncio.sleep(30)
+    return False
+
+
+def running_text(job, progress=""):
+    elapsed = int(time.time() - job.started)
+    return (f"🎨 **#{job.id}** {job.user.mention} · {safe(clip(job.params['prompt'], 120))}\n"
+            f"-# {describe(job)} · {job.phase}{progress} · {elapsed // 60}:{elapsed % 60:02d}")
+
+
+async def run_job(job):
+    # a job restored with a prompt id was already sent to ComfyUI by the previous bot process: wait for that one
+    resume = (job.prompt_id, job.client_id) if job.prompt_id else None
+    if resume:
+        job.phase = "picked up again after a bot restart"
+    else:
+        if not await wait_for_gpu(job):
+            if job.cancelled:
+                await cancelled(job)
+            return
+        job.started = time.time()
+    await set_status(job, running_text(job), force=True)
+
+    async def on_queued(pid, cid):
+        job.prompt_id, job.client_id = pid, cid
+        save_state()
+        if job.cancelled:
+            await comfy.cancel(pid)
+
+    async def on_progress(node, value, mx):
+        job.phase = PHASES.get(node, "reading references" if str(node).startswith("ref") else job.phase)
+        await set_status(job, running_text(job, f" {value}/{mx}" if value is not None else ""))
+
+    note = None
+    try:
+        for key, name, data in job.uploads:
+            # job number and slot in the name: Discord files are often all called image.png, names are cut to 60
+            # characters, and Again reuses the file
+            stored = await comfy.upload(data, f"{job.id}-{key}-{name}")
+            m = re.fullmatch(r"(ref|sound)(\d+)", key)
+            if m:
+                job.params["refs"][int(m[2])]["file" if m[1] == "ref" else "sound"] = stored
+            else:
+                job.params[key] = stored
+        job.uploads = []
+        if job.kind == "image":
+            graph, note = graphs.image(job.params, DEFAULTS.get("anima_prefix", ""))
+            # every H3 edit picture beyond the third adds ~25 s/picture with Pika (6 pictures 187 s, tested
+            # 2026-11-01), ~3x that at 20 steps, more at hi-res
+            timeout = TIMEOUTS["image"] + 5 * 60 * max(0, len(job.params.get("refs") or []) - 3)
+        else:
+            graph = graphs.video(job.params)
+            # references add tokens (a reference video ~3.5x per step)
+            timeout = TIMEOUTS["video"][job.params["seconds"]] * (2 if job.params.get("refs") else 1)
+        if resume:
+            timeout = max(60, timeout - (time.time() - job.started))
+        files = await comfy.run(graph, on_queued, on_progress, timeout, resume)
+    except Interrupted:
+        await cancelled(job)
+        return
+    except ComfyError as e:
+        await fail(job, str(e))
+        return
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        await fail(job, f"lost the connection to the image server ({type(e).__name__})")
+        return
+    await deliver(job, files, note)
+
+
+def shrink(data, limit):
+    """PNG over the upload limit -> JPEG that fits (hi-res PNGs can pass 10 MB). Transparency goes onto white:
+    Qwen 2.1 hides arbitrary colors (often purple) under transparent pixels."""
+    img = Image.open(io.BytesIO(data))
+    if img.mode in ("RGBA", "LA", "PA"):
+        rgba = img.convert("RGBA")
+        img = Image.new("RGB", rgba.size, (255, 255, 255))
+        img.paste(rgba, mask=rgba.getchannel("A"))
+    img = img.convert("RGB")
+    for q in (92, 85, 75):
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=q)
+        if buf.tell() <= limit:
+            return buf.getvalue()
+    return buf.getvalue()
+
+
+async def deliver(job, files, note):
+    seconds = time.time() - job.started
+    attachments, too_big = [], []
+    for name, data in files:
+        if len(data) > job.filesize_limit and job.kind == "image":
+            data, name = shrink(data, job.filesize_limit), os.path.splitext(name)[0] + ".jpg"
+        if len(data) > job.filesize_limit:
+            too_big.append(f"{name} ({len(data) / 2 ** 20:.1f} MB)")
+            continue
+        attachments.append(discord.File(io.BytesIO(data), filename=os.path.basename(name)))
+    head = f"{job.user.mention} · "
+    tail = f"\n-# {describe(job)} · {seconds:.0f} s · #{job.id}"
+    if note:
+        tail += f"\n-# Note: {note}."
+    if too_big:
+        tail += f"\n-# Too big for Discord, kept on the server: {', '.join(too_big)}."
+    # bot messages max out at 2000 characters; video prompts can be 4000, and escaping can make them longer
+    prompt = safe(job.params["prompt"])
+    room = 2000 - len(head) - len(tail)
+    if len(prompt) > room:
+        prompt = prompt[:room - 1].rstrip("\\") + "…"
+    text = head + prompt + tail
+    try:
+        await job.channel.send(text, files=attachments, view=result_view(job),
+                               allowed_mentions=discord.AllowedMentions(users=[job.user]))
+    except discord.HTTPException as e:
+        log.error("couldn't post result of #%s: %s", job.id, e)
+    await delete_status(job)
+    log_job(job, "done", seconds)
+
+
+async def delete_status(job):
+    if job.status:
+        try:
+            await job.status.delete()
+        except discord.HTTPException:
+            pass
+        job.status = None
+
+
+async def fail(job, reason):
+    log.warning("job #%s failed: %s", job.id, reason)
+    await delete_status(job)
+    try:
+        await job.channel.send(f"❌ {job.user.mention} · #{job.id} failed: {safe(clip(reason, 1500))}",
+                               allowed_mentions=discord.AllowedMentions(users=[job.user]))
+    except discord.HTTPException:
+        pass
+    log_job(job, "failed", time.time() - job.started if job.started else None, reason)
+
+
+async def cancelled(job):
+    await set_status(job, f"🚫 **#{job.id}** · {safe(clip(job.params['prompt'], 120))}\n-# cancelled", force=True)
+    log_job(job, "cancelled")
+
+
+async def worker():
+    global current
+    while True:
+        while not queue or paused:
+            wake.clear()
+            await wake.wait()
+        current = queue.pop(0)
+        save_state()
+        await refresh_queue()
+        try:
+            await run_job(current)
+        except Exception:
+            log.exception("job #%s crashed", current.id)
+            # reporting can fail too (2026-10-31: a Wi-Fi DNS drop raised out of here and killed this worker
+            # silently; the bot stayed online but ran nothing), so never let it end the loop
+            try:
+                await fail(current, "something went wrong in the bot")
+            except Exception:
+                log.exception("couldn't report the crash of #%s", current.id)
+        finally:
+            current = None
+            save_state()
+
+
+# --- Discord ----------------------------------------------------------------------------------------------------
+
+class Again(discord.ui.DynamicItem[discord.ui.Button], template=r"again:(?P<job>\d+)"):
+    """Re-run the same request with a new seed. The button only carries the job number and the request is looked
+    up in jobs.jsonl, so it keeps working after a restart."""
+
+    def __init__(self, job_id):
+        super().__init__(discord.ui.Button(label="Again", emoji="🔁", style=discord.ButtonStyle.secondary,
+                                           custom_id=f"again:{job_id}"))
+        self.job_id = job_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["job"]))
+
+    async def callback(self, interaction):
+        await rerun(interaction, self.job_id)
+
+
+class TryModel(discord.ui.DynamicItem[discord.ui.Select], template=r"model:(?P<job>\d+)"):
+    """Dropdown under an image result: the same request on another model. Also shows people that /imagine has a
+    model option, which Discord hides under "+N optional"."""
+
+    def __init__(self, job_id, current=None, models=graphs.MODELS):
+        label = graphs.ALL_MODELS[current][0] if current in graphs.ALL_MODELS else None
+        super().__init__(discord.ui.Select(
+            custom_id=f"model:{job_id}", row=1, placeholder=f"🎨 {label} · try another model" if label
+            else "🎨 Try another model", options=[discord.SelectOption(label=lbl, value=k)
+                                                 for k, (lbl, _, _) in models.items() if k != current]))
+        self.job_id = job_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["job"]), models=models_for(interaction.channel))
+
+    async def callback(self, interaction):
+        await rerun(interaction, self.job_id, model=self.item.values[0])
+
+
+class TryShape(discord.ui.DynamicItem[discord.ui.Select], template=r"shape:(?P<job>\d+)"):
+    """Dropdown under an image result: the same request in another shape."""
+
+    def __init__(self, job_id, current=None):
+        super().__init__(discord.ui.Select(
+            custom_id=f"shape:{job_id}", row=2,
+            placeholder=f"📐 {current} · try another shape" if current else "📐 Try another shape",
+            options=[discord.SelectOption(label=f"{k} ({w}x{h})", value=k)
+                     for k, (w, h) in graphs.SHAPES.items() if k != current]))
+        self.job_id = job_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["job"]))
+
+    async def callback(self, interaction):
+        await rerun(interaction, self.job_id, shape=self.item.values[0])
+
+
+class EditThis(discord.ui.DynamicItem[discord.ui.Button], template=r"edit:(?P<job>\d+)"):
+    """Button under an image result: asks for an edit prompt, then edits that picture with the default edit model
+    (base Qwen 2.1; so edits chain). The picture is read back from the result post itself, so this works after a
+    restart too."""
+
+    def __init__(self, job_id):
+        super().__init__(discord.ui.Button(label="Edit this", emoji="✏️", style=discord.ButtonStyle.secondary,
+                                           custom_id=f"edit:{job_id}"))
+        self.job_id = job_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["job"]))
+
+    async def callback(self, interaction):
+        pic = next((a for a in interaction.message.attachments
+                    if (a.content_type or mimetypes.guess_type(a.filename)[0] or "").startswith("image/")), None)
+        if not pic:
+            return await interaction.response.send_message("That post has no picture left to edit.", ephemeral=True)
+        await interaction.response.send_modal(EditModal(pic))
+
+
+class EditModal(discord.ui.Modal, title="Edit this picture"):
+    prompt = discord.ui.TextInput(label="What to change (and what to keep)", style=discord.TextStyle.paragraph,
+                                  max_length=4000, placeholder="Make it a snowy night. Keep the people and the "
+                                                               "camera angle.")
+
+    def __init__(self, picture):
+        super().__init__()
+        self.picture = picture
+
+    async def on_submit(self, interaction):
+        await submit_edit(interaction, self.prompt.value, [self.picture], "fast", None)
+
+
+def result_view(job):
+    view = discord.ui.View(timeout=None).add_item(Again(job.id))
+    if job.kind == "image":
+        view.add_item(EditThis(job.id))
+        if not job.params.get("refs"):  # an edit is tied to its pictures, so no model/shape menus
+            view.add_item(TryModel(job.id, job.params["model"], models_for(job.channel)))
+            view.add_item(TryShape(job.id, job.params["shape"]))
+    return view
+
+
+async def rerun(interaction, job_id, **changes):
+    """Queue a logged request again with a new seed and the given changes (Again and the dropdowns)."""
+    # job numbers restarted at 1 before state.json existed, so a number can be in the log twice: take the record
+    # logged in this channel closest to when the result was posted
+    posted = interaction.message.created_at if interaction.message else datetime.datetime.now().astimezone()
+    recs = [r for r in logged_jobs() if r["job"] == job_id and r["outcome"] == "done"
+            and r.get("channel_id") in (None, interaction.channel_id)]
+    rec = min(recs, default=None, key=lambda r: abs(
+        (datetime.datetime.fromisoformat(r["time"]).astimezone() - posted).total_seconds()))
+    if not rec:
+        return await interaction.response.send_message("I can't find that request any more.", ephemeral=True)
+    params = {**rec["params"], "seed": None, **changes}
+    if rec["kind"] == "image" and params.get("model") not in models_for(interaction.channel):
+        return await interaction.response.send_message(
+            "That model isn't in the bot any more. Pick another one with `/imagine`.", ephemeral=True)
+    await submit(interaction, rec["kind"], params)
+
+
+class Tree(app_commands.CommandTree):
+    async def interaction_check(self, interaction):
+        """In DMs only the owner gets anything (/queue, /help too); in servers each command checks for itself."""
+        if interaction.guild is None and interaction.user.id not in ADMIN_IDS:
+            if interaction.type == discord.InteractionType.application_command:
+                await interaction.response.send_message("I only work in servers, not DMs.", ephemeral=True)
+            return False
+        return True
+
+
+class Bot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=discord.Intents.default(), allowed_mentions=NO_PINGS)
+        self.tree = Tree(self)
+
+    async def setup_hook(self):
+        self.add_dynamic_items(Again, TryModel, TryShape, EditThis)
+        await restore(self)
+        if GUILD_IDS:
+            for gid in GUILD_IDS:
+                await self.sync_guild(gid)
+            # the same commands globally, but only in DMs with the bot, so the owner can use it there
+            # (others see them in DMs too but get refused); in servers the per-server copies above apply
+            self.tree.allowed_contexts = app_commands.AppCommandContext(guild=False, dm_channel=True)
+            await self.tree.sync()
+        else:
+            await self.tree.sync()
+        asyncio.create_task(worker())
+
+    async def sync_guild(self, gid):
+        """Register the slash commands in one server. Fails until the bot has been invited there."""
+        guild = discord.Object(gid)
+        self.tree.copy_global_to(guild=guild)
+        self.tree.allowed_contexts = app_commands.AppCommandContext()  # unset; the DM-only global sync sets it
+        try:
+            await self.tree.sync(guild=guild)
+            log.info("commands registered in server %s", gid)
+        except discord.Forbidden:
+            log.error("can't register commands in server %s: the bot isn't in it yet. Invite it with "
+                      "https://discord.com/oauth2/authorize?client_id=%s&scope=bot+applications.commands"
+                      "&permissions=274878024704&guild_id=%s", gid, self.application_id, gid)
+
+    async def on_guild_join(self, guild):
+        log.info("added to server %s (%s)", guild.name, guild.id)
+        if guild.id in GUILD_IDS:
+            await self.sync_guild(guild.id)
+
+    async def on_raw_reaction_add(self, payload):
+        """A 🗑️ reaction on one of the bot's posts deletes it, if it's from the person the post was for or an admin.
+        Who it was for is the first mention in the post (prompts are posted with mentions escaped)."""
+        if str(payload.emoji).rstrip("️") != "🗑" or payload.user_id == self.user.id:
+            return
+        try:
+            msg = await self.get_partial_messageable(payload.channel_id).fetch_message(payload.message_id)
+        except discord.HTTPException:
+            return
+        if msg.author.id != self.user.id:
+            return
+        owner = msg.raw_mentions[0] if msg.raw_mentions else None
+        if payload.user_id != owner and payload.user_id not in ADMIN_IDS \
+                and not (payload.member and is_admin(payload.member)):
+            return
+        try:
+            await msg.delete()
+            log.info("message %s deleted by a 🗑️ from %s", msg.id, payload.user_id)
+        except discord.HTTPException as e:
+            log.warning("couldn't delete message %s: %s", msg.id, e)
+
+    async def on_ready(self):
+        log.info("logged in as %s in %d servers", self.user, len(self.guilds))
+
+
+bot = Bot()
+SHAPE_CHOICES = [app_commands.Choice(name=f"{k} ({w}x{h})", value=k) for k, (w, h) in graphs.SHAPES.items()]
+QUALITY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs.QUALITIES.items()]
+IMAGE_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.IMAGE_LORAS.items()]
+EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.EDIT_LORAS.items()]
+
+
+@bot.tree.command(description="Make an image. Optional: model, shape, quality, negative, rating, character, lora, seed")
+@app_commands.describe(prompt="What to draw. Anima models like danbooru tags; Krea 2 and MOSS like plain sentences.",
+                       character="Anima only: a character to draw (looks + outfit). Prompt = just the scene. Fast "
+                                 "~10 s",
+                       model="Empty = the loaded one (no wait). Anima: anime/furry. Krea 2, Qwen 2.1: realistic. "
+                             "MOSS: text",
+                       shape="Image shape (default square)",
+                       quality="fast (default), full or hi-res",
+                       negative="Things to avoid. Only used at full quality by Anima models and NoctQ.",
+                       rating="Anima models only: how spicy (default safe; safe still often comes out NSFW)",
+                       lora="Extra style LoRA. Furry Enhancer: Qwen 2.1 models. rdbt: MOSS SFT/PornMaster. Else skipped",
+                       seed="Reuse a seed to get the same image again")
+@app_commands.choices(shape=SHAPE_CHOICES, quality=QUALITY_CHOICES,
+                      rating=[app_commands.Choice(name=r, value=r) for r in graphs.RATINGS], lora=IMAGE_LORA_CHOICES)
+async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000],
+                  model: str | None = None, shape: str = "square", quality: str = "fast",
+                  negative: app_commands.Range[str, 0, 500] = "", rating: str | None = None,
+                  character: discord.Attachment | None = None,
+                  lora: str | None = None,
+                  seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+    # model is optional and defaults to whatever is loaded, so people who don't care don't trigger a reload
+    # (switching models costs 15-35 s of disk reads, and 45% of jobs used to switch)
+    ack = ""
+    models = models_for(interaction.channel)
+
+    def is_anima(m):
+        return m in models and models[m][1] == "anima"
+
+    if model is None:
+        model = loaded_model()
+        loaded = model in models  # a DM-only model loaded by a DM job isn't offered in the server
+        if not loaded:
+            model = DEFAULTS.get("model", "animaika")
+        if character and not is_anima(model):
+            # a character picture needs an Anima model: the default one if it is Anima, else animaika
+            default = DEFAULTS.get("model", "animaika")
+            model, loaded = (default if is_anima(default) else "animaika"), False
+        # Discord hides optional options under "+N optional", so say what there is
+        which = ", the one that's loaded" if loaded else ""
+        if character and not loaded and is_anima(model):
+            which = " (a character picture needs an Anima model)"
+        hint = f" ({graphs.IMAGINE_HINTS[model]})" if model in graphs.IMAGINE_HINTS else ""
+        ack = (f"\nModel: **{models[model][0]}**{which}{hint}.\n-# Optional: `model`, `shape` "
+               "(portrait, landscape, tall, wide), `quality` (full, hi-res), `negative`, `rating`, `character`, "
+               "`lora`, `seed`. The menus under the result switch model or shape too.")
+    elif model not in models:
+        # the list is autocomplete, so Discord lets people type anything: accept a model's name as well as its key
+        model = next((k for k, (label, _, _) in models.items() if model.strip().lower() == label.lower()),
+                     None)
+        if model is None:
+            return await answer(interaction, "I don't know that model. Pick one from the `model` list.")
+    rating = rating or DEFAULTS.get("anima_rating", "safe")
+    params = {"prompt": prompt, "model": model, "shape": shape, "quality": quality, "negative": negative,
+              "rating": rating, "seed": seed, "lora": lora}
+    uploads = []
+    if character:
+        if not is_anima(model):
+            ack += f"\n-# {graphs.CHARACTER_SKIPPED[0].upper()}{graphs.CHARACTER_SKIPPED[1:]}."
+        elif not refusal(interaction, "image", prompt):
+            # reading and shrinking the picture can take longer than the 3 s Discord gives for an answer
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                _, data = await read_attachment(character, ("image",))
+                png, _ = await asyncio.to_thread(media.image, data)
+            except media.MediaError as e:
+                return await answer(interaction, f"The character picture {e}")
+            uploads.append(("character", file_name(character, ".png"), png))
+            params["char_adapter"] = char_adapter
+    await submit(interaction, "image", params, uploads, ack=ack)
+
+
+@imagine.autocomplete("model")
+async def model_autocomplete(interaction: discord.Interaction, current: str):
+    loaded, models = loaded_model(), models_for(interaction.channel)
+    keys = sorted(models, key=lambda k: (k != loaded, k != DEFAULTS.get("model", "animaika")))
+    return [app_commands.Choice(name=" · ".join(filter(None, (models[k][0], graphs.IMAGINE_HINTS.get(k),
+                                                               "loaded, no wait" if k == loaded else ""))), value=k)
+            for k in keys if current.lower() in f"{k} {models[k][0]}".lower()][:25]
+
+
+SECONDS_CHOICES = [app_commands.Choice(name="5 seconds", value=5), app_commands.Choice(name="10 seconds", value=10)]
+VIDEO_SHAPE_CHOICES = [app_commands.Choice(name=f"{k} ({w}x{h})", value=k) for k, (w, h) in graphs.VIDEO_SHAPES.items()]
+VIDEO_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.VIDEO_LORAS.items()]
+VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none): Mystic XXX, NSFW Anime, HMNSFW Realism, Furry"
+MAX_MB = {"image": 20, "video": 100, "audio": 50}
+REF_SECONDS = 15        # Pika's limit for all reference videos together, and for all reference audio together
+
+
+async def read_attachment(a, kinds):
+    """-> (kind, bytes) of a Discord attachment whose type is one of kinds. Raises media.MediaError."""
+    kind = (a.content_type or mimetypes.guess_type(a.filename)[0] or "").split("/")[0]
+    if kind not in kinds:
+        names = {"image": "a picture", "video": "a video", "audio": "a sound"}
+        raise media.MediaError("has to be " + " or ".join(names[k] for k in kinds) + ".")
+    if a.size > MAX_MB[kind] * 2 ** 20:
+        raise media.MediaError(f"is bigger than {MAX_MB[kind]} MB.")
+    try:
+        return kind, await asyncio.wait_for(a.read(), 60)
+    except (discord.HTTPException, asyncio.TimeoutError):
+        raise media.MediaError("couldn't be downloaded from Discord. Try again.")
+
+
+def file_name(a, ext):
+    return re.sub(r"[^\w.-]", "_", os.path.splitext(a.filename)[0])[:60] + ext
+
+
+@bot.tree.command(description="Make a video with sound (a few min). Optional: seconds, shape, start/end image, lora, seed")
+@app_commands.describe(prompt="Describe the scene, the motion and the sound (\"Audio: waves, seagulls\")",
+                       seconds="Length (5 s takes ~3 min, 10 s ~7 min)",
+                       shape="landscape or portrait (default: landscape, or the start/end image's orientation)",
+                       start_image="Optional image to use as the first frame",
+                       end_image="Optional image to use as the last frame",
+                       lora=VIDEO_LORA_HELP,
+                       seed="Reuse a seed to get the same video again")
+@app_commands.choices(seconds=SECONDS_CHOICES, shape=VIDEO_SHAPE_CHOICES, lora=VIDEO_LORA_CHOICES)
+async def video(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000], seconds: int = 5,
+                shape: str | None = None, start_image: discord.Attachment | None = None,
+                end_image: discord.Attachment | None = None, lora: str | None = None,
+                seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+    params = {"prompt": prompt, "seconds": seconds, "shape": shape, "lora": lora, "seed": seed}
+    uploads, orientation = [], None
+    if (start_image or end_image) and not refusal(interaction, "video", prompt):
+        # reading and shrinking the images can take longer than the 3 s Discord gives for an answer
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        for key, what, a in (("first_frame", "start", start_image), ("last_frame", "end", end_image)):
+            if not a:
+                continue
+            try:
+                _, data = await read_attachment(a, ("image",))
+                png, (w, h) = await asyncio.to_thread(media.image, data)
+            except media.MediaError as e:
+                return await answer(interaction, f"The {what} image {e}")
+            orientation = orientation or ("portrait" if h > w else "landscape")
+            uploads.append((key, file_name(a, ".png"), png))
+    params["shape"] = shape or orientation or "landscape"
+    await submit(interaction, "video", params, uploads)
+
+
+@bot.tree.command(name="video_ref", description="Make a video from reference pictures, videos or sounds")
+# the naming rules and the reference-video catch live in the option descriptions, which Discord shows while typing
+@app_commands.describe(prompt="Use the tags, numbered per type in order: <Picture 1>, <Picture 2>…, <Video 1>, <Audio 1>…",
+                       ref1="Picture, video or sound. Pictures are <Picture 1>, <Picture 2>… even if a sound comes first",
+                       ref2="Another reference. A video is ~3x slower (5 s ≈ 9 min) and its subject can replace your "
+                            "pictures",
+                       ref3="Another reference. A video's own sound is an <Audio> too, numbered before your sound files",
+                       ref4="Another reference. With a video, say what to take from it: \"runs like the dog in <Video 1>\"",
+                       ref5="Another reference (up to 1 video and 3 sounds; at most 15 s of video and of sound)",
+                       seconds="Length (references make it slower than /video)",
+                       shape="landscape or portrait (default: the first picture or video's orientation)",
+                       lora=VIDEO_LORA_HELP,
+                       seed="Reuse a seed to get the same video again")
+@app_commands.choices(seconds=SECONDS_CHOICES, shape=VIDEO_SHAPE_CHOICES, lora=VIDEO_LORA_CHOICES)
+async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000],
+                    ref1: discord.Attachment, ref2: discord.Attachment | None = None,
+                    ref3: discord.Attachment | None = None, ref4: discord.Attachment | None = None,
+                    ref5: discord.Attachment | None = None, seconds: int = 5, shape: str | None = None,
+                    lora: str | None = None, seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+    params = {"prompt": prompt, "seconds": seconds, "shape": shape, "lora": lora, "seed": seed, "refs": []}
+    if refusal(interaction, "video", prompt):
+        return await submit(interaction, "video", params)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    refs, uploads, orientation, total = params["refs"], [], None, {"video": 0.0, "audio": 0.0}
+    max_videos = LIMITS.get("max_ref_videos", 1)
+    for slot, a in enumerate((ref1, ref2, ref3, ref4, ref5), 1):
+        if not a:
+            continue
+        i = len(refs)
+        try:
+            kind, data = await read_attachment(a, ("image", "video", "audio"))
+            if kind == "image":
+                png, (w, h) = await asyncio.to_thread(media.image, data)
+                uploads.append((f"ref{i}", file_name(a, ".png"), png))
+            elif kind == "video":
+                if sum(r["kind"] == "video" for r in refs) >= max_videos:
+                    raise media.MediaError(f"is one video too many: up to {max_videos} per request "
+                                           "(videos are heavy on the GPU).")
+                mp4, sound, secs, (w, h) = await asyncio.to_thread(
+                    media.video, data, graphs.VIDEO_FRAMES[seconds], media.VIDEO_PIXELS)
+                uploads.append((f"ref{i}", file_name(a, ".mp4"), mp4))
+                if sound:
+                    uploads.append((f"sound{i}", file_name(a, ".wav"), sound[0]))
+            else:
+                if sum(r["kind"] == "audio" for r in refs) >= 3:
+                    raise media.MediaError("is one sound too many: up to 3 per request.")
+                wav, secs = await asyncio.to_thread(media.audio, data, REF_SECONDS)
+                uploads.append((f"ref{i}", file_name(a, ".wav"), wav))
+        except media.MediaError as e:
+            return await answer(interaction, f"**ref{slot}** {e}")
+        if kind in total:
+            total[kind] += secs
+            if total[kind] > REF_SECONDS + 0.1:
+                what = "videos" if kind == "video" else "sounds"
+                return await answer(interaction, f"The reference {what} are {total[kind]:.0f} s together; "
+                                                 f"the limit is {REF_SECONDS} s.")
+        if kind != "audio":
+            orientation = orientation or ("portrait" if h > w else "landscape")
+        refs.append({"kind": kind, "slot": slot, **({"sound": True} if kind == "video" and sound else {})})
+    params["shape"] = shape or orientation or "landscape"
+    names = ", ".join(f"ref{r['slot']} = {label}" for r, label in zip(refs, graphs.ref_labels(refs)))
+    ack = f"\nNames: {names}."
+    if any(r["kind"] == "video" for r in refs):
+        # tested 2026-10-29: ~63 s/step instead of ~18 (the "say what to take from it" advice is in ref2/ref4's text)
+        ack += " With a reference video this takes about 9 min for 5 s, 20+ min for 10 s."
+    await submit(interaction, "video", params, uploads, ack)
+
+
+async def submit_edit(interaction, prompt, pictures, quality, seed, model=None, shape=None, lora=None):
+    """Queue an H3 or Qwen 2.1 edit of 1-6 pictures (/edit and the Edit this button). No model =
+    graphs.edit_model(), or H3 Pika when a shape is asked for (only H3 can change the shape)."""
+    picked = model
+    model = model or ("h3" if shape else graphs.edit_model(prompt))
+    h3 = graphs.ALL_MODELS[model][1] == "h3img"
+    shape_note = ""
+    if shape and not h3:
+        shape, shape_note = None, ("\n-# `shape` only works with the H3 models, so the result keeps the first "
+                                   "picture's shape.")
+    params = {"prompt": prompt, "model": model, "quality": quality, "shape": shape, "negative": "",
+              "seed": seed, "refs": [], "lora": lora}
+    if refusal(interaction, "image", prompt):
+        return await submit(interaction, "image", params)
+    # downloading and shrinking the pictures can take longer than the 3 s Discord gives for an answer
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    uploads = []
+    for slot, a in enumerate(pictures, 1):
+        try:
+            _, data = await read_attachment(a, ("image",))
+            png, size = await asyncio.to_thread(media.image, data)
+        except media.MediaError as e:
+            return await answer(interaction, f"Picture {slot} {e}")
+        uploads.append((f"ref{len(params['refs'])}", file_name(a, ".png"), png))
+        # size: H3 sets its canvas from the first picture's aspect
+        params["refs"].append({"kind": "image", "slot": slot, "size": list(size)})
+    # the general tips (naming pictures, each model's catch, shape) are in /edit's option descriptions, which Discord
+    # shows while typing; this only says what the bot decided for this request
+    ack = ""
+    if h3 and shape and not picked:
+        ack = "\nModel: **H3 · Pika**, the only one that can change the shape."
+    elif model == graphs.EDIT_RGBA_MODEL and not picked:
+        ack = "\nModel: **redqw21**, which cuts out backgrounds more reliably than the base model."
+    await submit(interaction, "image", params, uploads, ack + shape_note)
+
+
+# Discord shows these descriptions while the command is typed, so they carry the naming rule and each option's catch
+@bot.tree.command(description="Edit pictures with words (Qwen 2.1/H3). Optional: more pictures, quality, model, shape, lora, seed")
+@app_commands.describe(prompt="Say what to change and keep. Name pictures \"the first image\", \"the second image\"… "
+                              "or <Picture 1>…",
+                       image="\"the first image\" / <Picture 1>: the one to edit. The result keeps its shape unless "
+                             "you pick one",
+                       image2="\"the second image\" / <Picture 2>: a person, object or style to bring in",
+                       image3="\"the third image\" / <Picture 3>. With 3+ pictures pick H3 (base Qwen drops some)",
+                       image4="\"the fourth image\" / <Picture 4>. H3 or redqw21",
+                       image5="\"the fifth image\" / <Picture 5>. H3 (~25 s more per picture)",
+                       image6="\"the sixth image\" / <Picture 6>. H3; the more pictures, the likelier one is skipped",
+                       quality="fast (default), full (more steps, more careful) or hi-res",
+                       model="Empty = base Qwen 2.1 (redqw21 for \"remove the background\"). H3: best edits, 1-3 min",
+                       shape="H3 only (picks H3 · Pika): redraws with more scene around it; text at new edges can "
+                             "garble",
+                       lora="Qwen 2.1 models only: extra style LoRA (Furry Enhancer = anthro/furry). Skipped on H3",
+                       seed="Reuse a seed to get the same result again")
+@app_commands.choices(quality=[app_commands.Choice(name=v, value=k) for k, v in graphs.EDIT_QUALITIES.items()],
+                      model=[app_commands.Choice(name=v, value=k) for k, v in graphs.EDIT_MODELS.items()],
+                      shape=SHAPE_CHOICES, lora=EDIT_LORA_CHOICES)
+async def edit(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000],
+               image: discord.Attachment, image2: discord.Attachment | None = None,
+               image3: discord.Attachment | None = None, image4: discord.Attachment | None = None,
+               image5: discord.Attachment | None = None, image6: discord.Attachment | None = None,
+               quality: str = "fast", model: str | None = None,
+               shape: str | None = None, lora: str | None = None,
+               seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+    await submit_edit(interaction, prompt, [a for a in (image, image2, image3, image4, image5, image6) if a],
+                      quality, seed, model, shape, lora)
+
+
+@bot.tree.command(name="queue", description="See what's running and waiting")
+async def show_queue(interaction: discord.Interaction):
+    lines = []
+    if current:
+        elapsed = int(time.time() - current.started) if current.started else 0
+        lines.append(f"**#{current.id}** {current.user.display_name} · {current.kind} · {current.phase} · "
+                     f"{elapsed // 60}:{elapsed % 60:02d}")
+    for i, j in enumerate(queue, 1):
+        lines.append(f"{i}. **#{j.id}** {j.user.display_name} · {j.kind} · {safe(clip(j.params['prompt'], 60))}")
+    head = "Paused by the owner.\n" if paused else ""
+    await interaction.response.send_message(head + ("\n".join(lines) or "Nothing running."), ephemeral=True,
+                                            allowed_mentions=NO_PINGS)
+
+
+@bot.tree.command(description="Cancel your job (your latest one if you don't give a number)")
+@app_commands.describe(job="Job number, like 12 for #12")
+async def cancel(interaction: discord.Interaction, job: int | None = None):
+    mine = [j for j in ([current] if current else []) + queue
+            if (job is None and j.user.id == interaction.user.id) or j.id == job]
+    target = mine[-1] if mine else None
+    if not target:
+        return await interaction.response.send_message("No job of yours to cancel.", ephemeral=True)
+    if target.user.id != interaction.user.id and not is_admin(interaction.user):
+        return await interaction.response.send_message("That's someone else's job.", ephemeral=True)
+    target.cancelled = True
+    if target in queue:
+        queue.remove(target)
+        save_state()
+        await cancelled(target)
+        await refresh_queue()
+    elif target.prompt_id:
+        await comfy.cancel(target.prompt_id)  # run_job sees the interrupt and updates the status
+    await interaction.response.send_message(f"Cancelling #{target.id}.", ephemeral=True)
+
+
+@bot.tree.command(description="Owner: stop starting new jobs (the running one finishes)")
+@app_commands.default_permissions(administrator=True)
+async def pause(interaction: discord.Interaction):
+    global paused
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+    paused = True
+    save_state()
+    await refresh_queue()
+    await interaction.response.send_message("Paused. Queued jobs wait until `/resume`.", ephemeral=True)
+
+
+@bot.tree.command(description="Owner: start running jobs again")
+@app_commands.default_permissions(administrator=True)
+async def resume(interaction: discord.Interaction):
+    global paused
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+    paused = False
+    save_state()
+    wake.set()
+    await refresh_queue()
+    await interaction.response.send_message("Resumed.", ephemeral=True)
+
+
+@bot.tree.command(name="character_adapter", description="Owner: which adapter /imagine character uses (default SnapRef)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(adapter="Empty = just show the current one")
+@app_commands.choices(adapter=[app_commands.Choice(name=v, value=k) for k, v in graphs.CHARACTER_ADAPTERS.items()])
+async def character_adapter(interaction: discord.Interaction, adapter: str | None = None):
+    global char_adapter
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+    if adapter:
+        char_adapter = adapter
+        save_state()
+    await interaction.response.send_message(
+        f"{'Now using' if adapter else 'Using'} **{graphs.CHARACTER_ADAPTERS[char_adapter]}** for `character` "
+        "pictures (new jobs; Again keeps each job's own).", ephemeral=True)
+
+
+@bot.tree.command(name="help", description="How to use this bot")
+async def show_help(interaction: discord.Interaction):
+    models = "\n".join(f"- **{label}**" + (" (DMs only)" if k in graphs.DM_MODELS else "")
+                       for k, (label, _, _) in models_for(interaction.channel).items())
+    text = (
+        "**/imagine** makes an image. Images take a few seconds to a minute.\n"
+        f"Models:\n{models}\n"
+        "Leave `model` empty to use the one that's already loaded: switching models adds 15-35 s of loading. "
+        "The `model` list marks it as \"loaded, no wait\".\n"
+        "Quality: **fast** is the default. **full** gives Anima models their real finetune style and makes the "
+        "negative prompt work (Qwen 2.1: 25 steps instead of 8; NoctQ: CFG 3, negative works too). **hi-res** "
+        "renders at 1.5x size (Anima, Krea 2 and Qwen 2.1).\n"
+        f"{graphs.REALISM_WARNING}\n"
+        f"Qwen 2.1 also auto-enhances short prompts ({graphs.mw.QI21_SHORT_WORDS} words or less, no quotes) for a richer "
+        "picture; write more "
+        "detail for full control. Ask for a **transparent background** (or a sticker, cutout, no background) and you "
+        "get a real transparent PNG; in `/edit`, \"remove the background\" cuts the subject out.\n"
+        "Anima models get a **rating** tag: safe by default; pick sensitive, nsfw or explicit for more. "
+        "A rating tag written in the prompt wins. ⚠️ **safe only nudges**: these finetunes lean NSFW, and short "
+        "prompts still come out nude or explicit about half the time. Describe the outfit and scene to steer it.\n"
+        "Anima prompts work best as danbooru-style tags (`1girl, fox ears, sunset`); "
+        "Krea 2, Qwen 2.1, MOSS and H3 prefer plain sentences. MOSS is best at writing text in images. "
+        "**H3** (one frame of the video model) makes detailed ~2 MP pictures but takes 1-3 minutes.\n\n"
+        "**Character picture** (Anima models): add a picture of a character as `character` and write only the "
+        "scene (`1girl, solo, sitting in a cafe, rain outside`). The bot keeps their looks and outfit and follows "
+        "your scene; no name or outfit tags needed. fast ~10 s, full ~30 s. The outfit tends to stay even where "
+        "the scene suggests another (a raincoat at the beach), and pose words like \"looking up\" are weaker.\n\n"
+        "**/edit** changes a picture with words: relight it, swap clothes or backgrounds, remove or add "
+        "things, fix or rewrite text, restyle it. Say what to change *and* what to keep. Add up to 5 more pictures "
+        "to combine (\"put the cat from the second image on the sofa in the first image\"; H3 also takes "
+        "<Picture 2>); for 3 or more, pick H3. The result keeps the "
+        "first picture's shape. The default is **base Qwen 2.1** (~19 s). For the best edits pick **H3 · Pika** "
+        "(about 2 MP, ~1 minute) or **H3 · 20 steps** (more careful, 2-3 minutes): it handles relighting and "
+        "restyles that Qwen misses, and `shape` turns the picture into another shape with more of the scene "
+        "around it (H3 only). \"Remove the background\" "
+        "uses Qwen (redqw21), which makes real transparency. **✏️ Edit this** under any image result edits that "
+        "image, so you can keep going step by step.\n\n"
+        "**/video** makes a 5 or 10 s clip with sound. Describe the motion and add \"Audio: …\" for sounds. "
+        "You can give a start image, an end image, or both. Videos take a few minutes, and there's a daily limit. "
+        "`lora` adds an extra LoRA on top of Pika (Mystic XXX, NSFW Anime, HMNSFW Realism, Furry), in /video_ref "
+        "too. On /imagine and /edit, `lora` adds the Furry Enhancer to the Qwen 2.1 models.\n"
+        "**/video_ref** makes a clip from up to 5 references: pictures (characters, places, objects), "
+        f"{LIMITS.get('max_ref_videos', 1)} video and up to 3 sounds (voice, music). They get names in order: "
+        "all pictures are <Picture 1>, <Picture 2>…, then videos <Video 1>, then sounds <Audio 1>… "
+        "(a video's own sound counts as an <Audio> too). The bot tells you the names when it queues the job; "
+        "use them in the prompt, like \"<Picture 1> walks through <Picture 2> while <Audio 1> plays\". "
+        "Big pictures and videos are scaled down, and videos are cut to the clip's length. A reference video makes "
+        "the job several times slower, and its subject can take over from your pictures.\n\n"
+        "**/queue** shows what's waiting. **/cancel** stops your job. "
+        "Press **Again** under a result for a new take with a different seed, **✏️ Edit this** to change it, or "
+        "use the menus under an image to redo it with another model or shape. "
+        "React with 🗑️ to one of your results to delete it.\n"
+        "One job runs at a time on a single GPU, so please be patient."
+    )
+    # messages max out at 2000 characters: send it in paragraph-sized parts
+    parts = [""]
+    for para in text.split("\n\n"):
+        if parts[-1] and len(parts[-1]) + 2 + len(para) > 2000:
+            parts.append("")
+        parts[-1] += ("\n\n" if parts[-1] else "") + para
+    await interaction.response.send_message(parts[0], ephemeral=True)
+    for part in parts[1:]:
+        await interaction.followup.send(part, ephemeral=True)
+
+
+def wait_for_dns():
+    """At boot the service can start before Wi-Fi is up (netplan skips wait-online), and the login then fails."""
+    for _ in range(90):
+        try:
+            socket.getaddrinfo("discord.com", 443)
+            return
+        except OSError:
+            time.sleep(2)
+    log.warning("discord.com still doesn't resolve; trying anyway")
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    wait_for_dns()
+    token = os.environ.get("DISCORD_TOKEN")
+    if not token:
+        with open(os.path.join(HERE, "token.txt")) as f:
+            token = f.read().strip()
+    bot.run(token, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()

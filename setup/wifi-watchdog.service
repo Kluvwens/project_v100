@@ -1,0 +1,11 @@
+[Unit]
+Description=Reset the USB Wi-Fi adapter when the gateway stops answering
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/wifi-watchdog.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

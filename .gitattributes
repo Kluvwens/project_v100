@@ -1,0 +1,4 @@
+# Store every file byte for byte. Git for Windows would otherwise turn line endings into CRLF on checkout, and a
+# shell script with CRLF breaks when it is copied to the server. It also keeps sha256 comparisons with the
+# deployed copies valid.
+* -text

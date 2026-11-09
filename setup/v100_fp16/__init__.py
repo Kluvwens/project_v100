@@ -1,0 +1,338 @@
+# ComfyUI startup patch for Volta (V100, sm_70).
+#
+# Some models (e.g. MiniMax H3) declare supported_inference_dtypes = [bf16, fp32]. A V100 has no
+# native bf16, so ComfyUI falls back to fp32 compute, which skips the tensor cores (~14 vs ~90+
+# TFLOPS). This adds fp16 to those models' lists so quantized checkpoints compute in fp16.
+# Only applied when the GPU is older than Ampere; remove this folder to undo.
+#
+# Plain fp16 makes H3 produce NaNs: its residual stream, text projection and SwiGLU products
+# exceed fp16's range. The H3 patch below follows 1Cat-vLLM's SM70 recipe
+# (vllm/model_executor/models/minimax_h3): only the attention/MLP GEMMs run in fp16, on inputs
+# scaled per row by a power of two; residuals, AdaLN, text conditioning and SwiGLU stay fp32.
+#   V100_H3_FP32_ISLANDS=0  skip the H3 patch (plain fp16, NaNs)
+#   V100_FP16_DEBUG=1       log the first H3 block whose output goes non-finite (syncs per block)
+#   V100_PROFILE=N          torch-profile the Nth H3 forward, table to ~/h3-profile.txt
+#   V100_H3_FLASH=0         use PyTorch SDPA instead of 1Cat's FlashAttention-V100 kernel
+#                           (built by setup/h3attn/build.py into ~/h3attn/build)
+#   V100_COMPILE=0          eager PyTorch for the GEMM input scaling, fp32 restore + overflow check and
+#                           SwiGLU instead of torch.compile-fused kernels
+import contextlib
+import glob
+import importlib.util
+import logging
+import os
+import time
+
+import torch
+import torch.nn.functional as F
+
+import comfy.model_management
+import comfy.quant_ops
+import comfy.supported_models as supported_models
+
+PATCH_MODELS = ["MiniMaxH3", "MOSSImage", "QwenImage21"]
+F16, F32 = torch.float16, torch.float32
+MLP_CHUNK_ROWS = 8192  # bounds the fp32 SwiGLU temporaries (~0.5 GB per half at H3's ffn width)
+DEBUG = os.environ.get("V100_FP16_DEBUG") == "1"
+PROFILE_CALL = int(os.environ.get("V100_PROFILE", "0"))
+COMPILE = os.environ.get("V100_COMPILE", "1") != "0"
+# start-comfy.sh sets TORCHINDUCTOR_COMPILE_THREADS=1 so compiling doesn't leave a resident 12-worker pool;
+# ComfyUI has imported inductor's config before this node loads, so it can't be set from here
+
+
+def _rf(name):
+    return torch.profiler.record_function(name) if PROFILE_CALL else contextlib.nullcontext()
+
+
+def _load_flash_v100():
+    # non-causal D128 MHA, fp16 BSND tensors, fp32 softmax/accumulation; ~2x SDPA at H3's 30k tokens
+    if os.environ.get("V100_H3_FLASH", "1") == "0":
+        return None
+    paths = glob.glob(os.path.expanduser("~/h3attn/build/h3_flash_v100*.so"))
+    if not paths:
+        logging.info("[v100_fp16] FlashAttention-V100 extension not built; H3 uses SDPA")
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("h3_flash_v100", paths[0])
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (ImportError, OSError) as e:
+        logging.warning(f"[v100_fp16] FlashAttention-V100 extension failed to load ({e}); H3 uses SDPA")
+        return None
+
+
+def _pow2_row_scale(x):
+    # per-row power-of-two divisor leaving each row's max in [2**10, 2**11): exact to apply and undo,
+    # with headroom for the GEMM output; rows that are already small or non-finite keep scale 1
+    amax = torch.nan_to_num(x.detach().abs().amax(dim=-1, keepdim=True).float(), nan=0.0, posinf=0.0)
+    return torch.exp2((torch.frexp(amax)[1] - 11).clamp(min=0).float())
+
+
+def _scale_in(x):
+    s = _pow2_row_scale(x)
+    return s, x.div(s).to(F16)
+
+
+def _restore_f32(y, s):
+    # also flags the rows that overflowed, in the same pass over y
+    y = y.float() * s
+    return y, ~torch.isfinite(y).all(dim=-1)
+
+
+def _swiglu(gate, up):
+    # Inductor's SiLU can differ from eager's in the last fp32 bit (1 ulp, a few hundred of 142M fp16 values
+    # after scaling): far below a seed change
+    return F.silu(gate.float()) * up
+
+
+def _fused(fn):
+    """torch.compile(fn) (Triton works on sm_70): one kernel instead of 3-6, and no full-size fp32 temporaries.
+    Falls back to eager for good on the first error."""
+    if not COMPILE:
+        return fn
+    compiled = torch.compile(fn, dynamic=True)
+    state = {"ok": True}
+
+    def run(*args):
+        if state["ok"]:
+            try:
+                return compiled(*args)
+            except torch.OutOfMemoryError:
+                raise  # not the compiler's fault; eager would run out too
+            except Exception as e:
+                state["ok"] = False
+                logging.warning(f"[v100_fp16] torch.compile of {fn.__name__} failed, using eager: {e}")
+        return fn(*args)
+    return run
+
+
+scale_in, restore_f32, swiglu = _fused(_scale_in), _fused(_restore_f32), _fused(_swiglu)
+
+
+_debug_seen = set()
+
+
+def _check(tag, t):
+    if DEBUG and tag not in _debug_seen and not torch.isfinite(t).all():
+        _debug_seen.add(tag)
+        finite = t[torch.isfinite(t)]
+        logging.warning(f"[v100_fp16] non-finite {tag}: shape {tuple(t.shape)} {t.dtype}, "
+                        f"{(~torch.isfinite(t)).sum().item()} bad, finite absmax "
+                        f"{finite.abs().max().item() if finite.numel() else 'n/a'}")
+
+
+def _lin(linear, x, out_dtype, tag="linear"):
+    """fp16 Tensor Core GEMM on a wide-range input, scale restored afterwards.
+
+    For fp32 outputs (residual contributions), rows whose true result exceeds fp16 even from the
+    scaled input (H3's last fc2) are recomputed with the input divided by a further 2**8 at a time.
+    """
+    with _rf("scale_in"):
+        s, xs = scale_in(x)
+    with _rf("linear " + tag):
+        y = linear(xs)
+    del xs
+    if out_dtype == F16:
+        y = y.mul_(s.to(F16))
+        _check(tag, y)
+        return y
+    with _rf("restore + overflow check"):
+        y, bad = restore_f32(y, s)
+        rows = bad.nonzero().squeeze(1)
+    extra = 1.0
+    while rows.numel() and extra < 2.0 ** 24:
+        extra *= 256.0
+        rs = s[rows] * extra
+        y[rows] = linear(x[rows].div(rs).to(F16)).float().mul_(rs)
+        rows = rows[~torch.isfinite(y[rows]).all(dim=-1)]
+    _check(tag, y)
+    return y
+
+
+def _patch_minimax_h3():
+    import comfy.ldm.minimax.model as H3
+
+    flash = _load_flash_v100()
+
+    def attention_forward(self, x, rope_freqs=None, transformer_options={}):
+        # upstream Attention.forward with the two projections routed through _lin
+        s = x.shape[0]
+        q, k, v = _lin(self.qkv_proj, x, F16, "qkv").split(self.heads * self.head_dim, dim=-1)
+        v = v.view(s, self.heads, self.head_dim)
+        if rope_freqs is not None:
+            q = q.view(1, s, self.heads, self.head_dim)
+            k = k.view(1, s, self.heads, self.head_dim)
+            # norm weights are stored bf16; matching q/k's fp16 keeps rms_norm on its fused kernel (a mixed-dtype
+            # call takes the slow path: 5.8 vs 1.4 ms per call at 5 s 864x480, +1 GB temporaries). The H3 q/k
+            # norm weights (0.53..37) convert to fp16 exactly.
+            qw = comfy.model_management.cast_to(self.q_norm.weight, dtype=q.dtype, device=x.device)
+            kw = comfy.model_management.cast_to(self.k_norm.weight, dtype=k.dtype, device=x.device)
+            rot = rope_freqs.shape[-3] * 2
+            if comfy.model_management.in_training:
+                q, k = comfy.quant_ops.ck.rms_rope_split_half(
+                    q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
+            else:
+                comfy.quant_ops.ck.rms_rope_split_half_(
+                    q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
+            q = q[0]
+            k = k[0]
+        else:
+            q = self.q_norm(q.view(s, self.heads, self.head_dim))
+            k = self.k_norm(k.view(s, self.heads, self.head_dim))
+
+        if (flash is not None and self.head_dim == 128 and q.dtype == F16 and self.comfy_attention.function is None
+                and not comfy.model_management.in_training
+                and "optimized_attention_override" not in transformer_options):
+            with _rf("flash_v100"):
+                out = flash.forward(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), self.head_dim ** -0.5, 0, 128)
+            _check("attention", out)
+            return _lin(self.out_proj, out.view(s, -1), F32, "out_proj")
+
+        q = H3.AttentionTensorContainer(q.transpose(0, 1).unsqueeze(0))
+        k = H3.AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
+        v = H3.AttentionTensorContainer(v.transpose(0, 1).unsqueeze(0))
+        with _rf("sdpa"):
+            out = H3.optimized_attention(q, k, v, self.heads, preferred_attention=self.comfy_attention, mask=None,
+                                         skip_reshape=True, transformer_options=transformer_options)
+        _check("attention", out)
+        return _lin(self.out_proj, out.squeeze(0), F32, "out_proj")
+
+    def mlp_forward(self, x):
+        # fc1 in fp16; SiLU(gate) * up in fp32 (the product overflows fp16); fc2 on the rescaled product
+        out = torch.empty(x.shape[0], self.fc2.out_features, dtype=F32, device=x.device)
+        for i in range(0, x.shape[0], MLP_CHUNK_ROWS):
+            gate, up = _lin(self.fc1, x[i:i + MLP_CHUNK_ROWS], F16, "fc1").chunk(2, dim=-1)
+            with _rf("swiglu"):
+                act = swiglu(gate, up)
+            del gate, up
+            _check("swiglu", act)
+            out[i:i + MLP_CHUNK_ROWS] = _lin(self.fc2, act, F32, "fc2")
+        return out
+
+    def refiner_block_forward(self, x, transformer_options={}):
+        x = x.float()
+        x = x + self.attn(self.norm1(x), transformer_options=transformer_options)
+        return x + self.mlp(self.norm2(x))
+
+    def dit_block_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+        # x is the fp32 residual stream; norms and modulation run in fp32, _lin casts at the GEMMs
+        attention = self.attn if attention is None else attention
+        with _rf("adaln"):
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb.float())
+        with _rf("norm+mod"):
+            h = H3._mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
+        _check("adaln msa", torch.cat([shift_msa, scale_msa, gate_msa]))
+        _check("attn input", h)
+        with _rf("attention block"):
+            a = attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+        with _rf("norm+mod"):
+            x = H3._mod_gate(x, gate_msa, a, mod_segments)
+            h = H3._mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
+        with _rf("mlp block"):
+            a = self.mlp(h)
+        with _rf("norm+mod"):
+            x = H3._mod_gate(x, gate_mlp, a, mod_segments)
+        if DEBUG and not torch.isfinite(x).all():
+            logging.warning(f"[v100_fp16] H3 block {transformer_options.get('block_index')} output is non-finite")
+        return x
+
+    orig_embed_and_pack = H3.MiniMaxH3Model._embed_and_pack
+    orig_preprocess_text = H3.MiniMaxH3Model.preprocess_text_embeds
+    orig_final_forward = H3.FinalLayer.forward
+
+    def embed_and_pack(self, video_x, audio_x, context, *args, **kwargs):
+        # an fp32 context makes the packed stream, patch embeds and condition_proj fp32
+        if DEBUG and not torch.isfinite(context).all():
+            logging.warning("[v100_fp16] H3 text context is already non-finite on entry")
+        return orig_embed_and_pack(self, video_x, audio_x, context.float(), *args, **kwargs)
+
+    def preprocess_text_embeds(self, text_states):
+        return orig_preprocess_text(self, text_states.float()).to(text_states.dtype)
+
+    def final_layer_forward(self, x, t_emb, *args, **kwargs):
+        return orig_final_forward(self, x, t_emb.float(), *args, **kwargs)
+
+    orig_forward = H3.MiniMaxH3Model.forward
+    forward_calls = [0]
+
+    def profiled_forward(self, *args, **kwargs):
+        forward_calls[0] += 1
+        if forward_calls[0] != PROFILE_CALL:
+            return orig_forward(self, *args, **kwargs)
+        from torch.profiler import ProfilerActivity, profile
+        torch.cuda.synchronize()
+        t0 = time.time()
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            out = orig_forward(self, *args, **kwargs)
+            torch.cuda.synchronize()
+        wall = time.time() - t0
+        events = prof.key_averages()
+        gpu_busy = sum(e.self_device_time_total for e in events) / 1e6
+        path = os.path.expanduser("~/h3-profile.txt")
+        with open(path, "w") as f:
+            f.write(f"forward call {PROFILE_CALL}: wall {wall:.2f} s, GPU kernel time {gpu_busy:.2f} s\n\n")
+            f.write(events.table(sort_by="device_time_total", row_limit=45, max_name_column_width=60))
+            f.write("\n\n")
+            f.write(events.table(sort_by="self_device_time_total", row_limit=30, max_name_column_width=60))
+        logging.info(f"[v100_fp16] profiled H3 forward {PROFILE_CALL}: wall {wall:.2f} s -> {path}")
+        return out
+
+    if PROFILE_CALL:
+        H3.MiniMaxH3Model.forward = profiled_forward
+    H3.Attention.forward = attention_forward
+    H3.MLP.forward = mlp_forward
+    H3.RefinerBlock.forward = refiner_block_forward
+    H3.DiTBlock.forward = dit_block_forward
+    H3.MiniMaxH3Model._embed_and_pack = embed_and_pack
+    H3.MiniMaxH3Model.preprocess_text_embeds = preprocess_text_embeds
+    H3.FinalLayer.forward = final_layer_forward
+    logging.info("[v100_fp16] MiniMax H3: fp32 residual/SwiGLU/text islands around fp16 GEMMs, "
+                 + ("FlashAttention-V100 attention" if flash is not None else "SDPA attention"))
+
+
+def _patch_moss_debug():
+    # MOSS-Image: situ soft-caps the MLP activation, so plain fp16 may hold; this only reports overflow
+    import comfy.ldm.moss_image.model as MOSS
+
+    orig_block = MOSS.Block.forward
+    orig_text_block = MOSS.TextBlock.forward
+
+    def block_forward(self, x, *args, **kwargs):
+        out = orig_block(self, x, *args, **kwargs)
+        _check(f"MOSS block {id(self) % 100000}", out)
+        return out
+
+    def text_block_forward(self, x, *args, **kwargs):
+        out = orig_text_block(self, x, *args, **kwargs)
+        _check(f"MOSS text block {id(self) % 100000}", out)
+        return out
+
+    MOSS.Block.forward = block_forward
+    MOSS.TextBlock.forward = text_block_forward
+
+
+if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
+    for name in PATCH_MODELS:
+        cls = getattr(supported_models, name, None)
+        if cls is None:
+            continue
+        dtypes = list(cls.supported_inference_dtypes)
+        if torch.float16 not in dtypes:
+            cls.supported_inference_dtypes = [torch.float16] + dtypes
+            logging.info(f"[v100_fp16] {name}: inference dtypes -> {cls.supported_inference_dtypes}")
+
+    if os.environ.get("V100_H3_FP32_ISLANDS", "1") != "0":
+        try:
+            _patch_minimax_h3()
+        except (ImportError, AttributeError) as e:
+            logging.warning(f"[v100_fp16] MiniMax H3 precision patch not applied: {e}")
+
+    if DEBUG:
+        try:
+            _patch_moss_debug()
+        except (ImportError, AttributeError) as e:
+            logging.warning(f"[v100_fp16] MOSS-Image debug hooks not applied: {e}")
+
+NODE_CLASS_MAPPINGS = {}
+NODE_DISPLAY_NAME_MAPPINGS = {}

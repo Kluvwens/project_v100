@@ -1,0 +1,354 @@
+# Build ComfyUI API graphs for the bot from the tested settings in ../make-workflows.py (see OPTIMIZATIONS.md),
+# so the bot, the sidebar workflows and the test scripts all share one source of truth.
+import importlib.util
+import os
+import re
+
+_spec = importlib.util.spec_from_file_location(
+    "make_workflows", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "make-workflows.py"))
+mw = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mw)
+
+# text encoder, CLIPLoader type, VAE, empty-latent node
+ANIMA = ("qwen_3_06b_base_fp16.safetensors", "stable_diffusion", "qwen_image_vae.safetensors", "EmptyLatentImage")
+KREA = ("qwen3vl_4b_fp8_scaled.safetensors", "krea2", "qwen_image_vae.safetensors", "EmptyLatentImage")
+MOSS = ("qwen3.5_9b_fp8_gptq.safetensors", "moss_image", "flux2-vae_small.safetensors", "EmptyFlux2LatentImage")
+
+H3IMG_UNET = "minimax_h3_fl2va_pruned_fp8_scaled.safetensors"
+# key: (label shown in Discord, family, diffusion model file). The order is the /imagine list order (user's call
+# 2026-10-31: Qwen base and redqw21 just above H3, H3 last).
+MODELS = {
+    "animaika": ("Anima · animaika v49", "anima", "animaika_v49_fp16.safetensors"),
+    "novafurry": ("Anima · novaFurry v30", "anima", "novaFurryAM_v30_fp16.safetensors"),
+    "novaorange": ("Anima · novaOrange v30A", "anima", "novaOrangeAM_v30A_fp16.safetensors"),
+    "rdbt": ("Anima · rdbt v30", "anima", "rdbtAnima_v30BaseSma_fp16.safetensors"),
+    "wulver": ("Krea 2 · Wulver v0.5", "krea", "Wulver_v0.5_fp8_e4m3fn.safetensors"),
+    "kroma": ("Krea 2 · Kroma v0.3.1", "krea", "kroma-v0.3.1-turbo-opd_fp8_scaled.safetensors"),
+    "moss": ("MOSS · SFT (best at text in images)", "moss", "moss_image_sft_fp16.safetensors"),
+    "kromoss": ("MOSS · Kromoss (lodestones finetune)", "kromoss", "kromoss_fp16.safetensors"),
+    # user's PornMaster Moss MIX V2 (2026-11-08): released as int8_convrot, decoded to fp16 with setup/int8_to_fp16.py;
+    # SFT plus merged changes, so SFT's 4-step LoRA fits (6 s warm, more photo-real faces than SFT)
+    "pornmaster": ("MOSS · PornMaster Mix V2 (photo-real, NSFW)", "moss", "pornmaster_moss_mix_v2_fp16.safetensors"),
+    "qwen21base": ("Qwen 2.1 · base (official, realistic, /edit)", "qwen21", mw.QI21_BASE),
+    "qwen21": ("Qwen 2.1 · redqw21 (realistic, unlocked)", "qwen21", mw.QI21_UNET),
+    # NoctQ Uncensored Realism v4.0 (tested 2026-11-02, outputs/noctq-2026-11-02): turbo LoRA fits; full = the
+    # author's 25 steps CFG 3 + negative (more texture, ~2x time)
+    "noctq": ("Qwen 2.1 · NoctQ (uncensored realism)", "qwen21", mw.QI21_NOCTQ),
+    # MiniMax H3 renders one frame of its video model (tested 2026-10-31, OPTIMIZATIONS.md) at ~2 MP. "h3" = Pika
+    # 6-step (quality full on it = 20 steps, as in /edit); "h3full" is always 20 steps, listed so people find it
+    "h3": ("H3 · Pika 6-step (~1 min)", "h3img", H3IMG_UNET),
+    "h3full": ("H3 · 20 steps (~2.5 min)", "h3img", H3IMG_UNET),
+    # Pika + lodestones' chroma-h3 stills LoRA at 1.0 (tested 2026-11-01, outputs/chroma-h3-2026-11-01): real anthro
+    # characters, more illustrated, reads prompts better, same speed. Always Pika 6-step (quality full = fast)
+    "h3chroma": ("H3 · Pika + chroma (~1 min)", "h3img", H3IMG_UNET),
+}
+# only offered in the owner's DMs with the bot (realDream was taken off the server 2026-10-29)
+DM_MODELS = {
+    "realdream": ("Anima · realDream V5", "anima", "realDream_animaV5_fp16.safetensors"),
+}
+IMAGINE_MODELS = {**MODELS, **DM_MODELS}
+ALL_MODELS = IMAGINE_MODELS
+# slow models an empty /imagine model never falls back to as "the loaded one" (an H3 edit before it would otherwise
+# turn the next quick /imagine into a ~1 min job)
+NO_AUTO_MODELS = {"h3", "h3full", "h3chroma"}
+# /edit and the Edit this button: base Qwen 2.1 is the default (user's call 2026-10-31: H3 is better, "mostly quite a
+# bit better than Qwen 2.1", but ~67 s vs ~19 s, so it's picked on purpose). H3 (one frame of the video model, tested
+# 2026-10-31) does relights and restyles that Qwen missed, keeps layout and faces, at 2 MP. Qwen notes, tested
+# 2026-10-31: redqw21 moves every edit ~50-80 px left, so repeated edits slide out of frame; base doesn't. Base often
+# returns an empty picture for "remove the background", where redqw21 cut out cleanly, and H3 can't make
+# transparency at all, so background removal goes to redqw21 unless a model is picked.
+EDIT_MODEL = "qwen21base"
+EDIT_RGBA_MODEL = "qwen21"
+# the choice names carry each model's catch, so people see it while picking instead of after queueing (Discord: ≤100)
+# Combining pictures (tested 2026-11-01, bookshop + cat + coffee bag + woman…, test-graphs.py edit): base Qwen
+# dropped the woman with 3, 4 and 6 pictures; redqw21 got all 4; H3 Pika got 4/4 and 5/6 at two seeds (187 s for 6).
+EDIT_MODELS = {"qwen21base": "base Qwen 2.1 (default, ~19 s; best with 1-2 pictures; weaker at relights, restyles)",
+               "qwen21": "redqw21 (unlocked, up to ~4 pictures; nudges the picture left each edit)",
+               "noctq": "NoctQ (uncensored realism, ~19 s; full = 25 steps CFG 3, ~1 min)",
+               "h3": "H3 · Pika 6-step (best, ~1 min, +25 s per extra picture; 2+ pictures can zoom in)",
+               "h3full": "H3 · 20 steps (most careful, ~2.5 min, a lot slower with many pictures)",
+               "h3chroma": "H3 · Pika + chroma (~1 min; more illustrated, pushes restyles further)"}
+# the same for the /imagine model list, after the model's name
+IMAGINE_HINTS = {"qwen21base": "photo look unless you name a style", "qwen21": "photo look unless you name a style",
+                 "noctq": "photo look; full = CFG 3, negative works",
+                 "h3": "plain sentences", "h3full": "plain sentences",
+                 "h3chroma": "sentences or tags, illustrated, good anthro"}
+
+
+def edit_model(prompt):
+    """/edit with no model picked and Edit this: base Qwen, except background removal (redqw21 cuts out reliably)."""
+    return EDIT_RGBA_MODEL if mw.QI21_RGBA_EDIT.search(prompt) else EDIT_MODEL
+REALISM_WARNING = ("⚠️ **Qwen 2.1** turns most prompts into realistic photos. Name a style (anime, watercolor…) "
+                   "if you want something else.")
+SHAPES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 832),
+          "tall": (768, 1344), "wide": (1344, 768)}
+QUALITIES = {
+    "fast": "fast (Anima: turbo LoRA, ~5 s)",
+    "full": "full (Anima: 30 steps, finetune style, negative works; Qwen: 25 steps; ~30-40 s)",
+    "hires": "hi-res 1.5x (Anima, Krea 2, Qwen; ~30-45 s; H3: 3 MP)",
+}
+EDIT_QUALITIES = {
+    "fast": "fast (H3: Pika 6 steps, ~70 s; Qwen: 8 steps, ~19 s)",
+    "full": "full (H3: 20 steps, ~2.5 min; Qwen: 25 steps, ~35 s)",
+    "hires": "hi-res (bigger: H3 3 MP, Qwen 1.5x; slower)",
+}
+H3IMG_RESHAPE = {  # added to an H3 edit made wider (True) or taller (False) than its first picture
+    True: " Show more of the scene to the left and right, keep everything at the same size, don't crop it.",
+    False: " Show more of the scene above and below, keep everything at the same size, don't crop it."}
+RATINGS = ["safe", "sensitive", "nsfw", "explicit"]  # Anima's rating tags
+# /imagine `character` picture for the Anima models (user's call 2026-11-06): ArcAnima's Anima Ref Adapter v2 node
+# (custom_nodes/ComfyUI-Anima-Ref-Adapter). Tested 2026-11-06 on our finetunes (outputs/matrix-2026-11-06.html):
+# keeps the character (and its outfit) in 9/9 scenes; full = ref_guidance 4.5 (~50 s at 832x1216 vs 26 s),
+# fast = turbo with ref_guidance 1 (~12 s vs 10 s, the README's turbo recipe). No SPEED with it (it cropped heads).
+ANIMA_REF_ADAPTER = "anima_ref_adapter_v2_r64.safetensors"
+# Since 2026-11-08 (user's call after outputs/tests-2026-11-07.html) the default is SnapRef v1a
+# (custom_nodes/ComfyUI-SnapRef, trained defaults: mode cs, strength 0, no separate reference guidance): same identity
+# as the Ref Adapter, full ~30 s vs 50 s, turbo ~10 s vs 14 s. The owner can switch back with /character_adapter; each
+# job stores its adapter as params["char_adapter"] (jobs without it use CHARACTER_ADAPTER).
+SNAPREF_ADAPTER = "snapref_v1a.safetensors"
+CHARACTER_ADAPTERS = {"snapref": "SnapRef v1a (default, faster)", "refadapter": "Anima Ref Adapter v2 (the old one)"}
+CHARACTER_ADAPTER = "snapref"
+CHARACTER_SKIPPED = "the character picture only works with the Anima models, so it was skipped"
+VIDEO_SHAPES ={"landscape": (864, 480), "portrait": (480, 864)}
+VIDEO_FRAMES = {5: 124, 10: 243}
+# /video and /video_ref `lora` option (user's call 2026-11-01; the user's own three H3 LoRAs added 2026-11-07, video
+# only): key -> (choice name shown in Discord, make-workflows H3_EXTRA_LORAS key, strength), stacked on Pika;
+# mw.pika() picks the fl2va or ref2va file to match the command. Keys are stored in the job log, so keep old ones.
+VIDEO_LORAS = {"mystic": ("Mystic XXX V5 (NSFW anatomy)", "mystic", 1.0),
+               "mystic-light": ("Mystic XXX V5 light (0.6, closer to Pika)", "mystic", 0.6),
+               # tested 2026-11-07 (outputs/h3loras-2026-11-07): all keys load on fl2va and ref2va, no time cost;
+               # 1.0 restyles strongly (anime character design / amateur-phone realism / 3D furry-art render),
+               # 0.6 is halfway; with reference pictures the references dominate, as with Mystic
+               "nsfwanime": ("NSFW Anime H3 V16 (anime NSFW)", "nsfwanime", 1.0),
+               "nsfwanime-light": ("NSFW Anime light (0.6, closer to Pika)", "nsfwanime", 0.6),
+               "hmrealism": ("HMNSFW Extreme Realism (realistic NSFW)", "hmrealism", 1.0),
+               "hmrealism-light": ("HMNSFW Realism light (0.6, closer to Pika)", "hmrealism", 0.6),
+               "furry": ("Furry epoch 31 (3D furry-art look)", "furry", 1.0),
+               "furry-light": ("Furry light (0.6, closer to Pika)", "furry", 0.6)}
+# /imagine and /edit `lora` option for the Qwen 2.1 models (user's call 2026-11-07): key -> (choice name, make-workflows
+# QI21_EXTRA_LORAS key, strength), chained after the few-step LoRAs (or on the 25-step graph at full quality)
+# Tested 2026-11-07 (outputs/furrylora-2026-11-07): works on base, redqw21 (split copy) and NoctQ, no time cost; pushes
+# toward photo-real humanoid anthro (female leaning), 1.0 gives the fox edit human hair, 0.6 is most of the effect.
+# On non-furry prompts it still shifts faces (fisherman came out younger), so it stays opt-in.
+# The 4th field is the model family the LoRA works with; on other families it is skipped with a note.
+# MOSS (user's call 2026-11-08): rdbt v0.2, trained on MOSS Base, chained before the 4-step LoRA on SFT and
+# PornMaster (tested 2026-11-08, outputs/moss-1108): all keys load, no time cost, polished 2.5D anime look,
+# sign text survives. Not tested on Kromoss, so the kromoss family skips it.
+IMAGE_LORAS = {"furry": ("Furry Enhancer V1.5 (Qwen 2.1: anthro/furry)", "furry", 1.0, "qwen21"),
+               "furry-light": ("Furry Enhancer V1.5 light (0.6, keeps more animal)", "furry", 0.6, "qwen21"),
+               "rdbt": ("rdbt v0.2 (MOSS SFT/PornMaster: 2.5D anime look)",
+                        "rdbt_v0.2_moss_base_lora_ema_ta500.safetensors", 1.0, "moss")}
+LORA_FAMILIES = {"qwen21": "Qwen 2.1", "moss": "MOSS SFT and PornMaster"}
+# /edit only runs Qwen 2.1 and H3, so it lists just the Qwen 2.1 LoRAs
+EDIT_LORAS = {k: v for k, v in IMAGE_LORAS.items() if v[3] == "qwen21"}
+
+
+def lora_skipped(lora):
+    return f"the {lora[0].split(' (')[0]} LoRA only works with {LORA_FAMILIES[lora[3]]} models, so it was skipped"
+
+
+def _api(g):
+    """Drop UI-only keys (titles) so ComfyUI gets a plain API prompt."""
+    return {k: {"class_type": n["class_type"], "inputs": n["inputs"]} for k, n in g.items()}
+
+
+def image(p, anima_prefix=""):
+    """p: model, prompt, negative, shape, quality, rating, seed, and for edits refs ([{file, size}], the ComfyUI input
+    names and (w, h) of 1-3 pictures), for Anima optionally character (ComfyUI input name of a character picture)
+    -> (API graph, note(s) for the user joined with "; ", or None)."""
+    _, family, unet = ALL_MODELS[p["model"]]
+    prompt, quality, negative = p["prompt"], p["quality"], p.get("negative") or ""
+    hires = quality == "hires"
+    refs = p.get("refs") or []
+    notes = []
+    if p.get("character") and family != "anima":  # e.g. the model menu under a result switched away from Anima
+        notes.append(CHARACTER_SKIPPED)
+    lora = IMAGE_LORAS.get(p.get("lora"))
+    if lora and family != lora[3]:
+        notes.append(lora_skipped(lora))
+        lora = None
+    if family == "h3img":
+        # h3: fast and hi-res = Pika 6-step, full = 20 steps; h3full: always 20 steps; h3chroma: always Pika 6-step
+        # + chroma. ~2 MP (hi-res 3 MP) in the
+        # first picture's aspect (edits) or the shape's (text to image; it was tested fine at 1 MP too)
+        pixels = mw.H3IMG_HIRES_PIXELS if hires else mw.H3IMG_PIXELS
+        size = refs[0].get("size", (1024, 1024)) if refs else None
+        w, h = mw.h3img_size(*(SHAPES[p["shape"]] if p.get("shape") or not refs else size), pixels)
+        if refs:
+            # an edit in another shape (tested 2026-11-01): the reference keeps its aspect, so H3 just redraws the
+            # scene on the new canvas; padding the picture doesn't work (H3 keeps the bars). The hint keeps the
+            # subject placed like the source and stops new text being invented in the new space
+            reshape = (w / h) / (size[0] / size[1])
+            if reshape > 1.05 or reshape < 1 / 1.05:
+                prompt = prompt.rstrip() + H3IMG_RESHAPE[reshape > 1]
+        chroma = p["model"] == "h3chroma"
+        if chroma and quality == "full":
+            notes.append("H3 · Pika + chroma has no full mode, so it ran the usual 6 steps")
+        g = mw.h3img(edit=len(refs), fast=chroma or p["model"] == "h3" and quality != "full",
+                     prompt=mw.h3img_prompt(prompt) if refs else prompt, width=w, height=h,
+                     chroma=1.0 if chroma else 0.0)
+        for i, r in enumerate(refs, 1):
+            g[f"img{i}"]["inputs"]["image"] = r["file"]
+        if (mw.QI21_RGBA_EDIT if refs else mw.QI21_RGBA_ASK).search(prompt):
+            notes.append("H3 can't make transparent backgrounds; pick a Qwen 2.1 model for that")
+        if negative:
+            notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+        g["noise"]["inputs"]["noise_seed"] = p["seed"]
+        g["save"]["inputs"]["filename_prefix"] = "discord/img"
+        return _api(g), "; ".join(notes) or None
+    if family == "qwen21":
+        # fast and hi-res = official turbo 8-step (Pruna 6-step 2026-10-31, user prefers turbo), QI21_SHORT_FAST for short
+        # text-to-image prompts, plus transparency wording when asked for; full = 25 steps without a LoRA
+        prompt, fast, route_notes = mw.qwen21_route(prompt, edit=bool(refs))
+        notes += route_notes  # keep the LoRA / character skip notes from above
+        if quality == "full":
+            notes = [n for n in notes if not n.startswith("short prompt")]
+        # NoctQ full = its author's CFG 3 + negative (then the user's negative works too)
+        cfg3 = unet == mw.QI21_NOCTQ and quality == "full"
+        g = mw.qwen21(unet, edit=len(refs), turbo=quality != "full", prompt=prompt, fast=fast,
+                      cfg=3.0 if cfg3 else 1.0,
+                      negative=", ".join(filter(None, [negative, mw.QI21_NOCTQ_NEG])) if cfg3 else "",
+                      extra=lora[1:3] if lora else None)
+        if cfg3:
+            negative = ""  # used, so no "ignored" note below
+        for i, r in enumerate(refs, 1):
+            g[f"img{i}"]["inputs"]["image"] = r["file"]
+        if refs and hires:
+            g["cond"]["inputs"]["resolution"] = 1536  # edits take their size from the first picture at this area
+    elif family == "anima":
+        # without a rating tag the finetunes drift NSFW even on harmless prompts, so always send one
+        if p.get("rating") and not re.search(r"\b(safe|general|sensitive|questionable|nsfw|explicit)\b", prompt, re.I):
+            prompt = f"{p['rating']}, {prompt}"
+        if anima_prefix and not re.search(r"masterpiece|score_\d", prompt, re.I):
+            prompt = anima_prefix + prompt
+        if quality == "full":
+            g = mw.image_graph(unet, *ANIMA, prompt, ", ".join(filter(None, [negative, mw.ANIMA_NEG])),
+                               30, 4.5, "er_sde")
+        else:
+            g = mw.image_graph(unet, *ANIMA, prompt, "", 14, 1.0, "euler",
+                               lora=("anima-turbo-lora-v0.2.safetensors", 0.6), hires=(18, 0.35) if hires else None)
+        if p.get("character"):
+            # the adapter wraps the model (after the turbo LoRA) for every sampler, the hi-res pass included
+            g["charimg"] = {"class_type": "LoadImage", "inputs": {"image": p["character"]}}
+            if (p.get("char_adapter") or CHARACTER_ADAPTER) == "snapref":
+                g["charref"] = {"class_type": "SnapRef", "inputs": {
+                    "model": g["sampler"]["inputs"]["model"], "clip": ["clip", 0], "vae": ["vae", 0],
+                    "image": ["charimg", 0], "adapter": SNAPREF_ADAPTER, "mode": "cs", "ref_in_uncond": False,
+                    "ref_megapixels": 1.0, "strength": 0.0, "ref_caption": "", "ref_guidance_on": False,
+                    "ref_guidance": 4.5, "correction": "apg", "ref_end": 1.0}}
+            else:
+                g["charref"] = {"class_type": "AnimaRefAdapter", "inputs": {
+                    "model": g["sampler"]["inputs"]["model"], "vae": ["vae", 0], "image": ["charimg", 0],
+                    "lora_name": ANIMA_REF_ADAPTER, "ref_guidance": 4.5 if quality == "full" else 1.0,
+                    "correction": "apg"}}
+            for k in ("sampler", "sampler_hr"):
+                if k in g:
+                    g[k]["inputs"]["model"] = ["charref", 0]
+    elif family == "krea":
+        g = mw.image_graph(unet, *KREA, prompt, "", 8, 1.0, "er_sde", hires=(8, 0.3, "pixel") if hires else None)
+    elif family == "moss":
+        g = mw.image_graph(unet, *MOSS, prompt, "", 4, 1.0, "euler",
+                           lora=("moss_image_sft_4step_v2.0.safetensors", 1.0))
+        if lora:  # style LoRA first, then the 4-step LoRA (the tested order)
+            g["lora_x"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+                "model": ["unet", 0], "lora_name": lora[1], "strength_model": lora[2]}}
+            g["lora"]["inputs"]["model"] = ["lora_x", 0]
+    else:
+        g = mw.image_graph(unet, *MOSS, prompt, "", 8, 1.0, "euler",
+                           lora=("kromoss_8step_dmd2_lora.safetensors", 1.0))
+    if hires and family in ("moss", "kromoss"):
+        notes.append("MOSS models have no hi-res mode, so this is the standard render")
+    elif negative and not (family == "anima" and quality == "full"):
+        notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+    if "latent" in g:
+        w, h = SHAPES[p["shape"]]
+        if hires and family == "qwen21":  # Qwen 2.1 renders 2K natively, so hi-res is just a bigger canvas
+            w, h = round(w * 1.5 / 16) * 16, round(h * 1.5 / 16) * 16
+        g["latent"]["inputs"].update(width=w, height=h)
+    for n in g.values():
+        for key in ("seed", "noise_seed"):
+            if key in n["inputs"]:
+                n["inputs"][key] = p["seed"]
+    g["save"]["inputs"]["filename_prefix"] = "discord/img"
+    return _api(g), "; ".join(notes) or None
+
+
+def h3_prompt(p):
+    """The H3/Pika guides want a start/end-image prompt to open with a line saying where each picture sits in the
+    clip (the text encoder only labels them <Picture 1>, <Picture 2>). Added unless the user wrote one."""
+    prompt, first, last = p["prompt"], p.get("first_frame"), p.get("last_frame")
+    if p.get("refs") or not (first or last) or re.search(r"aligns with|fully referenced", prompt, re.I):
+        return prompt
+    end = f"{VIDEO_FRAMES[p['seconds']] / 24:.2f}"  # 24 fps
+    if first and last:
+        line = ("How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) aligns with "
+                f"the 0.00-second mark of the target video; <Picture 2> (from [Shot 1]) aligns with the {end}-second "
+                "mark of the target video.")
+    elif first:
+        line = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+    else:
+        line = ("How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) aligns with "
+                f"the {end}-second mark of the target video.")
+    return f"{line}\n\n{prompt}"
+
+
+def video(p):
+    """p: prompt, seconds, shape, seed, lora (a VIDEO_LORAS key or None), and either first_frame / last_frame
+    (ComfyUI input names or None) or refs
+    ([{kind: image|video|audio, file, sound}], sound = WAV of a reference video's soundtrack) -> API graph
+    (Pika H3 Flex; jobs logged with the old H3 8-step get Pika too, the 8-step LoRA is gone)."""
+    refs = p.get("refs")
+    g = mw.pika(ref=bool(refs), extra=VIDEO_LORAS[p["lora"]][1:] if p.get("lora") in VIDEO_LORAS else None)
+    if refs:
+        del g["img1"], g["cond"]["inputs"]["ref_images.ref_image_0"]
+    w, h = VIDEO_SHAPES[p["shape"]]
+    g["cond"]["inputs"].update(prompt=h3_prompt(p), width=w, height=h, length=VIDEO_FRAMES[p["seconds"]])
+    g["noise"]["inputs"]["noise_seed"] = p["seed"]
+    g["save"]["inputs"]["filename_prefix"] = "discord/video"
+    for key in ("first", "last"):
+        if p.get(f"{key}_frame"):
+            # the H3 node stretches the first frame to the canvas; crop to the video's aspect first instead
+            g[key] = {"class_type": "LoadImage", "inputs": {"image": p[f"{key}_frame"]}}
+            g[f"{key}_fit"] = {"class_type": "ImageScale", "inputs": {
+                "image": [key, 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"}}
+            g["cond"]["inputs"][f"{key}_frame"] = [f"{key}_fit", 0]
+    count = {"image": 0, "video": 0, "audio": 0}
+    for i, r in enumerate(refs or []):
+        k, n = r["kind"], count[r["kind"]]
+        count[k] += 1
+        if k == "image":
+            g[f"ref{i}"] = {"class_type": "LoadImage", "inputs": {"image": r["file"]}}
+            g["cond"]["inputs"][f"ref_images.ref_image_{n}"] = [f"ref{i}", 0]
+        elif k == "video":
+            g[f"ref{i}"] = {"class_type": "LoadVideo", "inputs": {"file": r["file"]}}
+            g[f"ref{i}_frames"] = {"class_type": "GetVideoComponents", "inputs": {"video": [f"ref{i}", 0]}}
+            g["cond"]["inputs"][f"ref_videos.ref_video_{n}"] = [f"ref{i}_frames", 0]
+            if r.get("sound"):
+                g[f"ref{i}_sound"] = {"class_type": "LoadAudio", "inputs": {"audio": r["sound"]}}
+                g["cond"]["inputs"][f"ref_video_audios.ref_video_audio_{n}"] = [f"ref{i}_sound", 0]
+        else:
+            g[f"ref{i}"] = {"class_type": "LoadAudio", "inputs": {"audio": r["file"]}}
+            g["cond"]["inputs"][f"ref_audios.ref_audio_{n}"] = [f"ref{i}", 0]
+    return _api(g)
+
+
+def ref_labels(refs):
+    """The names the H3 text encoder gives the references, in the order it numbers them: all pictures first, then
+    each video (its soundtrack is the <Audio> just before it), then standalone audio. -> label per ref, same order."""
+    labels, n = [None] * len(refs), {"Picture": 0, "Video": 0, "Audio": 0}
+
+    def next_(kind):
+        n[kind] += 1
+        return f"<{kind} {n[kind]}>"
+
+    for i, r in enumerate(refs):
+        if r["kind"] == "image":
+            labels[i] = next_("Picture")
+    for i, r in enumerate(refs):
+        if r["kind"] == "video":
+            sound = next_("Audio") if r.get("sound") else None
+            labels[i] = next_("Video") + (f" (its sound: {sound})" if sound else "")
+    for i, r in enumerate(refs):
+        if r["kind"] == "audio":
+            labels[i] = next_("Audio")
+    return labels

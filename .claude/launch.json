@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "pdmd-compare",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["E:\\desktop\\ClaudeProjects\\project_v100\\setup\\serve-page.js", "E:\\desktop\\ClaudeProjects\\project_v100\\outputs\\pdmd-2026-11-07", "8765"],
+      "port": 8765
+    },
+    {
+      "name": "tests-1107",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["E:\\desktop\\ClaudeProjects\\project_v100\\setup\\serve-page.js", "E:\\desktop\\ClaudeProjects\\project_v100\\outputs", "8766"],
+      "port": 8766
+    }
+  ]
+}

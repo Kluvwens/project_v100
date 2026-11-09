@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# (Re)start llama-server (mistrjirka v100-optimized fork) in tmux session "llm" on :8080, LAN-visible.
+# Uses the fork's tested V100 32 GB Qwen3.8-27B preset plus MTP speculative decoding (draft 2: 32 -> 53 tok/s,
+# +2.8 GB VRAM). Stop ComfyUI first: both won't fit in VRAM.
+#   bash start-llm.sh [model.gguf]
+MODEL=${1:-$HOME/models/llm/Qwen3.8-27B-Q4_K_M.gguf}
+
+tmux kill-session -t llm 2>/dev/null && sleep 2
+tmux new -d -s llm "$HOME/llm/llama-volta/build/bin/llama-server --model $MODEL --alias qwen \
+    --device CUDA0 --split-mode none --gpu-layers all --fit off \
+    --ctx-size 131072 --parallel 1 --batch-size 4096 --ubatch-size 4096 \
+    --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+    --spec-type draft-mtp --spec-draft-n-max 2 \
+    --jinja --host 0.0.0.0 --port 8080 2>&1 | tee $HOME/llm/server.log"
+
+for _ in $(seq 1 90); do
+    curl -s -m 2 http://127.0.0.1:8080/health | grep -q ok && { echo "llama-server up: $MODEL"; exit 0; }
+    sleep 2
+done
+echo "llama-server did not come up; last log lines:"
+tail -20 "$HOME/llm/server.log"
+exit 1

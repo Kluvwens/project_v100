@@ -1,0 +1,244 @@
+# V100 local-AI server: status as of 2026-10-28
+
+## Hardware and base stack
+
+- **Box:** headless `v100`, user `alara`, SSH key auth from this PC. Since 2026-10-29 it's in another room on Wi-Fi only. The router hands out its address by DHCP (192.168.0.12 on 2026-10-29; it was .213 before). Once `headless.sh` has been run with avahi, it's also reachable as `v100.local`. On Ethernet it's 192.168.0.81. It's shut down at night.
+- **Wi-Fi:** TP-Link Archer T3U (RTL8812BU, in-kernel `rtw_8822bu` driver) on 5 GHz, config in `/etc/netplan/60-wifi.yaml`. Ethernet is preferred when plugged in (route metric 100 vs 600).
+- **Running without monitor, keyboard and Ethernet:** `setup/headless.sh` (run once with sudo) does three things at every boot. It turns Wi-Fi power saving off, through a service tied to the interface, because a udev rule matching `wlx…` never fires while the adapter is still called `wlan0`. It sets the 200 W GPU limit with persistence mode on, because without persistence mode the limit is lost when the GPU goes idle. And it installs avahi, which gives the `v100.local` name. Tested 2026-10-29: the box boots fine with no monitor, keyboard or Ethernet (about 30 s), and no boot step waits for Ethernet. The R7 370 stays in, because the i7-5820K has no built-in graphics. Wake-on-LAN only works over Ethernet, so power it on with the button, or set the BIOS to power on when AC power returns and use a smart plug.
+- **Parts:**
+  - Tesla V100 PCIe 32 GB (sm_70, fan shroud)
+  - i7-5820K
+  - ASRock X99 Extreme4
+  - 32 GB RAM, with another 32 GB planned
+  - Radeon R7 370 for the console
+- **OS and drivers:** Ubuntu Server 24.04.5. NVIDIA 580-server driver, the last branch that supports Volta. CUDA 12.9 toolkit at `/usr/local/cuda`.
+- **Hard limits for this card:** no CUDA 13, no `-open` driver, no cu128+ PyTorch (all of these dropped sm_70). PyTorch must come from the **cu126** index (2.14.1).
+- **Disk and swap:** LV at 455 GB, `/swap.img` at 48 GB.
+- **Other software:** Docker with the NVIDIA toolkit, and Ollama, installed.
+
+## ComfyUI
+
+- **Location:** ComfyUI 0.43 at `~/ComfyUI` (venv), updated 2026-10-30 to commit b5a43215 for the SOL VAE. Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
+- **Start:** `bash ~/start-comfy.sh` runs it in tmux session `comfy` on :8188, with `--fp16-unet` by default. The log is at `~/comfy.log`.
+- **comfy_kitchen:** the `cuda` and `triton` backends are off, because ComfyUI wants cu130. The eager backend handles nvfp4/fp8 dequantization.
+
+## MiniMax H3 (text to video+audio)
+
+### Models in use (~42 GB total)
+
+| Part | File | Size |
+|---|---|---:|
+| DiT | `minimax_h3_fl2va_pruned_fp8_scaled` | 20.0 GB |
+| Text encoder (Qwen3-VL 32B) | `qwen3vl_32b_minimax_h3_nvfp4_awq` | 15.0 GB |
+| Video VAE | `minimax_h3_sol_vae_fp16` (SOL: stock encoder + distilled decoder, 3.7x faster decode, default since 2026-10-30); stock `minimax_h3_video_vae_fp16` kept for a ComfyUI rollback | 3.6 GB (+ 5.0 GB stock) |
+| Pika H3 Flex LoRA (6 step; replaced the 8-step turbo LoRA, deleted 2026-10-29) | `pika_h3_flex_fl2va_comfy_bf16` (+ `pika_h3_flex_ref2va_comfy_bf16` for reference-to-video, with `minimax_h3_ref2va_pruned_fp8_scaled`, 21 GB) | 2.0 GB each |
+| Audio VAE | `minimax_h3_audio_vae_fp32` | 0.6 GB |
+
+The test workflow is `setup/h3-test.py`: Pika LoRA, 6 steps, `lcm` sampler with the Pika `ManualSigmas`, no CFG (pass a step count for `res_multistep`/`simple`). The speed table below was measured with the old 8-step LoRA.
+
+### Speed (864x480, 8 steps)
+
+| Stage | 5 s clip | 10 s clip |
+|---|---|---|
+| Stock ComfyUI (falls back to fp32 compute) | 15m36, ~108 s/step | n/a |
+| fp16 with fp32 islands, PyTorch SDPA | 5m08, 22.6 s/step | 11m46, 78.6 s/step |
+| **plus FlashAttention-V100 (current)** | **3m23, 17.7 s/step** | **8m48, 47.0 s/step** |
+| plus LightX2V **4-step** LoRA (0.75, er_sde) | sampling 70 s | not run. Too soft and grainy; deleted 2026-10-29. |
+| plus Taomate **3-step** LoRA (1.0, res_multistep) | sampling 53 s | not run. Worse than the 4-step; LoRA deleted. |
+| 8-step + EasyCache 0.5 | sampling 107 s (skips 2 of 8 steps) | — |
+
+- **Reference outputs:** `outputs/reference_5s_864x480.mp4` and `outputs/reference_10s_864x480.mp4`.
+- **Memory:** VRAM shows ~32 GB because ComfyUI fills free VRAM as a cache; that isn't a hard requirement. System RAM is the tight spot, since the 42 GB of models don't fit in 31 GB. That's why ComfyUI evicts and reloads models and sometimes swaps.
+
+### The `v100_fp16` custom node
+
+The source is `setup/v100_fp16/__init__.py`, deployed to `~/ComfyUI/custom_nodes/v100_fp16`. It does two things.
+
+**1. fp16 compute with fp32 islands.** H3 only declares bf16/fp32, so ComfyUI ran it in fp32. Plain fp16 produced NaNs (black video, audio encode error). The node follows 1Cat-vLLM's SM70 recipe:
+- Only the attention/MLP GEMMs run in fp16, on inputs scaled per row by a power of two.
+- The residual stream, AdaLN, text projection, token refiner and SwiGLU product stay fp32.
+- **Extra fix not in 1Cat:** block 49's fc2 output exceeds fp16 even from the scaled input. Rows that come back non-finite are recomputed with the input divided by a further 2^8.
+
+**2. FlashAttention-V100 attention.**
+- **Source:** 1Cat-vLLM's H3 kernel (non-causal D128, CUTLASS sm70 TensorOp, fp32 softmax/accumulation), built as a torch extension.
+- **vs PyTorch SDPA:** ~54 TFLOPS against 25–32. Error is at fp16 rounding level, and output is visually identical.
+- **Fallback:** if the extension isn't built, the node uses SDPA.
+
+**Environment switches** (set when starting ComfyUI):
+- `V100_H3_FLASH=0`: use SDPA instead of the kernel.
+- `V100_FP16_DEBUG=1`: log the first op/block that goes non-finite. This syncs per block, so it's slow.
+- `V100_PROFILE=N`: torch-profile the Nth H3 forward and write a table to `~/h3-profile.txt`.
+- `V100_H3_FP32_ISLANDS=0`: disable the precision patch (gives NaNs; for comparison only).
+
+**Same seed, different clip (checked 2026-10-30):** with a LoRA (Pika) on the fp8 H3 file, the first run after the model loads differs slightly from later runs on the already-loaded model (MAE ~8–10/255; small details such as a few seagulls change, but composition doesn't). The cause is ComfyUI's dynamic VRAM, not this node. The first cast of each weight applies the LoRA exactly in fp16, then caches the patched weight requantized to fp8 (stochastic rounding) for later steps and runs. How much of it is cached depends on what ran before. Without a LoRA, reruns are byte-identical. Quality is the same either way, but for A/B tests, unload models first. `h3-compare.py` does this, and `h3-determinism.py` reproduces the effect.
+
+**Amduraznak/minimax-h3-fp16-fix (A/B, 2026-10-30):** same idea with fixed output scales and SDPA. On our ComfyUI it crashes ("aimdo memory compile error") unless `--disable-comfy-compiler` is set; with that flag it runs at 21.98 vs our 16.74 s/step, with similar quality. We aren't using it.
+
+**Profile of a 10 s step (before FlashAttention):**
+- Attention: 68% of GPU time
+- GEMMs: 21%
+- fp32 scaling, norm and elementwise work: ~7%
+- GPU idle: none
+
+### Rebuilding the attention kernel
+
+The sources are in `setup/h3attn/src` (from 1Cat-vLLM, see `UPSTREAM.md`, `LICENSE`, `1CAT_COMMIT`). On the server, `~/h3attn` holds:
+- CUTLASS v4.4.2 at `~/h3attn/cutlass`, the revision 1Cat pins
+- the build output `~/h3attn/build/h3_flash_v100.so`
+
+To rebuild, run this on the server (it needs ninja in the venv, which is already installed):
+
+```bash
+~/ComfyUI/venv/bin/python ~/h3attn/build.py
+```
+
+To recheck correctness and speed against SDPA:
+
+```bash
+~/ComfyUI/venv/bin/python ~/h3attn/bench.py
+```
+
+## Image models (ComfyUI)
+
+**Rules for this card:**
+- **No int8 or w4a8 files.** `torch._int_mm` fails on Volta ("addmm_cuda not implemented for 'Int'"). That rules out every `int8_convrot` and `w4a8` file, including the local `kromaKrea2_opd.safetensors` W8A8 copy.
+- **Use fp16 or fp8 files.** bf16 originals were converted to fp16 with `setup/to_fp16.py`. It streams one tensor at a time, keeps fp32 tensors, and leaves any tensor that would overflow fp16 as bf16 (none did). It reports values that underflow to zero; there were a few thousand per model, all below 6e-8.
+- **int8-only releases** (`int8_convrot` / `int8_tensorwise`) are decoded instead: `setup/int8_to_fp16.py in out template_fp16` writes plain fp16 in the exact layout of an existing fp16 file of the same model (MOSS: `moss_image_sft_fp16`), e.g. PornMaster Moss MIX V2 (2026-11-08). For H3 use `setup/int8_to_fp8_scaled.py` (scaled fp8 layout).
+- **fp8 trade-off:** fp8 halves disk and RAM. VRAM and speed are the same, because ComfyUI (with `--fp16-unet`) upcasts to fp16 at load, at a small precision cost.
+
+| Model | Files | 1024x1024 | Settings |
+|---|---|---|---|
+| Krea 2 **Wulver v0.5** turbo (Vaelico) | `Wulver_v0.5_fp8_e4m3fn` (12.8 GB) | 1.78 s/step, **14.7 s** warm | 8 steps, CFG 1, **er_sde**/simple (crisper than euler) |
+| Krea 2 **Kroma v0.3.1 turbo OPD** (lodestones) | `kroma-v0.3.1-turbo-opd_fp8_scaled` (13.1 GB, scaled fp8 made with `to_fp8_scaled.py`; near-identical to fp16) | 2.05 s/step, ~18 s warm; ~46 s cold load | 8–12 steps, CFG 1–1.5, **er_sde**/simple |
+| **MOSS-Image SFT** | `moss_image_sft_fp16` (10.2 GB) | 1.8 s/step, 45 s for 25 steps | template: 25 steps, CFG 2.5, er_sde/simple, SLG layer 22 for 0–50% |
+| **Anima** finetunes (2B, Cosmos-Predict2): animaika v49, novaFurry v30, novaOrange v30A, rdbt v30 BaseSma, realDream V5 | `<name>_fp16` (4.0 GB each), converted from bf16 (rdbt shipped fp16) | 0.75 s/step, **22 s** for 30 steps, ~30 s per image; with Turbo LoRA **3.5 s** | 30 steps, CFG 4.5, er_sde/simple, README's negative prompt. Turbo (preferred): `anima-turbo-lora-v0.2` at **0.6, 14 steps**, CFG 1, euler (~5 s). It somewhat flattens the painterly finetunes, has no negative prompt, and composes differently from the 30-step render. |
+| **MOSS SFT + akhaliq 4-step LoRA** (best for SFT) | `moss_image_sft_fp16` + `moss_image_sft_4step_v2.0` (1.2 GB); the 3-step draft LoRA was deleted 2026-10-31 | **2.7 s** sampling | exactly 4 steps, CFG 1, euler/simple |
+| MOSS SFT or **Kromoss** + **8-step DMD2 LoRA** | `moss_image_sft_fp16` / `kromoss_fp16` + `kromoss_8step_dmd2_lora` (1.2 GB, fp32) | 0.8 s/step, **6 s** sampling | 8 steps, CFG 1, euler/simple, LoRA strength 1 |
+
+**Smaller fp8 text encoders** (tested 2026-10-28; both load through the normal CLIPLoader):
+
+| Encoder | fp8 file | Size vs fp16 | Same-seed result |
+|---|---|---|---|
+| Krea 2 | `qwen3vl_4b_fp8_scaled` (official Comfy-Org) | 5.2 vs 8.5 GB | near-identical (mean pixel diff 3.9/255) |
+| MOSS | `qwen3.5_9b_fp8_gptq` | 9.9 vs 18.4 GB | same scene and composition, small layout shifts (diff 13.3/255) |
+
+- **MOSS fp8 source:** sorryhyun's GPTQ-calibrated `MOSS-Image-Qwen3.5-9B-fp8`.
+- **MOSS fp8 key rename:** its tensor names lacked the `model.` prefix, so ComfyUI misdetected it as SD1 CLIP. `setup/rename_keys.py` fixes that by rewriting only the header.
+
+**Shared parts:**
+- **Krea 2 models:** text encoder `qwen3vl_4b_fp8_scaled` (CLIPLoader type `krea2`), VAE `qwen_image_vae`.
+- **Anima models:** text encoder `qwen_3_06b_base_fp16` (CLIPLoader type `stable_diffusion`; ComfyUI detects Anima from the file). VAE is the same `qwen_image_vae` as Krea 2.
+  - Optional community VAEs on Civitai need a login to download: HDR VAE (`hdrVAEAnimaKrea2QWEN_fp32`, also for Krea 2) and `QwenimageVAE_liquid1087` v7 (cleaner lineart/fill edges).
+- **MOSS models:** text encoder `qwen3.5_9b_fp8_gptq` (type `moss_image`), VAE `flux2-vae_small`. The VAE is byte-identical in both the Comfy-Org and Kromoss repos, so it was downloaded once.
+- **fp16 encoders removed:** the fp8 encoders are the defaults in the test scripts and the Wulver workflow, and the fp16 encoders were deleted (2026-10-28).
+- **Getting the fp8 encoders again:**
+  - Krea 2: `bash get-krea2.sh fp8te`.
+  - MOSS: `get-moss.sh` downloads `qwen35_9b_fp8_e4m3fn`. Then run `python3 rename_keys.py qwen35_9b_fp8_e4m3fn.safetensors qwen3.5_9b_fp8_gptq.safetensors model.` and delete the original.
+
+**Precision:**
+- **Krea 2:** allows fp16 natively.
+- **MOSS-Image:** declares bf16/fp32 only, so the `v100_fp16` node adds fp16. It runs clean in plain fp16 (checked with `V100_FP16_DEBUG=1`) because its `situ` MLP activation is soft-capped (|out| ≤ 100). Unlike H3, no fp32 islands were needed.
+
+**Scripts:**
+- Downloads (all SHA-256-verified): `get-krea2.sh` (`kroma` argument for Kroma) and `get-moss.sh`. They fetch the bf16 originals, which were then converted with `to_fp16.py` and deleted (2026-10-28). If you rerun them, convert and delete again, and name the output `<name>_fp16.safetensors` so the tests and workflow still find it. Kroma: convert the fp16 result with `to_fp8_scaled.py <in> kroma-v0.3.1-turbo-opd_fp8_scaled.safetensors <template>`, where the template is the header of Comfy-Org's `krea2_turbo_fp8_scaled` (Krea-2 repo).
+- Tests:
+  - `krea2-test.py [w h [seed [model [te]]]]`
+  - `moss-test.py [--model F] [--lora] [--size W H] [--seed N] [--te F]`
+  - `anima-test.py --model F [--turbo] [--size W H] [--seed N] [--vae F]`
+  - `anima-rating-test.py out.png [--round 1|2] [--models …] [--prompts …]`: contact sheet showing whether `safe` holds on the bot's fast graph, run from `~` with the ComfyUI venv
+- `Wulver_workflow.json` is in ComfyUI's workflow list.
+- Reference image: `outputs/reference_krea2_wulver_1024.png`.
+
+## LLM: Qwen3.8-27B on llama.cpp (V100 fork)
+
+- **Fork:** `mistrjirka/llama.cpp`, branch `v100-optimized` (commit `3739705b1`).
+  - Cloned and built at `~/llm/llama-volta` using the fork's SM70 guide: CUDA 12.9, arch 70, CUDA graphs, no web UI.
+  - The build took ~10 min. `cmake` and `ninja` come from the small venv `~/llm/tools`, so no sudo was needed.
+  - OpenSSL wasn't found, so only llama.cpp's own HTTPS model downloads are disabled.
+- **Model:** bartowski `Qwen3.8-27B-Q4_K_M.gguf` (17.4 GB) at `~/models/llm/`. Its SHA-256 matches Hugging Face's.
+- **Start:** `bash ~/start-llm.sh [model.gguf]` runs it in tmux session `llm` on :8080 (LAN-visible).
+  - It uses the fork's tested V100 32 GB preset: 131k context, batch/ubatch 4096, flash-attn, q8_0 KV cache.
+  - Log: `~/llm/server.log`.
+- **API:** OpenAI-compatible at `http://192.168.0.81:8080/v1`, with model name `qwen`.
+
+**Measured with `setup/llm-test.py`:**
+
+| Measure | Result |
+|---|---|
+| VRAM | 22.8 GB with the 131k context allocated |
+| Generation, short context | 32 tok/s; **53 with MTP** |
+| Generation, 22k-token context | 29 tok/s; **50 with MTP** |
+| Prompt processing, 22k tokens | 1,050 tok/s |
+
+**Notes:**
+- The model thinks before answering; reasoning comes back in `reasoning_content`.
+- MTP (speculative decoding with the model's extra prediction heads) is **on** in `start-llm.sh` (`--spec-type draft-mtp --spec-draft-n-max 2`). It costs +2.8 GB VRAM. See `OPTIMIZATIONS.md` for the per-model community tips.
+- Don't build with `GGML_CUDA_FORCE_MMQ=ON` for dense Qwen; the fork's docs say it's slower.
+- ComfyUI and llama-server can't share the GPU. Stop one before starting the other: `tmux kill-session -t comfy` or `tmux kill-session -t llm`.
+
+## ComfyUI workflows
+
+- **Where:** the tested settings are saved as ComfyUI workflows in the **sidebar → Workflows → `v100/`** (25 workflows). They cover:
+  - Krea 2 Wulver and Kroma, each with and without hi-res
+  - MOSS SFT: 4-step and 25-step template
+  - Kromoss DMD2
+  - Anima at 30 steps and turbo 0.6/14, each with and without hi-res
+  - H3 Pika Flex text/frames to video, 6 steps (set length to 124 for 5 s, 243 for 10 s); the old 8-step workflow was removed 2026-10-29
+  - **H3 reference to video**, 20 steps (official template default) (the 4-step ref2v LoRA variant and its file were deleted 2026-10-29; use the Pika reference workflow). Uses the `minimax_h3_ref2va_pruned_fp8_scaled` model (21 GB) and up to 9 reference images, 3 videos and 3 audios, referred to as `<Picture 1>`, `<Video 1>`, `<Audio 1>` in the prompt. Sample reference: `input/v100_ref_fox.png`. The 20-step version hasn't been run.
+  - **H3 Pika Flex** (added 2026-10-29): text/first/last-frame to video and reference to video with the Pika H3 Flex LoRAs, 6 steps (lcm + ManualSigmas). 5 s text-to-video: 2m58 total. Reference video with a picture, a video (with its sound) and a sound clip: 8m42 (~63 s/step; the reference video roughly doubles the tokens). Details in `OPTIMIZATIONS.md`.
+  - (DaSiWa Hybrid V4 finetune: tested 2026-10-30 and deleted. It's stock ref2va plus a tiny finetune, with no benefit over stock H3. Stock ref2va can also drive frame mode, a bit softer than fl2va. Details in `OPTIMIZATIONS.md`.)
+- **Seeds** are set to randomize.
+- **Rebuilding:** `python3 setup/make-workflows.py` (on the server, with ComfyUI running) regenerates them from the live node definitions.
+
+## Discord bot
+
+- **What it is:** a bot that lets friends use ComfyUI from Discord, with `/imagine` (8 image models; realDream is left out of the bot), `/video` (Pika H3 Flex, the only video model, with optional start and end images), `/video_ref` (up to 5 references: pictures, 1 video, up to 3 sounds; shrunk by `media.py` first), `/queue` and `/cancel`. Jobs run one at a time.
+- **Where:** source in `setup/discord-bot/`, deployed to `~/discord-bot/` (venv installed). Setup steps, config and behavior are in `setup/discord-bot/README.md`.
+- **Tested 2026-10-28 without Discord** (`test-graphs.py`):
+  - All 9 models, all 5 shapes, plus full and hi-res quality.
+  - A 5 s portrait H3 clip from a start image: 5m13s including reloading the models, 1.8 MB, audio OK.
+  - 2026-10-29, Pika: start + end image 3m00 (`outputs/test_pika_first_last_5s.mp4`); picture + video with sound + sound 8m42 (`outputs/test_pika_ref_image_video_audio_5s.mp4`), VRAM peaked at the full 32 GB without an OOM, RAM at 30 GB + ~3 GB swap. Deployed and restarted the same day. Not yet tried from Discord itself.
+- **Live since 2026-10-29** as "Purri Bot", running as the systemd service `v100-bot` (enabled at boot; logs in `journalctl -u v100-bot`).
+- **Restarts are safe** (since 2026-10-29): the queue and the running job are saved to `state.json`. After a restart the bot re-queues waiting jobs and waits for the job ComfyUI is already running, then posts its result. **Again** buttons keep working because they look the request up in `jobs.jsonl` by job number. Tested with a job whose bot side was killed mid-run.
+- **Anima rating tag:** without one, the Anima finetunes drift NSFW (nude on a harmless prompt), so the bot always adds a rating tag, `safe` by default. Even with `safe`, about half of short casual prompts still come out NSFW at fast quality (tested 2026-10-31; see `PROMPTING.md`). Fast stays at CFG 1 by choice, and the bot's help warns about it.
+- **H3 start/end images:** the bot adds the frame-alignment line that the H3/Pika prompt guides want first (`h3_prompt` in `graphs.py`). Per-model prompt conventions are in `PROMPTING.md`.
+
+## Power and temperature
+
+- **Idle:** 34 W and 33C.
+- **Long H3 runs at the default 250 W:** about 216 W average, peaking at 83C (the V100's thermal target) with brief power and thermal throttling.
+- **At 220 W:** the same run is only 1.3% slower, peaks at 77C, and stops thermal throttling.
+- **At 200 W (the limit since 2026-11-04):** the bot's Pika H3 job is 3.5% slower than at 220 W (17.4 vs 16.9 s/step) and peaks about 4C cooler (72 vs 76C). A kernel sweep from 140 to 250 W (`setup/plbench.py`) found 180–200 W the most energy-efficient, with speed dropping steeply below 180 W. LLM generation isn't affected by any limit down to 140 W. Details are in OPTIMIZATIONS.md.
+- **Setting it:** `sudo nvidia-smi -pl 200`, which resets at reboot. Once `setup/headless.sh` has run, the `nvidia-power-limit` service sets it at every boot.
+- **Fans:** the shroud fan runs from a hardware fan hub at fixed speed; the GPU reports no fan speed.
+- **To revisit:** once the planned PWM hub and GPU-temp fan curve are in, re-test 200 vs 220 W with the curve active (see "GPU power limit" in OPTIMIZATIONS.md). 200 W was chosen partly because the fans can't ramp up yet.
+- **Continuous log (since 2026-10-29, after the move):** a cron job runs `templog.sh` every minute and takes 4 samples, one every 15 s. They go to `~/templog/YYYY-MM.csv`: GPU and HBM temperature, power, load, SM clock, throttle reasons, CPU package temperature, the idle Radeon's temperature (a stand-in for case air), load average and Wi-Fi signal, plus (since 2026-10-30) the V100's lifetime ECC error counts, retired pages and pending retirement. That's about 7 MB a month. As of 2026-10-30 the card has 0 ECC errors (lifetime), 0 retired pages, and no Xid errors in any boot. `templog-report.py [days]` prints a summary for each day.
+- **Details:** see `OPTIMIZATIONS.md`.
+
+## Scripts in `setup/` (also in the server's home folder)
+
+| Script | Purpose |
+|---|---|
+| `start-comfy.sh` | (re)start ComfyUI in tmux; extra args are passed through |
+| `start-llm.sh [model.gguf]` | (re)start llama-server in tmux `llm` on :8080 with the V100 Qwen preset |
+| `llm-test.py` | short and ~22k-token chat requests against :8080; prints server-side speeds |
+| `h3-test.py [w h secs [steps]]` | queue one H3 job through the API and report timing |
+| `run-h3-test.sh [w h secs [steps]]` | run `h3-test.py` while logging GPU/RAM/swap, then print peaks and the ComfyUI log |
+| `h3img-test.py case …` | H3 as an image model or editor (one frame, needs the `h3_single_frame` node): `t2i_<name>` or edit cases on the Qwen test pictures; env knobs `MP`, `LORA=pika`, `VAE`, `WRAP=1`; results in `~/h3img/` |
+| `grab-frames.py in.mp4 out.png` | 4-frame contact sheet plus brightness stats (catches black/NaN output) |
+| `get-h3.sh`, `verify-h3.sh`, `dump-template.py` | H3 model download, verification, template dump |
+| `v100-setup.sh`, `wifi-setup.sh`, `gpu-check.py` | initial server setup |
+| `headless.sh` | run once with sudo: Wi-Fi power saving off, 200 W GPU limit with persistence mode, avahi (`v100.local`) |
+| `templog.sh`, `templog-report.py [days]` | temperature/power/Wi-Fi log every 15 s from cron (`* * * * * bash $HOME/templog.sh`), daily summary |
+
+## Open items
+
+- ~~**4-step turbo LoRA**~~: tested (too soft), then replaced by Pika H3 Flex (6 steps) on 2026-10-29.
+- **Anima VAEs:** if wanted, download the Civitai VAEs in a browser, drop them in the project folder, then copy them to `models/vae/` and check their SHA-256 against Civitai's listing.
+- **RAM upgrade to 64 GB:** all H3 parts would stay cached in RAM, so there'd be no reloads or swap between runs.
+- **LLM tuning:** try MTP, and Q5 (bartowski Q5_K_M or unsloth UD-Q5_K_XL, which hit the fork's Q5_K kernels), and compare with `llama-bench`. Gemma 4 31B is also untried.
+- **Gemini runbook (`Below is the consolidated, agent-re.txt`):** treat with caution.
+  - Its cu124 torch / xformers 0.0.29 pins are wrong for this box.
+  - Its "scrubber" script is unnecessary.
+  - The FearL0rd flash-attention node is unverified.
+- **Longer clips and other LoRAs:** these may push other layers past fp16. If a video comes out black, run once with `V100_FP16_DEBUG=1`.

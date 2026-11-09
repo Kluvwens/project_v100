@@ -1,0 +1,142 @@
+# Run the bot's graphs straight through ComfyUI, without Discord, and save the results to test-out/.
+#   venv/bin/python test-graphs.py              every image model at fast quality, plus hi-res and full
+#   [LORA=mystic|nsfwanime|…] venv/bin/python test-graphs.py video [start] [end]  one 5 s portrait Pika clip, from
+#                                               start/end images (LORA: a graphs.VIDEO_LORAS key, also for ref)
+#   [REF_PIXELS=n SEED=n TAG=x] venv/bin/python test-graphs.py ref FILE...  one 5 s Pika reference clip (pictures, videos, sounds
+#                                               by extension, shrunk with media.py like the bot does)
+#   (imagine and edit also take LORA=a graphs.IMAGE_LORAS key, e.g. LORA=furry)
+#   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref|refadapter)
+#   [QUALITY=fast|full|hires SEED=n NEGATIVE=…] venv/bin/python test-graphs.py imagine MODEL "PROMPT" [shape]   one /imagine
+#   [QUALITY=fast|full|hires MODEL=h3|h3full|h3chroma|qwen21base|qwen21 SHAPE=wide…] venv/bin/python test-graphs.py edit "PROMPT" PICTURE [PICTURE2…]
+#                                               one /edit
+import asyncio
+import os
+import sys
+import time
+
+import graphs
+import media
+from comfy import Comfy
+
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-out")
+ANIMA = "1girl, solo, fox girl, orange hair, fox ears, green hooded cloak, standing on a cliff, sunset"
+SCENE = "A red fox adventurer in a green cloak stands on a mossy cliff at golden hour, painterly fantasy art."
+TEXT = 'A cozy bookshop on a rainy evening, a hand-painted sign reads "MOSS & PAGES". Cinematic photograph.'
+
+
+def image_cases():
+    shapes = list(graphs.SHAPES)
+    for i, (key, (_, family, _)) in enumerate(graphs.IMAGINE_MODELS.items()):
+        prompt = ANIMA if family == "anima" else TEXT if family in ("moss", "kromoss") else SCENE
+        yield key, {"model": key, "prompt": prompt, "shape": shapes[i % len(shapes)], "quality": "fast",
+                    "negative": "", "rating": "safe", "seed": 42}
+    if sys.argv[1:2] == ["anima"]:
+        return
+    yield "animaika-full", {"model": "animaika", "prompt": ANIMA, "shape": "portrait", "quality": "full",
+                            "negative": "hat", "seed": 42}
+    yield "animaika-hires", {"model": "animaika", "prompt": ANIMA, "shape": "square", "quality": "hires",
+                             "negative": "", "seed": 42}
+    yield "wulver-hires", {"model": "wulver", "prompt": SCENE, "shape": "landscape", "quality": "hires",
+                           "negative": "", "seed": 42}
+
+
+async def run(c, name, graph, timeout):
+    t0 = time.time()
+    last = [None]
+
+    async def progress(node, value, mx):
+        if node != last[0]:
+            print(f"  {time.time() - t0:5.0f}s {node}", flush=True)
+            last[0] = node
+
+    files = await c.run(graph, on_progress=progress, timeout=timeout)
+    for fname, data in files:
+        path = os.path.join(OUT, f"{name}{os.path.splitext(fname)[1]}")
+        with open(path, "wb") as f:
+            f.write(data)
+        print(f"{name}: {time.time() - t0:.0f}s -> {path} ({len(data) / 2 ** 20:.1f} MB)", flush=True)
+
+
+async def main():
+    os.makedirs(OUT, exist_ok=True)
+    c = Comfy("http://127.0.0.1:8188")
+    try:
+        if sys.argv[1:2] == ["video"]:
+            args = sys.argv[2:]
+            p = {"prompt": "The camera slowly pushes in as the fox adventurer turns and walks along the cliff "
+                           "path, cloak blowing in the wind. Audio: wind, footsteps on gravel, distant birds.",
+                 "seconds": 5, "shape": "portrait", "seed": 42, "lora": os.environ.get("LORA")}
+            for key, path in zip(("first_frame", "last_frame"), args):
+                with open(path, "rb") as f:
+                    png, _ = media.image(f.read())
+                p[key] = await c.upload(png, "test-" + os.path.basename(path) + ".png")
+            name = "pika-portrait" + "".join(f"-{k[:-6]}" for k in ("first_frame", "last_frame") if k in p) + \
+                (f"-{p['lora']}" if p["lora"] else "")
+            await run(c, name, graphs.video(p), 1800)
+        elif sys.argv[1:2] == ["imagine"]:
+            p = {"prompt": sys.argv[3], "model": sys.argv[2], "shape": sys.argv[4] if len(sys.argv) > 4 else "square",
+                 "quality": os.environ.get("QUALITY", "fast"), "negative": os.environ.get("NEGATIVE", ""),
+                 "rating": "safe", "seed": int(os.environ.get("SEED", 42)), "lora": os.environ.get("LORA")}
+            if os.environ.get("CHARACTER"):  # a character picture for the Anima Ref Adapter (Anima models)
+                with open(os.environ["CHARACTER"], "rb") as f:
+                    png, _ = media.image(f.read())
+                p["character"] = await c.upload(png, "test-character.png")
+                p["char_adapter"] = os.environ.get("CHAR_ADAPTER")  # snapref (default) or refadapter
+            graph, note = graphs.image(p, "masterpiece, best quality, score_8, ")
+            if note:
+                print("note:", note, flush=True)
+            await run(c, f"imagine-{p['model']}-{p['quality']}-{p['shape']}{'-char' if p.get('character') else ''}",
+                      graph, 900)
+        elif sys.argv[1:2] == ["edit"]:
+            p = {"prompt": sys.argv[2], "model": os.environ.get("MODEL", graphs.EDIT_MODEL),
+                 "quality": os.environ.get("QUALITY", "fast"),
+                 "shape": os.environ.get("SHAPE"), "negative": "", "seed": int(os.environ.get("SEED", 42)), "refs": [],
+                 "lora": os.environ.get("LORA")}
+            for i, path in enumerate(sys.argv[3:]):
+                with open(path, "rb") as f:
+                    png, size = media.image(f.read())
+                p["refs"].append({"kind": "image", "file": await c.upload(png, f"test-edit-{i}.png"),
+                                  "size": list(size)})
+            graph, note = graphs.image(p)
+            if note:
+                print("note:", note, flush=True)
+            await run(c, f"edit-{p['model']}-{p['quality']}-{len(p['refs'])}{'-' + p['shape'] if p['shape'] else ''}",
+                      graph, 900)
+        elif sys.argv[1:2] == ["ref"]:
+            p = {"prompt": "<Picture 1> the fox adventurer runs along the beach from <Video 1>, waves rolling in. "
+                           "Audio: the sound of <Audio 1>, plus the music from <Audio 2>.",
+                 "seconds": 5, "shape": "landscape", "seed": int(os.environ.get("SEED", 42)), "refs": [],
+                 "lora": os.environ.get("LORA")}
+            for i, path in enumerate(sys.argv[2:]):
+                with open(path, "rb") as f:
+                    data = f.read()
+                ext, t0 = os.path.splitext(path)[1].lower(), time.time()
+                base = f"test-{i}-" + os.path.splitext(os.path.basename(path))[0]
+                if ext in (".png", ".jpg", ".jpeg", ".webp"):
+                    png, size = media.image(data)
+                    r = {"kind": "image", "file": await c.upload(png, base + ".png")}
+                elif ext in (".mp4", ".webm", ".mov", ".mkv"):
+                    mp4, sound, secs, size = media.video(data, graphs.VIDEO_FRAMES[5], int(os.environ.get("REF_PIXELS", media.VIDEO_PIXELS)))
+                    r = {"kind": "video", "file": await c.upload(mp4, base + ".mp4")}
+                    if sound:
+                        r["sound"] = await c.upload(sound[0], base + ".wav")
+                    size = (*size, f"{secs:.2f}s", f"sound {sound[1]:.2f}s" if sound else "silent")
+                else:
+                    wav, secs = media.audio(data, 15)
+                    r = {"kind": "audio", "file": await c.upload(wav, base + ".wav")}
+                    size = f"{secs:.2f}s"
+                print(f"{path} -> {r} {size} ({time.time() - t0:.1f}s)", flush=True)
+                p["refs"].append(r)
+            print("labels:", graphs.ref_labels(p["refs"]), flush=True)
+            await run(c, "pika-ref-" + "-".join(r["kind"] for r in p["refs"]) + os.environ.get("TAG", ""), graphs.video(p), 3600)
+        else:
+            for name, p in image_cases():
+                graph, note = graphs.image(p, "masterpiece, best quality, score_8, ")
+                if note:
+                    print(f"{name}: note: {note}")
+                await run(c, name, graph, 900)
+    finally:
+        await c.close()
+
+
+asyncio.run(main())
