@@ -39,7 +39,7 @@ Git ignores `outputs/`, `server-backup/` and model files. It lives on the same d
 
 ## Upgrades (manual since 2026-11-09)
 
-Automatic upgrades are off once `sudo bash ~/upgrades-off-remove-ollama.sh` has been run on the server (it also removes Ollama). An NVIDIA library upgraded under a running system breaks every new GPU process until a reboot, and the box now stays up for days.
+Automatic upgrades are off (`setup/upgrades-off-remove-ollama.sh`, run 2026-11-09; it also removed Ollama). To turn them back on: `sudo rm /etc/apt/apt.conf.d/99-v100-no-auto-upgrades`. An NVIDIA library upgraded under a running system breaks every new GPU process until a reboot, and the box now stays up for days.
 
 | What | Command |
 |---|---|

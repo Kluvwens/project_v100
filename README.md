@@ -14,7 +14,8 @@
 - **OS and drivers:** Ubuntu Server 24.04.5. NVIDIA 580-server driver, the last branch that supports Volta. CUDA 12.9 toolkit at `/usr/local/cuda`.
 - **Hard limits for this card:** no CUDA 13, no `-open` driver, no cu128+ PyTorch (all of these dropped sm_70). PyTorch must come from the **cu126** index (2.14.1).
 - **Disk and swap:** LV at 455 GB, `/swap.img` at 48 GB.
-- **Other software:** Docker with the NVIDIA toolkit, and Ollama, installed.
+- **Other software:** Docker with the NVIDIA toolkit, installed. Ollama was removed 2026-11-09 (unused; the LLM runs on the llama.cpp fork below).
+- **Upgrades:** automatic upgrades are off since 2026-11-09 (`/etc/apt/apt.conf.d/99-v100-no-auto-upgrades`); upgrade by hand and reboot (see `COMMANDS.md`). pip in the ComfyUI venv is pinned to the cu126 torch builds (`setup/v100-constraints.txt`).
 
 ## ComfyUI
 
