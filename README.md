@@ -83,7 +83,7 @@ The source is `setup/v100_fp16/__init__.py`, deployed to `~/ComfyUI/custom_nodes
 
 ### Rebuilding the attention kernel
 
-The sources are in `setup/h3attn/src` (from 1Cat-vLLM, see `UPSTREAM.md`, `LICENSE`, `1CAT_COMMIT`). On the server, `~/h3attn` holds:
+The sources are in `setup/h3attn/src` (from 1Cat-vLLM, see `UPSTREAM.md`, `LICENSE`, `1CAT_COMMIT`). Since 2026-11-10 they carry our own tuning (query tile kept in shared memory, lazy softmax reference): the layer is 7.7% faster at the 200 W limit, a 5 s clip 3.2% and a 10 s clip 3.8%. `-DH3_STOCK_KERNEL` builds the kernel as imported; the old build is kept in `~/h3attn/build.stock-20261028`. Measurements, tools and how to go back: `setup/h3attn/tune/NOTES.md`. On the server, `~/h3attn` holds:
 - CUTLASS v4.4.2 at `~/h3attn/cutlass`, the revision 1Cat pins
 - the build output `~/h3attn/build/h3_flash_v100.so`
 

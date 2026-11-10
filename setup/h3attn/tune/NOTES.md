@@ -1,8 +1,14 @@
 # Attention kernel tuning (2026-11-10)
 
-**Status: tested, promoted to `../src/`, NOT yet installed on the server.** The server still runs the kernel built
-on 2026-10-28 (`~/h3attn/build/h3_flash_v100.so`). Waiting for the owner's look at
-`outputs/attn-kernel-2026-11-10/compare.html` (launch config `attn-kernel`).
+**Status: installed on the server 2026-11-10 15:07 UTC** (owner's call after looking at
+`outputs/attn-kernel-2026-11-10/compare.html`, launch config `attn-kernel`: "can't tell the difference").
+`~/h3attn/build/h3_flash_v100.so` is the new kernel, checked bit-identical to the tested dev build. The old
+build is kept in `~/h3attn/build.stock-20261028/`, the old sources in `~/h3attn/src.stock-20261028/`.
+
+To go back: with the bot idle, `tmux kill-session -t comfy`, then
+`mv ~/h3attn/build ~/h3attn/build.tuned && mv ~/h3attn/build.stock-20261028 ~/h3attn/build`, then
+`bash ~/start-comfy.sh`. Or, for a single test, start ComfyUI with
+`V100_H3_FLASH_SO=~/h3attn/build.stock-20261028/h3_flash_v100.so`.
 
 ## What changed in the kernel
 
@@ -38,7 +44,13 @@ Shape: 15,444 tokens, 56 heads (a 5 s 864x480 clip), real q/k/v captured from a 
 - Clips: the installed kernel twice gives identical frames, and so does the new kernel twice. Installed vs new:
   mean pixel difference 3.77/255 (30.7 dB) on the 5 s clip, 6.07/255 (26.4 dB) on the 10 s clip. For scale: the
   fused-SwiGLU change adopted 2026-10-29 was 3.45/255, a different seed is 39/255.
-- Where the layer's time goes (ablation builds, installed kernel): Q.K multiply ~42 ms, P.V multiply ~46 ms
+- Other modes, old vs new around the install (`extra-checks.sh`, same seed and order, models unloaded first):
+  start + end image video 20.39 → 19.77 s/step (3.0%), clips 2.08/255 apart (36.9 dB), sharpness 48 both, same
+  distance to the start and end images (3.1 / 4.1). One-frame edits with exact lettering (Pika, 2 MP, `Task:`
+  wrapper): sign text 0.28/255 apart, label text 0.15/255, both exact on both kernels. Text-to-image poster:
+  13.0/255 apart (same layout, all three text lines right on both, different background details: with nothing
+  to anchor it, a 6-step picture from noise is the most sensitive case). Not run: reference videos, extra LoRAs.
+- Where the layer's time goes (ablation builds, old kernel): Q.K multiply ~42 ms, P.V multiply ~46 ms
   (both near the card's ~80 TFLOPS ceiling for this tile size), softmax bookkeeping ~19 ms, the rest ~20 ms
   (about half is converting the probabilities to fp16 and storing them).
 
@@ -53,7 +65,7 @@ Shape: 15,444 tokens, 56 heads (a 5 s 864x480 clip), real q/k/v captured from a 
 - `tune/src/` is the experiment copy with ablation switches (`H3_ABL_*`); `../src/` is the clean version.
 - `v100_fp16` switches added for this: `V100_H3_FLASH_SO=path` (load another build), `V100_ATTN_DUMP=dir`.
 
-## To install (when approved)
+## How it was installed (to repeat after a kernel change)
 
 On the server, with the bot idle:
 
@@ -61,8 +73,6 @@ On the server, with the bot idle:
 2. `mv ~/h3attn/build ~/h3attn/build.stock-20261028` (the running ComfyUI keeps its mapped copy).
 3. `PATH=$HOME/ComfyUI/venv/bin:$PATH ~/ComfyUI/venv/bin/python ~/h3attn/build.py`
 4. `bash ~/start-comfy.sh`, then check the log line `FlashAttention-V100 attention` and one H3 job.
-
-To go back: stop ComfyUI, `rm -r ~/h3attn/build && mv ~/h3attn/build.stock-20261028 ~/h3attn/build`, start it.
 
 ## Ideas left
 
