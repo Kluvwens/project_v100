@@ -53,7 +53,9 @@ Shape: 15,444 tokens, 56 heads (a 5 s 864x480 clip), real q/k/v captured from a 
 - Reference picture and extra LoRA (`more-checks.sh`, 2026-11-10, both kernels from a ≤42 °C start): reference-to-
   video with a picture 18.70 → 18.12 s/step, clips 2.29/255 apart (34.0 dB), sharpness 73 both; furry LoRA at 1.0
   17.29 → 16.74 s/step, 2.58/255 apart (34.5 dB), sharpness 23 vs 22. A reference *video* was not run; it only makes
-  the sequence longer, which the kernel handles the same way (tails and lengths 63–30,300 checked).
+  the sequence longer, which the kernel handles the same way. Lengths checked: 63–4,099 tokens against an fp32
+  reference (random data), 15,444 on real tensors, and about 30,000 end to end in the 10 s job (clip compared, no
+  fp32 reference). A 5 s reference-video job is about 30,000 tokens too.
 - The captured tensors and dev builds on the server were deleted afterwards; `~/h3attn-dev` keeps the scripts and
   logs. To rebuild a variant, copy `tune/src` back and use `build_dev.py`.
 - Where the layer's time goes (ablation builds, old kernel): Q.K multiply ~42 ms, P.V multiply ~46 ms
