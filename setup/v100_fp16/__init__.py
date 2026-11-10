@@ -16,6 +16,11 @@
 #                           (built by setup/h3attn/build.py into ~/h3attn/build)
 #   V100_COMPILE=0          eager PyTorch for the GEMM input scaling, fp32 restore + overflow check and
 #                           SwiGLU instead of torch.compile-fused kernels
+#   V100_H3_FLASH_SO=path   load this build of the attention kernel instead of ~/h3attn/build (for A/B tests of
+#                           setup/h3attn/tune builds without touching the installed one)
+#   V100_ATTN_DUMP=dir      save q/k/v of a few H3 self-attention calls to dir/attn_NNNN.pt (real tensors for
+#                           setup/h3attn/tune/bench_tune.py). V100_ATTN_DUMP_CALLS=0,12,... picks which calls,
+#                           counted over the kernel's calls since startup (50 per sampling step)
 import contextlib
 import glob
 import importlib.util
@@ -48,18 +53,38 @@ def _load_flash_v100():
     # non-causal D128 MHA, fp16 BSND tensors, fp32 softmax/accumulation; ~2x SDPA at H3's 30k tokens
     if os.environ.get("V100_H3_FLASH", "1") == "0":
         return None
-    paths = glob.glob(os.path.expanduser("~/h3attn/build/h3_flash_v100*.so"))
-    if not paths:
+    override = os.environ.get("V100_H3_FLASH_SO")
+    paths = [os.path.expanduser(override)] if override else glob.glob(
+        os.path.expanduser("~/h3attn/build/h3_flash_v100*.so"))
+    if not paths or not os.path.exists(paths[0]):
         logging.info("[v100_fp16] FlashAttention-V100 extension not built; H3 uses SDPA")
         return None
     try:
-        spec = importlib.util.spec_from_file_location("h3_flash_v100", paths[0])
+        # the module name has to match the file's PyInit_<name> symbol
+        spec = importlib.util.spec_from_file_location(os.path.basename(paths[0]).split(".")[0], paths[0])
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        if override:
+            logging.info(f"[v100_fp16] attention kernel override: {paths[0]}")
         return module
     except (ImportError, OSError) as e:
         logging.warning(f"[v100_fp16] FlashAttention-V100 extension failed to load ({e}); H3 uses SDPA")
         return None
+
+
+DUMP_DIR = os.environ.get("V100_ATTN_DUMP")
+# default: five depths of the 50-block stack at the 1st and the 5th sampling step
+DUMP_CALLS = {int(i) for i in os.environ.get("V100_ATTN_DUMP_CALLS", "0,12,25,37,49,200,212,225,237,249").split(",")}
+_dump_count = [0]
+
+
+def _dump_attention(q, k, v):
+    i = _dump_count[0]
+    _dump_count[0] += 1
+    if i in DUMP_CALLS:
+        path = os.path.join(os.path.expanduser(DUMP_DIR), f"attn_{i:04d}.pt")
+        torch.save({"q": q.cpu(), "k": k.cpu(), "v": v.cpu()}, path)
+        logging.info(f"[v100_fp16] saved attention call {i}: {tuple(q.shape)} -> {path}")
 
 
 def _pow2_row_scale(x):
@@ -184,6 +209,8 @@ def _patch_minimax_h3():
         if (flash is not None and self.head_dim == 128 and q.dtype == F16 and self.comfy_attention.function is None
                 and not comfy.model_management.in_training
                 and "optimized_attention_override" not in transformer_options):
+            if DUMP_DIR and s >= 1024:
+                _dump_attention(q, k, v)
             with _rf("flash_v100"):
                 out = flash.forward(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), self.head_dim ** -0.5, 0, 128)
             _check("attention", out)

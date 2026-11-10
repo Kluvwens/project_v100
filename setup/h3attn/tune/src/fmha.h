@@ -1052,7 +1052,10 @@ struct H3FMHAKernel {
         typename DefaultMmaAccumLambdaIterator<WarpIteratorC, accum_t,
                                                kThreadsPerWarp>::Iterator;
     constexpr float kLog2e = 1.4426950408889634074;
-    constexpr accum_t kSlack = 10.0f;  // log2 units
+#ifndef H3_LAZY_SLACK
+#define H3_LAZY_SLACK 10.0f
+#endif
+    constexpr accum_t kSlack = H3_LAZY_SLACK;  // log2 units
     static_assert(kQueriesPerBlock % kNumWarpsPerBlock == 0, "");
     static constexpr int kLinesPerWarp = kQueriesPerBlock / kNumWarpsPerBlock;
     const accum_t kNegInf =

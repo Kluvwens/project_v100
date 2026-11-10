@@ -57,7 +57,7 @@ void launch_attention(at::Tensor const& q, at::Tensor const& k,
         h3_flash_v100_d128<Queries, Keys, Fixed>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
   }
-  if constexpr (Queries == 128) {
+  if constexpr (sizeof(typename Kernel::SharedStorage) > 48 * 1024) {
     C10_CUDA_CHECK(
         cudaFuncSetAttribute(h3_flash_v100_d128<Queries, Keys, Fixed>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,

@@ -43,3 +43,13 @@ investigation. This fused operator is derived from CUTLASS FMHA, not a direct
 port of the v37 prefix/causal-tail dispatcher. Historical D256 throughput
 does not establish H3 performance. The separate v37-derived D128 experiment
 and its result are retained in the H3 migration control record.
+
+## Local changes (V100 project, 2026-11-10)
+
+`fmha.h` and `default_fmha.h` carry four tuning switches on top of the imported kernel, on by default:
+`H3_PERSIST_Q`, `H3_LAZY_SOFTMAX`, `H3_FOLD_SCALE`, `H3_FEWER_SYNCS` (described at the top of `fmha.h`;
+measurements in `../tune/NOTES.md`). Building with `-DH3_STOCK_KERNEL` gives the kernel exactly as imported;
+that build was checked bit-identical to the 2026-10-28 one. `forward.cu` sets the dynamic shared-memory size
+whenever the kernel needs more than 48 KB (the persistent query tile takes a 128-query block to about 83 KB).
+With the switches on, the 64-query tile needs ~50 KB, so only one block fits per SM instead of two;
+`v100_fp16` always asks for the 128-query tile.

@@ -1,63 +1,72 @@
-# Attention kernel tuning: work in progress (paused 2026-11-10)
+# Attention kernel tuning (2026-11-10)
 
-**Nothing here is deployed.** The live kernel (`~/h3attn/build/h3_flash_v100.so`, built from `../src/`) is untouched.
-`tune/src/` is a copy of `../src/` with the experiments behind `-D` switches. Builds live on the server in
-`~/h3attn-dev/build-<name>/<name>.so` and take about 2 minutes each (3.5 minutes for four in parallel).
+**Status: tested, promoted to `../src/`, NOT yet installed on the server.** The server still runs the kernel built
+on 2026-10-28 (`~/h3attn/build/h3_flash_v100.so`). Waiting for the owner's look at
+`outputs/attn-kernel-2026-11-10/compare.html` (launch config `attn-kernel`).
 
-## How to run
+## What changed in the kernel
 
-On the server (`export PATH=$HOME/ComfyUI/venv/bin:$PATH` first, ninja is in the venv):
+All in `../src/fmha.h` and `../src/default_fmha.h`, on by default, off with `-DH3_STOCK_KERNEL` (that build is
+bit-identical to the installed kernel; checked).
 
-- Build a variant: `python build_dev.py src <name> -DH3_PERSIST_Q -DH3_LAZY_SOFTMAX ...`
-- Compare variants: `python bench_tune.py --ref --s 15475 live=~/h3attn/build/h3_flash_v100.so <name>=build-<name>/<name>.so`
-  (interleaved rounds, prints ms per layer, TFLOPS, ratio to the first, difference from the first and from an fp32
-  reference). Check the bot is idle first; ComfyUI holds ~28 GB of VRAM, so the 10 s shape (`--s 30300`) needs
-  ComfyUI's models freed.
+| Switch | What it does | Gain per layer | Output |
+|---|---|---:|---|
+| `H3_PERSIST_Q` | The query tile is copied to shared memory once per block instead of being streamed from global memory for every key tile. | 3% | bit-identical |
+| `H3_LAZY_SOFTMAX` | A row keeps its softmax reference until a logit exceeds it by 2^4; only then does the stock max/rescale sequence run. Row sums stay in registers and are combined once per block. The reference cancels in the output, so this is exact up to rounding. | 5% | fp16-level differences |
+| `H3_FOLD_SCALE`, `H3_FEWER_SYNCS` | The logit scale goes into the exp argument (one FMA); two barriers the lazy softmax makes redundant are dropped. | 1% | same as above |
 
-## Where the time goes (5 s clip shape: 15,475 tokens, 56 heads, per layer)
+Tried and dropped: a polynomial `exp2` (slower than CUDA's `exp2f`), a build specialised to one shape (no gain),
+other slack values (4, 7, 10, 13 run at the same speed; 4 is used).
 
-Measured by building variants with one part removed. Live kernel: **133 ms, 51.5 TFLOPS**.
+## Results
 
-| Part | Time | Note |
-|---|---:|---|
-| Q.K multiply | ~42 ms | near the card's ceiling (~80 TFLOPS on its own) |
-| P.V multiply | ~46 ms | same |
-| Softmax bookkeeping | ~19 ms | max pass, shared-memory atomics, rescale, row-sum hand-off, 4 barriers per key tile |
-| Everything else | ~20 ms | about half is converting the probabilities to fp16 and storing them to shared memory |
+Shape: 15,444 tokens, 56 heads (a 5 s 864x480 clip), real q/k/v captured from a job with `V100_ATTN_DUMP`.
 
-So the two multiplies are already close to what the hardware does; the slack is the 30% around them.
-A shape-specialised build (fixed heads and token count, like upstream's 12323/14) made no difference.
+| Measurement | Installed | New | |
+|---|---:|---:|---|
+| Layer, builds alternated every 0.4 s (`bench_tune.py`, 10 tensor sets) | 133.7 ms | 122.4 ms | 9.3% faster (9.0–9.7%) |
+| Layer, each build alone for 40 s at the 200 W limit (`sustain.py`) | 136.3 ms | 126.5 ms | **7.7% faster** |
+| 5 s Pika job, seed 42, both from a 40 °C start | 17.33 s/step | 16.77 s/step | **3.2% faster** |
+| 10 s Pika job (new kernel ran second, hotter) | 47.10 s/step | 45.29 s/step | **3.8% faster** |
+| Relative RMS error vs an fp32 reference | 2.48e-4 | 2.50e-4 | both at fp16 rounding level |
 
-## Results so far
+- The gap between the first two rows is the power limit: the new kernel keeps the card busier, so the limiter
+  settles the clock about 3% lower (1226 vs 1260 MHz). Benchmarks that alternate builds hide this; use
+  `sustain.py` for anything meant to predict job time.
+- Temperature matters at the limit too: the same build was 1.9% slower at 76 °C than at 65 °C. Compare jobs from
+  the same starting temperature.
+- Clips: the installed kernel twice gives identical frames, and so does the new kernel twice. Installed vs new:
+  mean pixel difference 3.77/255 (30.7 dB) on the 5 s clip, 6.07/255 (26.4 dB) on the 10 s clip. For scale: the
+  fused-SwiGLU change adopted 2026-10-29 was 3.45/255, a different seed is 39/255.
+- Where the layer's time goes (ablation builds, installed kernel): Q.K multiply ~42 ms, P.V multiply ~46 ms
+  (both near the card's ~80 TFLOPS ceiling for this tile size), softmax bookkeeping ~19 ms, the rest ~20 ms
+  (about half is converting the probabilities to fp16 and storing them).
 
-| Variant | Switches | ms | vs live | Output |
-|---|---|---:|---:|---|
-| live | | 133.7 | 1.000 | |
-| `pq` | `H3_PERSIST_Q` | 128.8 | 1.03 | bit-identical |
-| `pql` | + `H3_LAZY_SOFTMAX` | 123.2 | 1.086 | fp16-level differences |
-| **`pql_fs`** | + `H3_FOLD_SCALE` `H3_FEWER_SYNCS` | **122.4** | **1.092** | same as `pql` |
-| `pql_fe` | + `H3_FAST_EXP2` | 134.0 | 1.00 | **slower: drop it** (CUDA's `exp2f` beats the polynomial) |
+## Tools
 
-- **`H3_PERSIST_Q`**: the query tile is copied to shared memory once per block instead of being streamed from
-  global memory for every key tile. Exactly the same arithmetic.
-- **`H3_LAZY_SOFTMAX`**: a row keeps its softmax reference until a logit exceeds it by more than 2^10; only then
-  does the stock max/rescale sequence run. Row sums stay in registers and are combined once per block. The
-  reference cancels in the output, so this is exact up to rounding. Error against an fp32 reference: mean 6.8e-5
-  (stock 5.4e-5), max 2.3e-3 (stock 1.1e-3). The stock version is slightly better because its running maximum
-  gets a probability of exactly 1.0; both are at the level of rounding the output to fp16.
-- 9.2% on attention is about **3.5% of a 5 s step** (attention is ~39% of a step), more on 10 s clips.
+- `build_dev.py <src dir> <name> [-D...]`: build a variant into `~/h3attn-dev/build-<name>/` without touching the
+  installed kernel. Needs `export PATH=$HOME/ComfyUI/venv/bin:$PATH` (ninja). About 2 minutes.
+- `bench_tune.py`: interleaved A/B on random (`--s`) or real (`--dumps`) tensors, accuracy vs fp32 with `--ref`.
+- `sustain.py`: one build at a time at the power limit, with watts, clock and temperature.
+- `ab-job.sh <dev.so>`: the same job on the installed and the dev kernel (restarts ComfyUI with
+  `V100_H3_FLASH_SO`, restores it at the end). `vidcmp.py`: PSNR and pixel difference between clips.
+- `tune/src/` is the experiment copy with ablation switches (`H3_ABL_*`); `../src/` is the clean version.
+- `v100_fp16` switches added for this: `V100_H3_FLASH_SO=path` (load another build), `V100_ATTN_DUMP=dir`.
 
-## Not done yet (in this order)
+## To install (when approved)
 
-1. **Real data.** All timings use random tensors, where the slow path almost never runs after the first tile.
-   Real attention is peaky (the diagonal), so capture q/k/v from an H3 job and check speed, the slow-path rate
-   and accuracy on them. Sweep `kSlack` (10 now).
-2. **10 s shape** (`--s 30300`) and the small/refiner shapes for speed; correctness was checked at
-   63/129/777/1024/4099 tokens.
-3. **A real job A/B** with `h3-compare.py` (same seed, unload first), frames compared, before any deploy.
-4. Promote to `../src/` with the switches turned into the default path, rebuild with `../build.py`, restart
-   ComfyUI (the live `.so` is mapped by the running process: never overwrite it in place).
-5. More to try: the fp16 conversion and store of the probabilities (~10 ms); the softmax still costs ~13 ms;
-   K is streamed in 64-byte pieces (column-major), V in 256-byte rows.
+On the server, with the bot idle:
 
-Profiling with `ncu` needs root on this box (`RmProfilingAdminOnly: 1`), hence the ablation builds.
+1. `cp ~/h3attn-dev/src-final/* ~/h3attn/src/` (same files as `setup/h3attn/src/`).
+2. `mv ~/h3attn/build ~/h3attn/build.stock-20261028` (the running ComfyUI keeps its mapped copy).
+3. `PATH=$HOME/ComfyUI/venv/bin:$PATH ~/ComfyUI/venv/bin/python ~/h3attn/build.py`
+4. `bash ~/start-comfy.sh`, then check the log line `FlashAttention-V100 attention` and one H3 job.
+
+To go back: stop ComfyUI, `rm -r ~/h3attn/build && mv ~/h3attn/build.stock-20261028 ~/h3attn/build`, start it.
+
+## Ideas left
+
+- The fp16 conversion and store of the probabilities (~10 ms per layer) and the remaining softmax (~13 ms).
+- K is streamed in 64-byte pieces (column-major), V in 256-byte rows.
+- Each further 1% on the layer is about 0.4% on a clip, and the power limit takes part of it back.
+- Profiling with `ncu` needs root here (`RmProfilingAdminOnly: 1`), hence the ablation builds.

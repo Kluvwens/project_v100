@@ -12,6 +12,12 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["E:\\desktop\\ClaudeProjects\\project_v100\\setup\\serve-page.js", "E:\\desktop\\ClaudeProjects\\project_v100\\outputs", "8766"],
       "port": 8766
+    },
+    {
+      "name": "attn-kernel",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["E:\\desktop\\ClaudeProjects\\project_v100\\setup\\serve-page.js", "E:\\desktop\\ClaudeProjects\\project_v100\\outputs\\attn-kernel-2026-11-10", "8767"],
+      "port": 8767
     }
   ]
 }

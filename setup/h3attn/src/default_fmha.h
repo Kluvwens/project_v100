@@ -154,6 +154,30 @@ struct H3FMHA {
 
     static_assert(MmaCore::WarpCount::kCount == kNumWarpsPerBlock, "");
 
+#ifdef H3_PERSIST_Q
+    // Q.K^T with the query tile held in shared memory for the whole block. The
+    // tile is the same for every key tile, so streaming it from global memory
+    // again each time (as the default Mma does) is wasted work: only K is
+    // streamed, exactly like V in MM1, whose operand A (the probabilities) is
+    // read from shared memory in this same crosswise layout.
+    using WarpIteratorAQ = typename cutlass::gemm::threadblock::
+        DefaultWarpIteratorAFromSharedMemory<
+            typename DefaultThreadblockMma::Policy::Operator::Shape,
+            typename DefaultThreadblockMma::Policy::Operator::InstructionShape,
+            typename DefaultThreadblockMma::Policy::Operator::IteratorA,
+            typename DefaultThreadblockMma::Policy>::WarpIterator;
+    using MmaQ =
+        typename cutlass::gemm::threadblock::DefaultMmaFromSharedMemory<
+            DefaultThreadblockMma, kMaxK, WarpIteratorAQ, false>::Mma;
+    using IteratorBQ = typename MmaQ::IteratorB;
+    static_assert(MmaQ::WarpCount::kCount == kNumWarpsPerBlock, "");
+    using QStorage = cutlass::gemm::threadblock::AccumulatorSharedStorage<
+        cutlass::gemm::GemmShape<kQueriesPerBlock, kMaxK, GemmType::ThreadK>,
+        scalar_t,
+        cutlass::layout::RowMajorVoltaTensorOpMultiplicandCrosswise<16, 32>,
+        cutlass::MatrixShape<0, 0>>;
+#endif
+
     // Epilogue to store to shared-memory in a format that we can use later for
     // the second matmul
     using SmallIteratorC =

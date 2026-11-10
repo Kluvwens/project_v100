@@ -36,6 +36,22 @@
 
 #pragma once
 
+// V100 project tuning on top of 1Cat's kernel (2026-11-10; measurements and
+// reasoning in ../tune/NOTES.md). On by default; build with -DH3_STOCK_KERNEL
+// for the kernel exactly as imported (see UPSTREAM.md), e.g. for an A/B.
+//   H3_PERSIST_Q     the query tile is copied to shared memory once per block
+//                    instead of streamed from global memory for every key tile
+//   H3_LAZY_SOFTMAX  rows keep their softmax reference until a logit exceeds
+//                    it by 2^H3_LAZY_SLACK; row sums stay in registers
+//   H3_FOLD_SCALE    the logit scale is folded into the exp argument
+//   H3_FEWER_SYNCS   two barriers the lazy softmax makes redundant are dropped
+#ifndef H3_STOCK_KERNEL
+#define H3_PERSIST_Q
+#define H3_LAZY_SOFTMAX
+#define H3_FOLD_SCALE
+#define H3_FEWER_SYNCS
+#endif
+
 #include "cutlass/cutlass.h"
 #include "cutlass/fast_math.h"
 #include "cutlass/gemm/gemm.h"
@@ -335,9 +351,27 @@ struct H3FMHAKernel {
     cutlass::Array<ElementAccumulator,
                    kQueriesPerBlock * MM0::MmaCore::WarpCount::kN>
         addition_storage;
+#ifdef H3_LAZY_SOFTMAX
+    // key tile number + 1 of the last tile that asked for new row references
+    int slow_tile;
+#endif
   };
 
+#ifdef H3_LAZY_SOFTMAX
+  // Rows of the QK accumulator tile each thread holds (4 for a 32-row warp
+  // tile on Volta), and so the number of partial row sums it carries.
+  using PolicyQK = typename MM0::Mma::Operator::IteratorC::Policy;
+  static constexpr int kRowsPerThread =
+      PolicyQK::TileIterations::kRow * PolicyQK::MmaIterations::kRow * 2;
+  using RowSums = cutlass::Array<accum_t, kRowsPerThread>;
+#endif
+
   struct SharedStorageEpilogueAtEnd : ScalingCoefs {
+#ifdef H3_PERSIST_Q
+    // The block's query tile, written once and read by every key tile's MM0.
+    // Outside the union: it has to survive MM1.
+    typename MM0::QStorage q;
+#endif
     struct SharedStorageAfterMM0 {
       // Everything here might be overwritten during MM0
       typename MM0::AccumulatorSharedStorage si;
@@ -345,7 +379,11 @@ struct H3FMHAKernel {
     };
 
     union {
+#ifdef H3_PERSIST_Q
+      typename MM0::MmaQ::SharedStorage mm0;  // staging for K only
+#else
       typename MM0::Mma::SharedStorage mm0;
+#endif
       SharedStorageAfterMM0 after_mm0;
       typename MM1::DefaultEpilogue::SharedStorage epilogue;
     };
@@ -480,6 +518,9 @@ struct H3FMHAKernel {
       const GemmCoord problem_size1(params.queries, 128, params.keys);
 
       if (thread_id() < kQueriesPerBlock) {
+#ifdef H3_LAZY_SOFTMAX
+        if (thread_id() == 0) shared_storage.slow_tile = 0;
+#endif
         s_prime[thread_id()] = ElementAccumulator(0);
         out_rescale[thread_id()] = accum_t(1.0);
         m_prime[thread_id()] =
@@ -518,6 +559,40 @@ struct H3FMHAKernel {
 
       typename MM1::Mma::FragmentC accum_o;
       accum_o.clear();
+#ifdef H3_LAZY_SOFTMAX
+      RowSums row_sums;
+      row_sums.clear();
+#endif
+
+#ifdef H3_PERSIST_Q
+      {
+        // Copy the query tile into shared memory once, in the layout MM0's warp
+        // iterator reads. Four halfs along the head dimension are contiguous in
+        // the crosswise layout, so each 16-byte global load becomes two 8-byte
+        // stores. Rows past the last query are zeroed, never read.
+        auto q_ref = shared_storage.q.accum_ref();
+        const ElementQ* q_tile =
+            (params.q + q_offset) +
+            TileParams::query_start(threadblock_idx) * stride;
+        constexpr int kLoads = kQueriesPerBlock * 128 / 8;
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = thread_id(); i < kLoads; i += kThreadCount) {
+          const int r = i / 16;
+          const int c = (i % 16) * 8;
+          uint64_t lo = 0, hi = 0;
+          if (r < num_queries) {
+            const uint64_t* src = reinterpret_cast<const uint64_t*>(
+                q_tile + int64_t(r) * stride + c);
+            lo = src[0];
+            hi = src[1];
+          }
+          *reinterpret_cast<uint64_t*>(q_ref.data() + q_ref.offset({r, c})) =
+              lo;
+          *reinterpret_cast<uint64_t*>(q_ref.data() +
+                                       q_ref.offset({r, c + 4})) = hi;
+        }
+      }
+#endif
 
       const int num_keys =
           TileParams::num_keys(threadblock_idx, problem_size0, params.causal);
@@ -566,6 +641,28 @@ struct H3FMHAKernel {
         // and stores that into `shared_storage.si`
         //
 
+#ifdef H3_PERSIST_Q
+        // Q is already in shared memory: stream K only.
+        typename MM0::IteratorBQ iterator_B(
+            typename MM0::IteratorBQ::Params{
+                typename MM0::MmaCore::LayoutB(stride)},
+            (params.k + kv_offset) + iter_key_start * stride,
+            {problem_size_0_k, problem_size_0_n}, thread_id(), {0, 0});
+
+        typename MM0::MmaQ mma(shared_storage.q.accum_ref(),
+                               shared_storage.mm0.operand_B_ref(),
+                               (int)thread_id(), (int)warp_id(),
+                               (int)lane_id());
+
+        typename MM0::Mma::FragmentC accum;
+
+        accum.clear();
+
+        auto gemm_k_iterations =
+            (problem_size_0_k + MM0::Mma::Shape::kK - 1) / MM0::Mma::Shape::kK;
+
+        mma(gemm_k_iterations, accum, iterator_B, accum);
+#else
         ElementQ* ptr_Q = (params.q + q_offset) +
                           TileParams::query_start(threadblock_idx) * stride;
 
@@ -594,7 +691,12 @@ struct H3FMHAKernel {
 
         // Compute threadblock-scoped matrix multiply-add
         mma(gemm_k_iterations, accum, iterator_A, iterator_B, accum);
+#endif  // H3_PERSIST_Q
+#if !(defined(H3_LAZY_SOFTMAX) && defined(H3_FEWER_SYNCS))
+        // With the lazy softmax its own first barrier already separates MM0's
+        // shared-memory reads from the probabilities written over them.
         __syncthreads();
+#endif
 
         if (kPreloadV) {
           prologueV(0);
@@ -662,6 +764,19 @@ struct H3FMHAKernel {
         }
         // Update `mi` from accum stored in registers
         // Also does accum[i] <- exp(accum[i] - mi)
+#ifdef H3_LAZY_SOFTMAX
+        if (keys_remaining >= kKeysPerBlock) {
+          lazy_softmax<typename MM0::Mma::Operator::IteratorC, true>(
+              accum_o, accum, mi, m_prime, out_rescale,
+              shared_storage.slow_tile, row_sums, lane_id(), warp_id(),
+              keys_remaining, key_tile, iteratorC_tile_offset, params.scale);
+        } else {
+          lazy_softmax<typename MM0::Mma::Operator::IteratorC, false>(
+              accum_o, accum, mi, m_prime, out_rescale,
+              shared_storage.slow_tile, row_sums, lane_id(), warp_id(),
+              keys_remaining, key_tile, iteratorC_tile_offset, params.scale);
+        }
+#else
         if (keys_remaining >= kKeysPerBlock) {
           iterative_softmax<typename MM0::Mma::Operator::IteratorC, true>(
               accum_o, accum, mi, m_prime, s_prime, out_rescale,
@@ -675,6 +790,7 @@ struct H3FMHAKernel {
               warp_id(), keys_remaining, key_tile == 0, iteratorC_tile_offset,
               kSupportsBias ? 1.0f : params.scale);
         }
+#endif  // H3_LAZY_SOFTMAX
 
         // Output results to shared-memory
         int warp_idx_mn_0 = warp_id() % (MM0::Mma::Base::WarpCount::kM *
@@ -800,8 +916,51 @@ struct H3FMHAKernel {
             }
           }
         }
+#if !(defined(H3_LAZY_SOFTMAX) && defined(H3_FEWER_SYNCS))
+        // Redundant with the barrier after mma_pv above and the one at the top
+        // of the next tile once nothing writes `m_prime` here.
         __syncthreads();  // we modify `m_prime` after
+#endif
       }
+
+#ifdef H3_LAZY_SOFTMAX
+      {
+        // The row sums were kept per thread; combine them once per block: the
+        // four lanes of a warp that share a row, then the warps side by side.
+        typename MM0::Mma::Operator::IteratorC::TensorCoord tile_offset = {
+            (warp_id() % MM0::Mma::WarpCount::kM),
+            (warp_id() / MM0::Mma::WarpCount::kM)};
+        auto lane_offset = MM0::AccumLambdaIterator::get_lane_offset(
+            lane_id(), warp_id(), tile_offset);
+        int r = 0;
+        MM0::AccumLambdaIterator::iterateRows(
+            lane_offset, [&](int accum_m) {},
+            [&](int accum_m, int accum_n, int idx) {},
+            [&](int accum_m) {
+              accum_t total = row_sums[r++];
+              if (MM0::AccumLambdaIterator::reduceSameRow(
+                      lane_id(), total,
+                      [](accum_t a, accum_t b) { return a + b; })) {
+                shared_storage.addition_storage[accum_m +
+                                                kQueriesPerBlock *
+                                                    tile_offset.column()] =
+                    total;
+              }
+            });
+        __syncthreads();
+        constexpr int kLinesPerWarp = kQueriesPerBlock / kNumWarpsPerBlock;
+        if (lane_id() < kLinesPerWarp) {
+          int id = warp_id() * kLinesPerWarp + lane_id();
+          accum_t total = 0;
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < MM0::MmaCore::WarpCount::kN; ++i) {
+            total += shared_storage.addition_storage[id + kQueriesPerBlock * i];
+          }
+          s_prime[id] = total;
+        }
+        __syncthreads();
+      }
+#endif
 
       if (kKeepOutputInRF) {
         constexpr bool kIsFirst = true;
@@ -842,6 +1001,151 @@ struct H3FMHAKernel {
       __syncthreads();  // Complete all shared-memory consumers before exit.
     }
   }
+
+#ifdef H3_LAZY_SOFTMAX
+  /* Online softmax with a lazy reference.
+
+  The stock version re-derives every row's exact running maximum on every key
+  tile: a max pass, shared-memory atomics, a rescale of the whole output
+  accumulator and a cross-warp row-sum hand-off, with four barriers. But the
+  reference only has to keep exp2(logit - ref) inside FP16 for the P.V
+  product. It cancels in the final output / row-sum, so a stale reference is
+  exact as long as nothing overflows.
+
+  Here a row keeps its reference until some logit exceeds it by more than
+  kSlack (P <= 2^kSlack, far inside FP16). Each thread checks that against
+  its own registers; one barrier tells the block whether any row needs it.
+  Only then does the stock sequence run (new maxima, rescale of the output
+  and of the row sums). Otherwise: exp, and add to the row sums each thread
+  carries in registers; those are combined once at the end of the block.
+  The first key tile always takes the slow path (reference -inf). */
+  template <typename WarpIteratorC, bool FullKeys>
+  CUTLASS_DEVICE static void lazy_softmax(
+      typename MM1::Mma::FragmentC& frag_o,  // output so far
+      typename WarpIteratorC::Fragment& frag,
+      cutlass::Array<accum_t, kQueriesPerBlock>& mi,
+      cutlass::Array<accum_t, kQueriesPerBlock>& m_prime,  // row references
+      cutlass::Array<accum_t, kQueriesPerBlock>& out_rescale, int& slow_tile,
+      RowSums& row_sums, int8_t lane_id, int8_t warp_id, int max_col,
+      int key_tile, typename WarpIteratorC::TensorCoord const& tile_offset,
+      float scaling) {
+    using Fragment = typename WarpIteratorC::Fragment;
+    using LambdaIterator =
+        typename DefaultMmaAccumLambdaIterator<WarpIteratorC, accum_t,
+                                               kThreadsPerWarp>::Iterator;
+    constexpr float kLog2e = 1.4426950408889634074;
+    // log2 units. 4, 7, 10 and 13 ran at the same speed on real H3 tensors
+    // (the slow path is rare either way), so take the tightest: P <= 16.
+#ifndef H3_LAZY_SLACK
+#define H3_LAZY_SLACK 4.0f
+#endif
+    constexpr accum_t kSlack = H3_LAZY_SLACK;
+    static_assert(kQueriesPerBlock % kNumWarpsPerBlock == 0, "");
+    static constexpr int kLinesPerWarp = kQueriesPerBlock / kNumWarpsPerBlock;
+    const accum_t kNegInf =
+        -cutlass::platform::numeric_limits<accum_t>::infinity();
+
+#ifdef H3_FOLD_SCALE
+    // The scale is folded into the compare and into the exp argument (one FMA
+    // per element) instead of a multiply pass over the whole fragment.
+    const accum_t c = scaling * kLog2e;
+#else
+    frag = cutlass::multiplies<Fragment>()(scaling * kLog2e, frag);
+    constexpr accum_t c = 1.0f;
+#endif
+
+    auto lane_offset =
+        LambdaIterator::get_lane_offset(lane_id, warp_id, tile_offset);
+
+    // This thread's share of each row's maximum; does any of its rows need a
+    // new reference?
+    RowSums row_max;
+    bool need = false;
+    {
+      int r = 0;
+      accum_t max;
+      LambdaIterator::iterateRows(
+          lane_offset, [&](int accum_m) { max = kNegInf; },
+          [&](int accum_m, int accum_n, int idx) {
+            if (FullKeys || accum_n < max_col) {
+              max = cutlass::fast_max(max, frag[idx]);
+            }
+          },
+          [&](int accum_m) {
+            max *= c;  // c > 0, so the maximum commutes with the scale
+            row_max[r++] = max;
+            need |= max > m_prime[accum_m] + kSlack;
+          });
+    }
+    if (need) {
+      slow_tile = key_tile + 1;  // every writer stores the same value
+    }
+    __syncthreads();
+
+    if (slow_tile == key_tile + 1) {
+      {
+        int r = 0;
+        LambdaIterator::iterateRows(
+            lane_offset, [&](int accum_m) {},
+            [&](int accum_m, int accum_n, int idx) {},
+            [&](int accum_m) { atomicMaxFloat(&mi[accum_m], row_max[r++]); });
+      }
+      __syncthreads();
+      if (lane_id < kLinesPerWarp) {
+        int id = warp_id * kLinesPerWarp + lane_id;
+        auto old_ref = m_prime[id];
+        auto new_ref = mi[id];
+        if (old_ref < new_ref) {
+          // exp2f(-inf) = 0 on the first tile, when the accumulators are 0
+          out_rescale[id] = exp2f(old_ref - new_ref);
+          m_prime[id] = new_ref;
+        } else {
+          out_rescale[id] = 1.0f;
+        }
+      }
+      __syncthreads();
+      {
+        using OutputLambda = typename DefaultMmaAccumLambdaIterator<
+            typename MM1::Mma::Operator::IteratorC, accum_t,
+            kThreadsPerWarp>::Iterator;
+        auto output_offset =
+            OutputLambda::get_lane_offset(lane_id, warp_id, tile_offset);
+        accum_t line_rescale;
+        OutputLambda::iterateRows(
+            output_offset,
+            [&](int accum_m) { line_rescale = out_rescale[accum_m]; },
+            [&](int accum_m, int accum_n, int idx) {
+              frag_o[idx] = frag_o[idx] * line_rescale;
+            },
+            [&](int accum_m) {});
+        int r = 0;
+        LambdaIterator::iterateRows(
+            lane_offset,
+            [&](int accum_m) { row_sums[r++] *= out_rescale[accum_m]; },
+            [&](int accum_m, int accum_n, int idx) {}, [&](int accum_m) {});
+      }
+    }
+
+    // exp against the row reference, and this thread's part of the row sums
+    {
+      int r = 0;
+      accum_t ref, total;
+      LambdaIterator::iterateRows(
+          lane_offset,
+          [&](int accum_m) {
+            ref = m_prime[accum_m];
+            total = 0.0f;
+          },
+          [&](int accum_m, int accum_n, int idx) {
+            frag[idx] = (FullKeys || accum_n < max_col)
+                            ? exp2f(frag[idx] * c - ref)
+                            : accum_t(0.0);
+            total += frag[idx];
+          },
+          [&](int accum_m) { row_sums[r++] += total; });
+    }
+  }
+#endif  // H3_LAZY_SOFTMAX
 
   template <typename WarpIteratorC, bool FullKeys>
   CUTLASS_DEVICE static void iterative_softmax(
