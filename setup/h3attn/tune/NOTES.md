@@ -49,7 +49,13 @@ Shape: 15,444 tokens, 56 heads (a 5 s 864x480 clip), real q/k/v captured from a 
   distance to the start and end images (3.1 / 4.1). One-frame edits with exact lettering (Pika, 2 MP, `Task:`
   wrapper): sign text 0.28/255 apart, label text 0.15/255, both exact on both kernels. Text-to-image poster:
   13.0/255 apart (same layout, all three text lines right on both, different background details: with nothing
-  to anchor it, a 6-step picture from noise is the most sensitive case). Not run: reference videos, extra LoRAs.
+  to anchor it, a 6-step picture from noise is the most sensitive case).
+- Reference picture and extra LoRA (`more-checks.sh`, 2026-11-10, both kernels from a ≤42 °C start): reference-to-
+  video with a picture 18.70 → 18.12 s/step, clips 2.29/255 apart (34.0 dB), sharpness 73 both; furry LoRA at 1.0
+  17.29 → 16.74 s/step, 2.58/255 apart (34.5 dB), sharpness 23 vs 22. A reference *video* was not run; it only makes
+  the sequence longer, which the kernel handles the same way (tails and lengths 63–30,300 checked).
+- The captured tensors and dev builds on the server were deleted afterwards; `~/h3attn-dev` keeps the scripts and
+  logs. To rebuild a variant, copy `tune/src` back and use `build_dev.py`.
 - Where the layer's time goes (ablation builds, old kernel): Q.K multiply ~42 ms, P.V multiply ~46 ms
   (both near the card's ~80 TFLOPS ceiling for this tile size), softmax bookkeeping ~19 ms, the rest ~20 ms
   (about half is converting the probabilities to fp16 and storing them).
