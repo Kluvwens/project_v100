@@ -1,4 +1,6 @@
-# Discord bot for the V100 ComfyUI box. /imagine and /video share one queue, so only one job uses the GPU at a time.
+# Discord bot for the V100 ComfyUI box. Since 2026-11-24 it has two lanes, one per GPU and ComfyUI (graphs.lane):
+# "big" (32 GB, :8188) runs video and the H3 models, "small" (16 GB, :8189) every other image model. Jobs share one
+# queue list, each lane's worker takes the oldest job for its card, so one job per card runs at a time.
 # Setup, config and commands: README.md in this folder.
 import asyncio
 import datetime
@@ -16,6 +18,7 @@ import zoneinfo
 from dataclasses import dataclass, field
 
 import aiohttp
+import av
 import discord
 from discord import app_commands
 from PIL import Image
@@ -35,8 +38,11 @@ DEFAULTS = CFG.get("defaults", {})
 COMFY_CFG = CFG.get("comfy", {})
 GUILD_IDS = set(CFG.get("guild_ids", []))
 ADMIN_IDS = set(CFG.get("admin_ids", []))
-BLOCKED = re.compile(r"\b(" + "|".join(re.escape(w) for w in CFG.get("blocked_words", [])) + r")\b", re.I) \
-    if CFG.get("blocked_words") else None
+# top level of config.toml. Until 2026-11-24 the list sat below [comfy] there, which made it comfy.blocked_words,
+# so the filter was off from the start; a list found there is still used, with a warning in main()
+BLOCKED_WORDS = CFG.get("blocked_words") or COMFY_CFG.get("blocked_words") or []
+BLOCKED = re.compile(r"\b(" + "|".join(re.escape(w) for w in BLOCKED_WORDS) + r")\b", re.I) \
+    if BLOCKED_WORDS else None
 JOB_LOG = os.path.join(HERE, "jobs.jsonl")
 STATE = os.path.join(HERE, "state.json")      # the queue and the running job, so a restart picks them up again
 PENDING = os.path.join(HERE, "pending")       # /video attachments of saved jobs not yet sent to ComfyUI
@@ -80,15 +86,41 @@ class Job:
     phase: str = "starting"
     last_edit: float = 0.0
     created: float = field(default_factory=time.time)
+    lane: str = "big"             # the card it runs on: its home card, or the one that took it (see lane_of)
 
 
 queue: list[Job] = []
-current: Job | None = None
+running: dict[str, Job | None] = {}  # lane -> the job its worker is running
 paused = False
 char_adapter = graphs.CHARACTER_ADAPTER  # /character_adapter (owner), saved in state.json
 wake = asyncio.Event()
 next_id = 1
-comfy = Comfy(COMFY_CFG.get("url", "http://127.0.0.1:8188"))
+# one ComfyUI per card. Without [comfy] small_url everything runs on the big one, as before the second card
+comfies = {"big": Comfy(COMFY_CFG.get("url", "http://127.0.0.1:8188"))}
+START_SCRIPTS = {"big": COMFY_CFG.get("start_script", "")}
+if COMFY_CFG.get("small_url"):
+    comfies["small"] = Comfy(COMFY_CFG["small_url"])
+    START_SCRIPTS["small"] = COMFY_CFG.get("small_start_script", "")
+LANE_NAMES = {"big": "32 GB card (video, H3)", "small": "16 GB card (images)"}
+# while the small card's ComfyUI is down and won't start, its jobs go to the big card until this time.monotonic()
+small_down_until = 0.0
+SMALL_DOWN_SECONDS = 10 * 60
+
+
+def home_lane(kind, model=None):
+    return graphs.lane(kind, model) if "small" in comfies else "big"
+
+
+def lane_of(job):
+    """The card a queued job will run on: its own, or the big one while the small card is down."""
+    if job.lane == "small" and not job.prompt_id and time.monotonic() < small_down_until:
+        return "big"
+    return job.lane
+
+
+def active():
+    """The jobs running right now, one per card at most."""
+    return [j for j in running.values() if j]
 
 
 def is_admin(user):
@@ -117,12 +149,14 @@ def describe(job):
         if p.get("refs"):
             n = len(p["refs"])
             shape = f" · {p['shape']}" if p.get("shape") else ""
-            return (f"{label.split(' (')[0]}{lora} · edit of {n} picture{'s' if n > 1 else ''}{shape} · {p['quality']} · "
+            return (f"{label.split(' (')[0]}{lora} · edit of {n} picture{'s' if n > 1 else ''}{shape} · {graphs.quality_text(p)} · "
                     f"seed {p['seed']}")
         rating = f" · {p['rating']}" if family == "anima" and p.get("rating") else ""
         char = " · with character picture" if family == "anima" and (
             p.get("character") or any(k == "character" for k, _, _ in job.uploads)) else ""
-        return f"{label}{lora} · {p['quality']} · {p['shape']}{rating}{char} · seed {p['seed']}"
+        if char and p.get("char_adapter") == "snapref2":
+            char += " (strict)"
+        return f"{label}{lora} · {graphs.quality_text(p)} · {p['shape']}{rating}{char} · seed {p['seed']}"
     has = {k for k, _, _ in job.uploads} | {k for k in ("first_frame", "last_frame") if p.get(k)}
     frames = " and ".join(n for k, n in (("first_frame", "start"), ("last_frame", "end")) if k in has)
     extra = f" · from {frames} image" if frames else ""
@@ -139,7 +173,7 @@ def log_job(job, outcome, seconds=None, reason=None):
     rec = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "job": job.id, "user_id": job.user.id,
            "user": str(job.user), "channel_id": getattr(job.channel, "id", None), "kind": job.kind,
            "params": job.params, "outcome": outcome, "seconds": round(seconds, 1) if seconds else None,
-           "reason": reason}
+           "reason": reason, "lane": job.lane}
     with open(JOB_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     if job.kind == "image" and outcome == "done" and job.params["model"] not in graphs.NO_AUTO_MODELS:
@@ -153,11 +187,13 @@ def loaded_model():
     """The image model the GPU will have loaded when a new job's turn comes: the newest queued or running image
     job's, else the last one that ran, else the config default. /imagine uses it when no model is picked."""
     global last_image_model
-    # slow models (H3, the /edit default) are never picked this way
+    # slow models (H3, the /edit default) are never picked this way. With two cards only the image card's models
+    # are: an H3 · Image job would wait behind the videos on the big card
     def auto(m):
-        return m in graphs.ALL_MODELS and m not in graphs.NO_AUTO_MODELS
+        return m in graphs.ALL_MODELS and m not in graphs.NO_AUTO_MODELS and \
+            home_lane("image", m) == home_lane("image", "animaika")
 
-    for j in reversed(([current] if current else []) + queue):
+    for j in reversed(active() + queue):
         if j.kind == "image" and auto(j.params["model"]):
             return j.params["model"]
     if last_image_model is None:
@@ -180,10 +216,11 @@ def save_state():
     """Write the running job and the queue to state.json. Called on every change."""
     os.makedirs(PENDING, exist_ok=True)
     jobs, keep = [], set()
-    for j in ([current] if current else []) + queue:
+    for j in active() + queue:
         rec = {"id": j.id, "user_id": j.user.id, "channel_id": j.channel.id, "kind": j.kind, "params": j.params,
                "filesize_limit": j.filesize_limit, "status_id": j.status.id if j.status else None,
-               "prompt_id": j.prompt_id, "client_id": j.client_id, "started": j.started, "created": j.created}
+               "prompt_id": j.prompt_id, "client_id": j.client_id, "started": j.started, "created": j.created,
+               "lane": j.lane}
         rec["uploads"] = []
         for key, name, data in j.uploads:
             path = os.path.join(PENDING, f"{j.id}-{key}-{name}")
@@ -233,6 +270,11 @@ async def restore(client):
         job = Job(rec["id"], user, channel, rec["kind"], rec["params"], rec["filesize_limit"], uploads,
                   status=channel.get_partial_message(rec["status_id"]) if rec.get("status_id") else None,
                   prompt_id=rec.get("prompt_id"), client_id=rec.get("client_id"), created=rec["created"])
+        # a job already sent to ComfyUI must be followed on that card; state.json from before the lanes = the big one
+        if rec.get("lane") in comfies:
+            job.lane = rec["lane"]
+        elif not job.prompt_id:
+            job.lane = home_lane(job.kind, job.params.get("model"))
         if job.prompt_id:
             job.started = rec.get("started") or time.time()
         queue.append(job)
@@ -244,7 +286,7 @@ async def restore(client):
 def videos_today(user_id):
     # the server clock is UTC; the day resets at midnight in limits.timezone (log times are server-local)
     today = datetime.datetime.now(TZ).date()
-    n = sum(1 for j in queue + ([current] if current else []) if j.kind == "video" and j.user.id == user_id)
+    n = sum(1 for j in queue + active() if j.kind == "video" and j.user.id == user_id)
     return n + sum(1 for r in logged_jobs() if r["kind"] == "video" and r["user_id"] == user_id
                    and r["outcome"] == "done"
                    and datetime.datetime.fromisoformat(r["time"]).astimezone(TZ).date() == today)
@@ -264,7 +306,7 @@ def refusal(interaction, kind, prompt):
         return "The owner has paused generation for now. Try again later."
     if BLOCKED and BLOCKED.search(prompt):
         return "That prompt has a blocked word in it."
-    mine = sum(1 for j in queue + ([current] if current else []) if j.user.id == user.id)
+    mine = sum(1 for j in queue + active() if j.user.id == user.id)
     if mine >= LIMITS.get("max_jobs_per_user", 2) and not is_admin(user):
         return f"You already have {mine} jobs waiting. Wait for one to finish, or `/cancel` one."
     if len(queue) >= LIMITS.get("max_queue", 15):
@@ -280,7 +322,9 @@ def refusal(interaction, kind, prompt):
 
 
 def queue_text(job):
-    ahead = queue.index(job) + (1 if current else 0)
+    # only what waits for the same card counts: a video doesn't hold up a picture on the other card
+    lane = lane_of(job)
+    ahead = sum(1 for j in queue[:queue.index(job)] if lane_of(j) == lane) + (1 if running.get(lane) else 0)
     when = "next up" if ahead == 0 else f"{ahead} ahead"
     if paused:
         when += ", queue paused"
@@ -353,9 +397,14 @@ async def submit(interaction, kind, params, uploads=(), ack=""):
         return
     if params.get("seed") is None:
         params["seed"] = random.randrange(2 ** 32)
+    if params.get("quality") in graphs.OWNER_QUALITIES and interaction.user.id not in ADMIN_IDS:
+        # Again / the menus under an owner's 8 or 16 MP result, pressed by someone else
+        params["quality"] = "hires"
+        ack += "\n-# 8 and 16 MP are for the owner only, so this one runs at hi-res (4 MP)."
     guild = interaction.guild
     job = Job(next_id, interaction.user, interaction.channel, kind, params,
-              guild.filesize_limit if guild else 10 * 1024 * 1024, list(uploads))
+              guild.filesize_limit if guild else 10 * 1024 * 1024, list(uploads),
+              lane=home_lane(kind, params.get("model")))
     next_id += 1
     await answer(interaction, f"Queued as **#{job.id}**. I'll post the result here and ping you.{ack}")
     queue.append(job)
@@ -371,10 +420,11 @@ async def submit(interaction, kind, params, uploads=(), ack=""):
 
 # --- worker -----------------------------------------------------------------------------------------------------
 
-async def gpu_busy():
-    """True if something else (the LLM) has the GPU, judged by its health URL answering."""
-    s = await comfy.session()
-    for url in COMFY_CFG.get("gpu_busy_urls", []):
+async def gpu_busy(lane):
+    """True if something else (the LLM) has this card, judged by its health URL answering. gpu_busy_urls are for
+    the big card (start-llm.sh runs there), small_gpu_busy_urls for the small one."""
+    s = await comfies[lane].session()
+    for url in COMFY_CFG.get("gpu_busy_urls" if lane == "big" else "small_gpu_busy_urls", []):
         try:
             async with s.get(url, timeout=aiohttp.ClientTimeout(total=2)) as r:
                 if r.status == 200:
@@ -384,11 +434,11 @@ async def gpu_busy():
     return False
 
 
-async def start_comfy():
-    script = os.path.expanduser(COMFY_CFG.get("start_script", ""))
+async def start_comfy(lane):
+    script = os.path.expanduser(START_SCRIPTS.get(lane, ""))
     if not script or not os.path.exists(script):
         return False
-    log.info("starting ComfyUI with %s", script)
+    log.info("starting the %s ComfyUI with %s", lane, script)
     proc = await asyncio.create_subprocess_exec("bash", script, stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.STDOUT)
     try:
@@ -396,19 +446,33 @@ async def start_comfy():
         log.info("start script: %s", out.decode(errors="replace").strip()[-500:])
     except asyncio.TimeoutError:
         proc.kill()
-    return await comfy.up()
+    return await comfies[lane].up()
 
 
 async def wait_for_gpu(job):
-    """Hold the job until the GPU is free and ComfyUI answers. False if it can't run."""
+    """Hold the job until its card is free and its ComfyUI answers. False if it can't run here: failed, cancelled,
+    or (small card down) handed back to the queue for the big card."""
+    global small_down_until
+    lane = job.lane
+    c = comfies[lane]
     waiting_since = time.monotonic()
     while not job.cancelled:
-        if not await gpu_busy():
-            if await comfy.up():
+        if not await gpu_busy(lane):
+            if await c.up():
                 return True
             await set_status(job, f"🔌 **#{job.id}** {job.user.mention} · starting the image server…", force=True)
-            if await start_comfy():
+            if await start_comfy(lane):
                 return True
+            if lane == "small":
+                # the big card ran everything before the second one went in: send this job and the next ones
+                # there for a while instead of failing them
+                log.error("the small card's ComfyUI is down and could not be started; using the big card for %d min",
+                          SMALL_DOWN_SECONDS // 60)
+                small_down_until = time.monotonic() + SMALL_DOWN_SECONDS
+                queue.insert(0, job)
+                await set_status(job, queue_text(job), force=True)
+                wake.set()
+                return False
             await fail(job, "the image server is offline and didn't start. Try again later.")
             log.error("ComfyUI is down and could not be started")
             return False
@@ -428,6 +492,7 @@ def running_text(job, progress=""):
 
 
 async def run_job(job):
+    comfy = comfies[job.lane]
     # a job restored with a prompt id was already sent to ComfyUI by the previous bot process: wait for that one
     resume = (job.prompt_id, job.client_id) if job.prompt_id else None
     if resume:
@@ -509,6 +574,14 @@ async def deliver(job, files, note):
     for name, data in files:
         if len(data) > job.filesize_limit and job.kind == "image":
             data, name = shrink(data, job.filesize_limit), os.path.splitext(name)[0] + ".jpg"
+        elif len(data) > job.filesize_limit and name.lower().endswith(".mp4"):
+            before = len(data)
+            try:
+                data = await asyncio.to_thread(media.shrink_video, data, job.filesize_limit)
+                log.info("#%s: re-encoded %s from %.1f to %.1f MB to fit Discord", job.id, name,
+                         before / 2 ** 20, len(data) / 2 ** 20)
+            except (av.FFmpegError, ValueError, ZeroDivisionError) as e:
+                log.error("#%s: couldn't shrink %s: %s", job.id, name, e)
         if len(data) > job.filesize_limit:
             too_big.append(f"{name} ({len(data) / 2 ** 20:.1f} MB)")
             continue
@@ -565,30 +638,43 @@ async def cancelled(job):
     log_job(job, "cancelled")
 
 
-async def worker():
-    global current
+def next_job(lane):
+    return None if paused else next((j for j in queue if lane_of(j) == lane), None)
+
+
+async def worker(lane):
+    """Run the queue's jobs for one card, oldest first. One of these per lane."""
     while True:
         # nothing in here may end the loop (2026-10-31: a Wi-Fi DNS drop raised out of it and killed the worker
         # silently; the bot stayed online but ran nothing). worker_done() is the backstop if something still does.
+        # Both workers wait on the same event; each checks the queue for its own card before waiting again.
+        job = None
         try:
-            while not queue or paused:
+            while next_job(lane) is None:
                 wake.clear()
-                await wake.wait()
-            current = queue.pop(0)
+                # the small card's down-time ends without any event, so look again now and then
+                try:
+                    await asyncio.wait_for(wake.wait(), 60)
+                except asyncio.TimeoutError:
+                    pass
+            job = next_job(lane)
+            queue.remove(job)
+            job.lane = lane  # the card it runs on, also when the big one stands in for the small one
+            running[lane] = job
             save_state()
             await refresh_queue()
-            await run_job(current)
+            await run_job(job)
         except Exception:
-            log.exception("job #%s crashed", current.id if current else "?")
-            if current:
+            log.exception("job #%s crashed", job.id if job else "?")
+            if job:
                 try:
-                    await fail(current, "something went wrong in the bot")
+                    await fail(job, "something went wrong in the bot")
                 except Exception:
-                    log.exception("couldn't report the crash of #%s", current.id)
+                    log.exception("couldn't report the crash of #%s", job.id)
             else:
                 await asyncio.sleep(5)  # failed before taking a job: don't spin
         finally:
-            current = None
+            running[lane] = None
             try:
                 save_state()
             except Exception:
@@ -752,8 +838,11 @@ class Bot(discord.Client):
             await self.tree.sync()
         else:
             await self.tree.sync()
-        self.worker_task = asyncio.create_task(worker())  # kept: asyncio only holds a weak reference to tasks
-        self.worker_task.add_done_callback(worker_done)
+        # kept: asyncio only holds a weak reference to tasks
+        self.worker_tasks = [asyncio.create_task(worker(lane)) for lane in comfies]
+        for task in self.worker_tasks:
+            task.add_done_callback(worker_done)
+        log.info("workers: %s", ", ".join(f"{lane} ({c.url})" for lane, c in comfies.items()))
 
     async def sync_guild(self, gid):
         """Register the slash commands in one server. Fails until the bot has been invited there."""
@@ -800,7 +889,6 @@ class Bot(discord.Client):
 
 bot = Bot()
 SHAPE_CHOICES = [app_commands.Choice(name=f"{k} ({w}x{h})", value=k) for k, (w, h) in graphs.SHAPES.items()]
-QUALITY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs.QUALITIES.items()]
 IMAGE_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.IMAGE_LORAS.items()]
 EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.EDIT_LORAS.items()]
 
@@ -809,31 +897,42 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
 @app_commands.describe(prompt="What to draw. Anima models like danbooru tags; Krea 2 and MOSS like plain sentences.",
                        character="Anima only: a character to draw (looks + outfit). Prompt = just the scene. Fast "
                                  "~10 s",
+                       character_fit="With a character picture: scene (default) or strict (keeps the outfit exactly)",
                        model="Empty = the loaded one (no wait). Anima: anime/furry. Krea 2, Qwen 2.1: realistic. "
                              "MOSS: text",
                        shape="Image shape (default square)",
-                       quality="fast (default), full or hi-res",
+                       quality="fast (default), full or hi-res (H3 · Image: 2 MP, hi-res 4 MP)",
                        negative="Things to avoid. Only used at full quality by Anima models and NoctQ.",
                        rating="Anima models only: how spicy (default safe; safe still often comes out NSFW)",
                        lora="Extra style LoRA. Furry Enhancer: Qwen 2.1 models. rdbt: MOSS SFT/PornMaster. Else skipped",
                        seed="Reuse a seed to get the same image again")
-@app_commands.choices(shape=SHAPE_CHOICES, quality=QUALITY_CHOICES,
-                      rating=[app_commands.Choice(name=r, value=r) for r in graphs.RATINGS], lora=IMAGE_LORA_CHOICES)
+# quality is autocomplete (not choices) so the owner's list can carry H3 · Image's 8 / 16 MP
+@app_commands.choices(shape=SHAPE_CHOICES,
+                      rating=[app_commands.Choice(name=r, value=r) for r in graphs.RATINGS], lora=IMAGE_LORA_CHOICES,
+                      character_fit=[app_commands.Choice(name=v[0], value=k) for k, v in graphs.CHARACTER_FITS.items()])
 async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000],
                   model: str | None = None, shape: str = "square", quality: str = "fast",
                   negative: app_commands.Range[str, 0, 500] = "", rating: str | None = None,
-                  character: discord.Attachment | None = None,
+                  character: discord.Attachment | None = None, character_fit: str | None = None,
                   lora: str | None = None,
                   seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
     # model is optional and defaults to whatever is loaded, so people who don't care don't trigger a reload
     # (switching models costs 15-35 s of disk reads, and 45% of jobs used to switch)
     ack = ""
     models = models_for(interaction.channel)
+    picked_quality = quality
+    quality = pick_quality(interaction.user, quality)
+    if quality is None:
+        return await answer(interaction, f"I don't know the quality \"{clip(picked_quality, 40)}\". Pick one from the "
+                                         "`quality` list.")
 
     def is_anima(m):
         return m in models and models[m][1] == "anima"
 
-    if model is None:
+    if model is None and quality in graphs.OWNER_QUALITIES:
+        model = "h3image"
+        ack = f"\nModel: **{models[model][0]}**, the only one with {quality[:-2]} MP."
+    elif model is None:
         model = loaded_model()
         loaded = model in models  # a DM-only model loaded by a DM job isn't offered in the server
         if not loaded:
@@ -848,7 +947,8 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
             which = " (a character picture needs an Anima model)"
         hint = f" ({graphs.IMAGINE_HINTS[model]})" if model in graphs.IMAGINE_HINTS else ""
         ack = (f"\nModel: **{models[model][0]}**{which}{hint}.\n-# Optional: `model`, `shape` "
-               "(portrait, landscape, tall, wide), `quality` (full, hi-res), `negative`, `rating`, `character`, "
+               "(portrait, landscape, tall, wide), `quality` (full, hi-res), `negative`, `rating`, `character` "
+               "(+ `character_fit`), "
                "`lora`, `seed`. The menus under the result switch model or shape too.")
     elif model not in models:
         # the list is autocomplete, so Discord lets people type anything: accept a model's name as well as its key
@@ -872,7 +972,10 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
             except media.MediaError as e:
                 return await answer(interaction, f"The character picture {e}")
             uploads.append(("character", file_name(character, ".png"), png))
-            params["char_adapter"] = char_adapter
+            # an explicit character_fit picks the SnapRef version; empty = the owner's /character_adapter default
+            params["char_adapter"] = graphs.CHARACTER_FITS[character_fit][1] if character_fit else char_adapter
+    if character_fit and not character:
+        ack += "\n-# `character_fit` only matters with a `character` picture, so it was ignored."
     await submit(interaction, "image", params, uploads, ack=ack)
 
 
@@ -880,9 +983,42 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
 async def model_autocomplete(interaction: discord.Interaction, current: str):
     loaded, models = loaded_model(), models_for(interaction.channel)
     keys = sorted(models, key=lambda k: (k != loaded, k != DEFAULTS.get("model", "animaika")))
-    return [app_commands.Choice(name=" · ".join(filter(None, (models[k][0], graphs.IMAGINE_HINTS.get(k),
-                                                               "loaded, no wait" if k == loaded else ""))), value=k)
+    return [app_commands.Choice(name=clip(" · ".join(filter(None, (models[k][0], graphs.IMAGINE_HINTS.get(k),
+                                                                    "loaded, no wait" if k == loaded else ""))), 100),
+                                value=k)
             for k in keys if current.lower() in f"{k} {models[k][0]}".lower()][:25]
+
+
+def qualities_for(user, edit=False):
+    """The quality list for this person: everyone's, plus H3 · Image's 8 / 16 MP for the owner (config admin_ids)."""
+    q = dict(graphs.EDIT_QUALITIES if edit else graphs.QUALITIES)
+    if user.id in ADMIN_IDS:
+        q.update(graphs.OWNER_QUALITIES)
+    return q
+
+
+def pick_quality(user, quality, edit=False):
+    """quality as typed or picked (the option is autocomplete, so it can be any text) -> a key, or None."""
+    q = qualities_for(user, edit)
+    if quality in q:
+        return quality
+    # typed without picking from the list: "8", "16", "8 MP", "16mp", "hi-res", "Hires"… all count
+    typed = re.sub(r"[\s-]", "", quality.lower())
+    if typed.isdigit():
+        typed += "mp"
+    return next((k for k, v in q.items()
+                 if typed in (k, re.sub(r"[\s-]", "", v.split(" (")[0].lower())) or quality.strip().lower() == v.lower()),
+                None)
+
+
+async def quality_autocomplete(interaction: discord.Interaction, current: str, edit=False):
+    q = qualities_for(interaction.user, edit)
+    return [app_commands.Choice(name=v, value=k) for k, v in q.items() if current.lower() in f"{k} {v}".lower()]
+
+
+@imagine.autocomplete("quality")
+async def imagine_quality_autocomplete(interaction: discord.Interaction, current: str):
+    return await quality_autocomplete(interaction, current)
 
 
 SECONDS_CHOICES = [app_commands.Choice(name="5 seconds", value=5), app_commands.Choice(name="10 seconds", value=10)]
@@ -1015,12 +1151,13 @@ async def submit_edit(interaction, prompt, pictures, quality, seed, model=None, 
     """Queue an H3 or Qwen 2.1 edit of 1-6 pictures (/edit and the Edit this button). No model =
     graphs.edit_model(), or H3 Pika when a shape is asked for (only H3 can change the shape)."""
     picked = model
-    model = model or ("h3" if shape else graphs.edit_model(prompt))
+    model = model or ("h3image" if quality in graphs.OWNER_QUALITIES else "h3" if shape else graphs.edit_model(prompt))
     h3 = graphs.ALL_MODELS[model][1] == "h3img"
     shape_note = ""
     if shape and not h3:
-        shape, shape_note = None, ("\n-# `shape` only works with the H3 models, so the result keeps the first "
-                                   "picture's shape.")
+        # H3 · Image's reshaped edits aren't tested yet
+        shape, shape_note = None, ("\n-# `shape` only works with the H3 Pika / 20-step models, so the result keeps "
+                                   "the first picture's shape.")
     params = {"prompt": prompt, "model": model, "quality": quality, "shape": shape, "negative": "",
               "seed": seed, "refs": [], "lora": lora}
     if refusal(interaction, "image", prompt):
@@ -1040,7 +1177,9 @@ async def submit_edit(interaction, prompt, pictures, quality, seed, model=None, 
     # the general tips (naming pictures, each model's catch, shape) are in /edit's option descriptions, which Discord
     # shows while typing; this only says what the bot decided for this request
     ack = ""
-    if h3 and shape and not picked:
+    if model == "h3image" and quality in graphs.OWNER_QUALITIES and not picked:
+        ack = f"\nModel: **H3 · Image**, the only one with {quality[:-2]} MP."
+    elif h3 and shape and not picked:
         ack = "\nModel: **H3 · Pika**, the only one that can change the shape."
     elif model == graphs.EDIT_RGBA_MODEL and not picked:
         ack = "\nModel: **redqw21**, which cuts out backgrounds more reliably than the base model."
@@ -1058,14 +1197,13 @@ async def submit_edit(interaction, prompt, pictures, quality, seed, model=None, 
                        image4="\"the fourth image\" / <Picture 4>. H3 or redqw21",
                        image5="\"the fifth image\" / <Picture 5>. H3 (~25 s more per picture)",
                        image6="\"the sixth image\" / <Picture 6>. H3; the more pictures, the likelier one is skipped",
-                       quality="fast (default), full (more steps, more careful) or hi-res",
+                       quality="fast (default), full (more steps, more careful) or hi-res (H3 · Image: 4 MP)",
                        model="Empty = base Qwen 2.1 (redqw21 for \"remove the background\"). H3: best edits, 1-3 min",
                        shape="H3 only (picks H3 · Pika): redraws with more scene around it; text at new edges can "
                              "garble",
                        lora="Qwen 2.1 models only: extra style LoRA (Furry Enhancer = anthro/furry). Skipped on H3",
                        seed="Reuse a seed to get the same result again")
-@app_commands.choices(quality=[app_commands.Choice(name=v, value=k) for k, v in graphs.EDIT_QUALITIES.items()],
-                      model=[app_commands.Choice(name=v, value=k) for k, v in graphs.EDIT_MODELS.items()],
+@app_commands.choices(model=[app_commands.Choice(name=v, value=k) for k, v in graphs.EDIT_MODELS.items()],
                       shape=SHAPE_CHOICES, lora=EDIT_LORA_CHOICES)
 async def edit(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000],
                image: discord.Attachment, image2: discord.Attachment | None = None,
@@ -1074,28 +1212,45 @@ async def edit(interaction: discord.Interaction, prompt: app_commands.Range[str,
                quality: str = "fast", model: str | None = None,
                shape: str | None = None, lora: str | None = None,
                seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+    picked_quality, quality = quality, pick_quality(interaction.user, quality, edit=True)
+    if quality is None:
+        return await answer(interaction, f"I don't know the quality \"{clip(picked_quality, 40)}\". Pick one from the "
+                                         "`quality` list.")
     await submit_edit(interaction, prompt, [a for a in (image, image2, image3, image4, image5, image6) if a],
                       quality, seed, model, shape, lora)
 
 
+@edit.autocomplete("quality")
+async def edit_quality_autocomplete(interaction: discord.Interaction, current: str):
+    return await quality_autocomplete(interaction, current, edit=True)
+
+
 @bot.tree.command(name="queue", description="See what's running and waiting")
 async def show_queue(interaction: discord.Interaction):
-    lines = []
-    if current:
-        elapsed = int(time.time() - current.started) if current.started else 0
-        lines.append(f"**#{current.id}** {current.user.display_name} · {current.kind} · {current.phase} · "
-                     f"{elapsed // 60}:{elapsed % 60:02d}")
-    for i, j in enumerate(queue, 1):
-        lines.append(f"{i}. **#{j.id}** {j.user.display_name} · {j.kind} · {safe(clip(j.params['prompt'], 60))}")
+    sections = []
+    for lane in comfies:
+        lines = []
+        job = running.get(lane)
+        if job:
+            elapsed = int(time.time() - job.started) if job.started else 0
+            lines.append(f"▶️ **#{job.id}** {job.user.display_name} · {job.kind} · {job.phase} · "
+                         f"{elapsed // 60}:{elapsed % 60:02d}")
+        waiting = [j for j in queue if lane_of(j) == lane]
+        for i, j in enumerate(waiting, 1):
+            lines.append(f"{i}. **#{j.id}** {j.user.display_name} · {j.kind} · {safe(clip(j.params['prompt'], 60))}")
+        if len(comfies) > 1:
+            sections.append(f"**{LANE_NAMES[lane]}**\n" + ("\n".join(lines) or "-# nothing running"))
+        elif lines:
+            sections.append("\n".join(lines))
     head = "Paused by the owner.\n" if paused else ""
-    await interaction.response.send_message(head + ("\n".join(lines) or "Nothing running."), ephemeral=True,
+    await interaction.response.send_message(head + ("\n".join(sections) or "Nothing running."), ephemeral=True,
                                             allowed_mentions=NO_PINGS)
 
 
 @bot.tree.command(description="Cancel your job (your latest one if you don't give a number)")
 @app_commands.describe(job="Job number, like 12 for #12")
 async def cancel(interaction: discord.Interaction, job: int | None = None):
-    mine = [j for j in ([current] if current else []) + queue
+    mine = [j for j in sorted(active() + queue, key=lambda j: j.id)
             if (job is None and j.user.id == interaction.user.id) or j.id == job]
     target = mine[-1] if mine else None
     if not target:
@@ -1109,7 +1264,7 @@ async def cancel(interaction: discord.Interaction, job: int | None = None):
         await cancelled(target)
         await refresh_queue()
     elif target.prompt_id:
-        await comfy.cancel(target.prompt_id)  # run_job sees the interrupt and updates the status
+        await comfies[target.lane].cancel(target.prompt_id)  # run_job sees the interrupt and updates the status
     await interaction.response.send_message(f"Cancelling #{target.id}.", ephemeral=True)
 
 
@@ -1165,7 +1320,7 @@ async def show_help(interaction: discord.Interaction):
         "The `model` list marks it as \"loaded, no wait\".\n"
         "Quality: **fast** is the default. **full** gives Anima models their real finetune style and makes the "
         "negative prompt work (Qwen 2.1: 25 steps instead of 8; NoctQ: CFG 3, negative works too). **hi-res** "
-        "renders at 1.5x size (Anima, Krea 2 and Qwen 2.1).\n"
+        "renders at 1.5x size (Anima, Krea 2 and Qwen 2.1; H3 · Image: 4 MP instead of 2).\n"
         f"{graphs.REALISM_WARNING}\n"
         f"Qwen 2.1 also auto-enhances short prompts ({graphs.mw.QI21_SHORT_WORDS} words or less, no quotes) for a richer "
         "picture; write more "
@@ -1176,11 +1331,14 @@ async def show_help(interaction: discord.Interaction):
         "prompts still come out nude or explicit about half the time. Describe the outfit and scene to steer it.\n"
         "Anima prompts work best as danbooru-style tags (`1girl, fox ears, sunset`); "
         "Krea 2, Qwen 2.1, MOSS and H3 prefer plain sentences. MOSS is best at writing text in images. "
-        "**H3** (one frame of the video model) makes detailed ~2 MP pictures but takes 1-3 minutes.\n\n"
+        "**H3** (one frame of the video model) makes detailed ~2 MP pictures but takes 1-3 minutes; **H3 · Image** "
+        "(the official stills model) takes ~15 s, writes text best, but is weaker at anthro characters.\n\n"
         "**Character picture** (Anima models): add a picture of a character as `character` and write only the "
         "scene (`1girl, solo, sitting in a cafe, rain outside`). The bot keeps their looks and outfit and follows "
-        "your scene; no name or outfit tags needed. fast ~10 s, full ~30 s. The outfit tends to stay even where "
-        "the scene suggests another (a raincoat at the beach), and pose words like \"looking up\" are weaker.\n\n"
+        "your scene; no name or outfit tags needed. fast ~10 s, full ~30 s. Pose words like \"looking up\" are "
+        "weaker. `character_fit`: **scene** (default) lets the outfit and props change to suit the scene "
+        "(sometimes too much), **strict** keeps the outfit exactly, even a raincoat at the beach, and may also "
+        "copy things the character holds in the picture.\n\n"
         "**/edit** changes a picture with words: relight it, swap clothes or backgrounds, remove or add "
         "things, fix or rewrite text, restyle it. Say what to change *and* what to keep. Add up to 5 more pictures "
         "to combine (\"put the cat from the second image on the sofa in the first image\"; H3 also takes "
@@ -1206,7 +1364,9 @@ async def show_help(interaction: discord.Interaction):
         "Press **Again** under a result for a new take with a different seed, **✏️ Edit this** to change it, or "
         "use the menus under an image to redo it with another model or shape. "
         "React with 🗑️ to one of your results to delete it.\n"
-        "One job runs at a time on a single GPU, so please be patient."
+        + ("There are two GPUs: videos and the H3 models run on one, all other image models on the other, so a "
+           "picture doesn't wait for a video. Each GPU runs one job at a time, so please be patient."
+           if len(comfies) > 1 else "One job runs at a time on a single GPU, so please be patient.")
     )
     # messages max out at 2000 characters: send it in paragraph-sized parts
     parts = [""]
@@ -1232,6 +1392,9 @@ def wait_for_dns():
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if not CFG.get("blocked_words") and COMFY_CFG.get("blocked_words"):
+        log.warning("blocked_words is under [comfy] in config.toml; move it above the first [section]")
+    log.info("%d blocked words", len(BLOCKED_WORDS))
     wait_for_dns()
     token = os.environ.get("DISCORD_TOKEN")
     if not token:

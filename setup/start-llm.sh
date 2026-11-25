@@ -4,9 +4,12 @@
 # +2.8 GB VRAM). Stop ComfyUI first: both won't fit in VRAM.
 #   bash start-llm.sh [model.gguf]
 MODEL=${1:-$HOME/models/llm/Qwen3.8-27B-Q4_K_M.gguf}
+# Run on the 32 GB V100 (the 16 GB card enumerates first since 2026-11-24); CUDA0 below is then that card.
+# Pinned by UUID so a slot change can't move it. Override: GPU=<uuid or index> bash start-llm.sh
+GPU=${GPU:-GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3}
 
 tmux kill-session -t llm 2>/dev/null && sleep 2
-tmux new -d -s llm "$HOME/llm/llama-volta/build/bin/llama-server --model $MODEL --alias qwen \
+tmux new -d -s llm "CUDA_VISIBLE_DEVICES=$GPU $HOME/llm/llama-volta/build/bin/llama-server --model $MODEL --alias qwen \
     --device CUDA0 --split-mode none --gpu-layers all --fit off \
     --ctx-size 131072 --parallel 1 --batch-size 4096 --ubatch-size 4096 \
     --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \

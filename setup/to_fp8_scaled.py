@@ -19,8 +19,14 @@ src, dst, template = sys.argv[1], sys.argv[2], sys.argv[3]
 tmeta = json.load(open(template))["__metadata__"]
 qlayers = json.loads(tmeta["_quantization_metadata"])["layers"]
 
+# per-block attention-kernel picks (e.g. MiniMax-H3-Image's bf16 file: [{"attention": "comfy_kitchen_int8"}]) need
+# sm75+ kernels; without them ComfyUI's default attention runs (v100_fp16's FlashAttention-V100 for H3)
+DROP_SUFFIX = ".comfy_attention.config"
+
 with safe_open(src, framework="pt", device="cpu") as f:
-    keys = list(f.keys())
+    keys = [k for k in f.keys() if not k.endswith(DROP_SUFFIX)]
+    if len(keys) < len(f.keys()):
+        print(f"dropping {len(f.keys()) - len(keys)} *{DROP_SUFFIX} tensors")
     metadata = dict(f.metadata() or {})
     plan, scales, used = [], {}, {}
     for k in keys:

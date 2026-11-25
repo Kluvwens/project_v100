@@ -159,10 +159,11 @@ async def main():
                 await on_progress(node, value, 14 if value else None)
             return [("img_00004_.png", b"x" * 100)]
 
-    real_comfy, real_busy = bot.comfy, bot.gpu_busy
-    bot.comfy, bot.gpu_busy = FakeComfy(), AsyncMock(return_value=False)
+    real_comfies, real_busy = dict(bot.comfies), bot.gpu_busy
+    bot.comfies.clear()
+    bot.comfies["big"], bot.gpu_busy = FakeComfy(), AsyncMock(return_value=False)
     bot.queue.append(job)
-    worker = asyncio.create_task(bot.worker())
+    worker = asyncio.create_task(bot.worker("big"))
     bot.wake.set()
     for _ in range(200):
         await _sleep(0.01)
@@ -175,7 +176,7 @@ async def main():
     class BrokenComfy(FakeComfy):
         async def run(self, *a):
             raise RuntimeError("unexpected")
-    bot.comfy = BrokenComfy()
+    bot.comfies["big"] = BrokenComfy()
     bad, good = make_job(7), make_job(8)
     bot.queue.append(bad)
     bot.wake.set()
@@ -183,7 +184,7 @@ async def main():
         await _sleep(0.01)
         if log_of(7):
             break
-    bot.comfy = FakeComfy()
+    bot.comfies["big"] = FakeComfy()
     bot.queue.append(good)
     bot.wake.set()
     for _ in range(200):
@@ -193,7 +194,9 @@ async def main():
     ok("a crashed job is logged failed", [r["outcome"] for r in log_of(7)] == ["failed"])
     ok("...and the worker runs the next job", [r["outcome"] for r in log_of(8)] == ["done"] and not worker.done())
     worker.cancel()
-    bot.comfy, bot.gpu_busy = real_comfy, real_busy
+    bot.comfies.clear()
+    bot.comfies.update(real_comfies)
+    bot.gpu_busy = real_busy
 
     # 8. queueing while the status post fails with a network error: the job is still queued, saved and the worker woken
     bot.queue.clear()
@@ -212,6 +215,116 @@ async def main():
         saved = json.load(f)["jobs"]
     ok("submit() queues, saves and wakes the worker even if the status post fails",
        len(bot.queue) == 1 and bot.wake.is_set() and len(saved) == 1)
+
+    # 9. two cards (2026-11-24): each job goes to its card, a picture doesn't wait behind a video, and the 32 GB card
+    #    stands in when the 16 GB card's ComfyUI won't start
+    G = bot.graphs
+    ok("video and the H3 models go to the 32 GB card, the rest to the 16 GB card",
+       G.lane("video") == "big" and all(G.lane("image", m) == "big" for m in ("h3", "h3full", "h3chroma", "h3image"))
+       and all(G.lane("image", m) == "small" for m in G.ALL_MODELS if G.ALL_MODELS[m][1] not in G.BIG_FAMILIES))
+    bot.queue.clear()
+    real_comfies, real_busy = dict(bot.comfies), bot.gpu_busy
+    bot.gpu_busy = AsyncMock(return_value=False)
+    video_go = asyncio.Event()
+
+    class Card(FakeComfy):
+        def __init__(self, name, gate=None, alive=True):
+            self.name, self.gate, self.alive, self.ran = name, gate, alive, []
+
+        async def up(self):
+            return self.alive
+
+        async def run(self, graph, on_queued, on_progress, timeout, resume):
+            if self.gate:
+                await self.gate.wait()
+            self.ran.append(graph is not None)
+            return await super().run(graph, on_queued, on_progress, timeout, resume)
+
+    big, small = Card("big", gate=video_go), Card("small")
+    bot.comfies.clear()
+    bot.comfies.update(big=big, small=small)
+    ok("with a small_url both lanes exist", bot.home_lane("image", "animaika") == "small"
+       and bot.home_lane("image", "h3image") == "big" and bot.home_lane("video") == "big")
+    workers = [asyncio.create_task(bot.worker(lane)) for lane in ("big", "small")]
+    video = make_job(20, "video", seconds=5, shape="portrait", model=None)
+    video.lane = "big"
+    picture = make_job(21)
+    picture.lane = "small"
+    bot.queue.extend([video, picture])
+    ok("a picture queued behind a video is next up on its card", "next up" in bot.queue_text(picture))
+    bot.wake.set()
+    for _ in range(200):
+        await _sleep(0.01)
+        if log_of(21):
+            break
+    ok("the picture finishes while the video still runs", [r["outcome"] for r in log_of(21)] == ["done"]
+       and not log_of(20) and bot.running.get("big") is video)
+    ok("...on the 16 GB card, logged as such", small.ran and log_of(21)[0]["lane"] == "small")
+    with open(bot.STATE, encoding="utf-8") as f:
+        saved = json.load(f)["jobs"]
+    ok("the running video is saved with its card", [(r["id"], r["lane"]) for r in saved] == [(20, "big")])
+    video_go.set()
+    for _ in range(200):
+        await _sleep(0.01)
+        if log_of(20):
+            break
+    ok("...and the video finishes on the 32 GB card", [r["outcome"] for r in log_of(20)] == ["done"]
+       and log_of(20)[0]["lane"] == "big")
+
+    # the 16 GB card's ComfyUI is down and its start script fails: the job runs on the 32 GB card instead of failing
+    small.alive = False
+    real_start = bot.start_comfy
+    bot.start_comfy = AsyncMock(return_value=False)
+    orphan = make_job(22)
+    orphan.lane = "small"
+    bot.queue.append(orphan)
+    bot.wake.set()
+    for _ in range(300):
+        await _sleep(0.01)
+        if log_of(22):
+            break
+    ok("a picture whose card is down runs on the other card", [(r["outcome"], r["lane"]) for r in log_of(22)]
+       == [("done", "big")])
+    ok("...and the small card is skipped for a while", bot.small_down_until > bot.time.monotonic())
+    probe = make_job(23)
+    probe.lane = "small"
+    ok("...so the next picture goes straight to the 32 GB card", bot.lane_of(probe) == "big")
+    bot.small_down_until = 0.0
+    ok("...until the time is up", bot.lane_of(probe) == "small")
+    bot.start_comfy = real_start
+    for w in workers:
+        w.cancel()
+
+    # the empty-model pick only offers the 16 GB card's models (H3 · Image would wait behind videos)
+    bot.queue.clear()
+    bot.running.clear()
+    bot.last_image_model = "h3image"
+    ok("an H3 · Image job isn't taken as 'the loaded model'", bot.loaded_model() != "h3image")
+    bot.last_image_model = "kroma"
+    ok("...a 16 GB card model is", bot.loaded_model() == "kroma")
+
+    # state.json from before the lanes: a job already in ComfyUI was on the 32 GB card; a waiting one gets its card
+    with open(bot.STATE, "w", encoding="utf-8") as f:
+        json.dump({"next_id": 30, "jobs": [
+            {"id": 30, "user_id": 1, "channel_id": 1, "kind": "image", "params": dict(make_job(30).params),
+             "filesize_limit": 1, "status_id": None, "prompt_id": "p30", "client_id": "c30", "created": 0},
+            {"id": 31, "user_id": 1, "channel_id": 1, "kind": "image", "params": dict(make_job(31).params),
+             "filesize_limit": 1, "status_id": None, "prompt_id": None, "client_id": None, "created": 0}]}, f)
+    client = MagicMock()
+    client.fetch_channel = AsyncMock(return_value=MagicMock(id=1))
+    client.fetch_user = AsyncMock(return_value=MagicMock(id=1))
+    await bot.restore(client)
+    ok("old saved jobs: a started one resumes on the 32 GB card, a waiting picture goes to the 16 GB card",
+       [(j.id, j.lane) for j in bot.queue] == [(30, "big"), (31, "small")])
+    bot.queue.clear()
+
+    # no small_url: everything on the one card, as before
+    bot.comfies.clear()
+    bot.comfies["big"] = big
+    ok("without a small_url every job stays on the 32 GB card", bot.home_lane("image", "animaika") == "big")
+    bot.comfies.clear()
+    bot.comfies.update(real_comfies)
+    bot.gpu_busy = real_busy
 
     print(f"\nall {len(passed)} checks passed")
 

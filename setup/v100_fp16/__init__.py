@@ -35,7 +35,9 @@ import comfy.model_management
 import comfy.quant_ops
 import comfy.supported_models as supported_models
 
-PATCH_MODELS = ["MiniMaxH3", "MOSSImage", "QwenImage21"]
+# MiniMaxH3Image (ComfyUI >= v0.45) subclasses MiniMaxH3 and its model reuses the same blocks, so the H3 patch
+# covers it; listed so it keeps fp16 if it ever gets its own dtype list
+PATCH_MODELS = ["MiniMaxH3", "MiniMaxH3Image", "MOSSImage", "QwenImage21"]
 F16, F32 = torch.float16, torch.float32
 MLP_CHUNK_ROWS = 8192  # bounds the fp32 SwiGLU temporaries (~0.5 GB per half at H3's ffn width)
 DEBUG = os.environ.get("V100_FP16_DEBUG") == "1"

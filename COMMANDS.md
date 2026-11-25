@@ -9,7 +9,8 @@ On 2026-11-07 the network had moved to 192.168.1.x: the box was at **192.168.1.1
 | What | Command |
 |---|---|
 | Log in | `ssh alara@v100.local` |
-| ComfyUI in the browser | http://v100.local:8188 |
+| ComfyUI in the browser (32 GB card: video, H3) | http://v100.local:8188 |
+| ComfyUI in the browser (16 GB card: other image models) | http://v100.local:8189 |
 | LLM chat (when it's running) | http://v100.local:8080 |
 
 ## Power
@@ -70,21 +71,28 @@ What good looks like:
 - `active`
 - The last line lists `comfy` and/or `llm` if they're running. If neither is, you get "error connecting to /tmp/tmux-1000/default", which is normal: ComfyUI starts on its own when the bot gets a job.
 
-## ComfyUI and the LLM (they can't run at the same time; both need the whole GPU)
+## ComfyUI and the LLM (the LLM and the 32 GB card's ComfyUI can't run at the same time; both need the whole card)
+
+Since 2026-11-24 there are two ComfyUIs, one per card. Both share the install, the models and the input folder:
+- **32 GB card:** `start-comfy.sh`, tmux `comfy`, :8188, log `~/comfy.log`. Runs video and the H3 models.
+- **16 GB card:** `start-comfy16.sh` (same as `CARD=16 bash ~/start-comfy.sh`), tmux `comfy16`, :8189, log `~/comfy16.log`. Runs every other image model. It has its own output subfolder (`~/ComfyUI/output/card16`), temp folder and user folder (`~/comfy16/`; settings and sidebar workflows were copied from the main one on its first start).
+
+The bot starts each one on its own when a job for that card comes in. The scripts pin each card by UUID: the 16 GB card is listed first (GPU 0 in `nvidia-smi`), and the 32 GB card is GPU 1. To run on another card, put `GPU=<uuid or index>` in front of the command, e.g. `GPU=0 bash ~/start-comfy.sh`. `start-llm.sh` uses the 32 GB card.
 
 | What | Command |
 |---|---|
-| Start or restart ComfyUI | `ssh alara@v100.local "bash ~/start-comfy.sh"` |
-| Stop ComfyUI | `ssh alara@v100.local "tmux kill-session -t comfy"` |
-| Start the LLM (stop ComfyUI first) | `ssh alara@v100.local "tmux kill-session -t comfy; bash ~/start-llm.sh"` |
+| Start or restart ComfyUI (32 GB card) | `ssh alara@v100.local "bash ~/start-comfy.sh"` |
+| Start or restart ComfyUI (16 GB card) | `ssh alara@v100.local "bash ~/start-comfy16.sh"` |
+| Stop ComfyUI | `ssh alara@v100.local "tmux kill-session -t =comfy"` (16 GB card: `-t =comfy16`; the `=` stops `comfy` from matching `comfy16`) |
+| Start the LLM (stops the 32 GB card's ComfyUI first) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-llm.sh"` |
 | Stop the LLM | `ssh alara@v100.local "tmux kill-session -t llm"` |
-| Watch one live (Ctrl-B then D to leave it running) | `ssh -t alara@v100.local "tmux attach -t comfy"` (or `-t llm`) |
+| Watch one live (Ctrl-B then D to leave it running) | `ssh -t alara@v100.local "tmux attach -t =comfy"` (or `=comfy16`, `llm`) |
 
-While the LLM is running, bot jobs wait with "GPU is busy". They start once the LLM is stopped.
+While the LLM is running, video and H3 jobs wait with "GPU is busy" and start once the LLM is stopped. The 16 GB card's image jobs keep running.
 
 ### ComfyUI updates and rollback
 
-ComfyUI was updated on 2026-10-30 (commit 87c0efc2 → b5a43215) for the SOL VAE. Our custom work (`v100_fp16`, the FlashAttention-V100 build, the bot, the workflows) lives outside ComfyUI's git checkout, so updates and rollbacks don't touch it. Check that the bot queue is empty first.
+ComfyUI was updated on 2026-10-30 (commit 87c0efc2 → b5a43215) for the SOL VAE, and on 2026-11-10 (b5a43215 → v0.45.0, 989d93d0d; frontend 1.58.5, templates 0.11.105, docs 0.5.16, comfy-kitchen 0.2.41) for MiniMax-H3-Image. `comfyui-rollback.sh` with no arguments goes back to b5a43215, which can't load H3-Image: take the `h3image` model out of `graphs.py` first. Our custom work (`v100_fp16`, the FlashAttention-V100 build, the bot, the workflows) lives outside ComfyUI's git checkout, so updates and rollbacks don't touch it. Check that the bot queue is empty first.
 
 | What | Command |
 |---|---|
@@ -119,11 +127,11 @@ After any update, check that the ComfyUI log shows `[v100_fp16] MiniMax H3: fp32
 | Jobs that failed or couldn't be posted | `ssh alara@v100.local "grep -E '\"outcome\": \"(failed\|undelivered)\"' ~/discord-bot/jobs.jsonl \| tail"` |
 | Test the network-drop handling (no Discord, no GPU) | `ssh alara@v100.local "rm -rf ~/bot-test; mkdir ~/bot-test && cp ~/discord-bot/{bot,graphs,comfy,media,test-network}.py ~/discord-bot/config.toml ~/bot-test/ && cd ~/bot-test && ~/discord-bot/venv/bin/python test-network.py; rm -rf ~/bot-test"` |
 
-In Discord: `/pause` and `/resume` (owner only). `/character_adapter` (owner only) switches `/imagine character` between SnapRef (default) and the old Ref Adapter. `/queue` shows what's waiting, and `/cancel 12` cancels job #12. React with 🗑️ to a result to delete it.
+In Discord: `/pause` and `/resume` (owner only). `/character_adapter` (owner only) sets what `/imagine character` uses by default: SnapRef v1a (default), SnapRef v2a (strict) or the old Ref Adapter. Anyone can pick per job with `/imagine character_fit` (scene = v1a, strict = v2a). `/queue` shows what's waiting, and `/cancel 12` cancels job #12. React with 🗑️ to a result to delete it.
 
 ## Temperature log
 
-The server logs temperatures every 15 s, around the clock, to `~/templog/YYYY-MM.csv`. Each row has the GPU, its memory (HBM), the CPU, case air, GPU power and load, throttling, and Wi-Fi signal. Case air is the idle Radeon's temperature, a rough stand-in for the room. Since 2026-10-30 each row also has the V100's memory health: its lifetime ECC error counts (corrected, uncorrected), retired memory pages, and whether a retirement is pending. The daily summary's **ECC** column says `ok` or what grew that day (`+3c` corrected, `+1u` uncorrected, `+1p` retired pages), and the summary prints a warning if anything uncorrected or retired ever shows up.
+The server logs temperatures every 15 s, around the clock, to `~/templog/YYYY-MM.csv`. Each row has the GPU, its memory (HBM), the CPU, GPU power and load, throttling, and Wi-Fi signal. Since 2026-11-24 it logs both V100s: the original columns are always the 32 GB card, and the `g16_*` columns are the 16 GB card. The daily summary shows them side by side, with ECC as `32 GB / 16 GB`. Case air was the idle Radeon's temperature; the card was removed on 2026-11-10, so that column only shows up for older days. Since 2026-10-30 each row also has the V100's memory health: its lifetime ECC error counts (corrected, uncorrected), retired memory pages, and whether a retirement is pending. The daily summary's **ECC** column says `ok` or what grew that day (`+3c` corrected, `+1u` uncorrected, `+1p` retired pages), and the summary prints a warning if anything uncorrected or retired ever shows up.
 
 | What | Command |
 |---|---|
@@ -141,5 +149,9 @@ What to watch for: GPU over 80C when busy, or any "throttled" minutes. The V100 
 |---|---|
 | GPU now | `ssh alara@v100.local "nvidia-smi"` |
 | GPU every 2 s | `ssh -t alara@v100.local "watch -n 2 nvidia-smi"` |
-| Disk space | `ssh alara@v100.local "df -h /"` |
+| Disk space (boot SSD, NVMe = /home, WD HDD) | `ssh alara@v100.local "df -h / /home /mnt/hdd"` |
 | Bot outputs size | `ssh alara@v100.local "du -sh ~/ComfyUI/output/discord"` |
+| Move new test folders to the HDD (edit the list in the script first) | `ssh alara@v100.local "bash ~/move-to-hdd.sh"` |
+| Free the boot SSD's old home copy (221 GB, left by the 2026-11-10 NVMe move) | `ssh -t alara@v100.local "sudo rm -rf /home.ssd-old"` |
+
+**Where things live (since 2026-11-11):** models, tools and the bot on the NVMe (`/home`); outputs and test pictures on the WD 1 TB HDD (`/mnt/hdd`): `~/ComfyUI/output` → `/mnt/hdd/comfyui-output`, `~/ComfyUI/input` → `/mnt/hdd/comfyui-input`, and the old test/result folders (`~/h3img`, `~/matrix-out`, `~/qi21-*`, the comparison pages…) → `/mnt/hdd/tests/`, each with a symlink at its old path (`setup/move-to-hdd.sh`). The HDD is mounted `nofail`: if it ever doesn't mount, ComfyUI can't save and bot jobs fail, so check `df -h /mnt/hdd` first.

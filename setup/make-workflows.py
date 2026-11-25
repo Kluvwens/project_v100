@@ -286,17 +286,18 @@ def h3img_size(w, h, pixels=H3IMG_PIXELS):
     return max(32, round(w * s / 32) * 32), max(32, round(h * s / 32) * 32)
 
 
-def h3img_prompt(prompt):
+def h3img_prompt(prompt, task=True):
     """H3 knows pictures as <Picture N>: "the first image" (the Qwen wording the bot teaches) becomes <Picture 1>,
     a prompt that names no picture is about <Picture 1>, and the "Task:" opener keeps the scene's framing (without it
-    a 20-step sign-text edit re-imagined the whole shop)."""
+    a 20-step sign-text edit re-imagined the whole shop). task=False leaves the opener out (MiniMax-H3-Image was
+    tested without it)."""
     prompt = re.sub(rf"\bthe ({'|'.join(_ORDINAL)}) (image|picture|photo)\b",
                     lambda m: f"<Picture {_ORDINAL[m[1].lower()]}>", prompt, flags=re.I)
     # "image 2" / "picture 2" (bot job #353 wrote it that way), but not the inside of a <Picture 2> tag
     prompt = re.sub(r"(?<!<)\b(?:image|picture|photo|pic) ([1-9])\b", r"<Picture \1>", prompt, flags=re.I)
     if "<Picture" not in prompt:
         prompt = "Edit <Picture 1>. " + prompt
-    if not prompt.startswith("Task:"):
+    if task and not prompt.startswith("Task:"):
         prompt = "Task: Reference-guided generation. " + prompt
     return prompt
 
@@ -309,8 +310,10 @@ def h3img(edit=1, fast=True, prompt=None, width=1440, height=1440, chroma=0.0):
     fl2va model. Needs the h3_single_frame custom node (Civitai "H3 Image: edit + inpaint" zip): without it ComfyUI
     snaps length 1 back to 5 frames. length comes from a PrimitiveInt link because a literal 1 fails the node's
     min=5 check. fast: Pika fl2va LoRA, lcm + Pika's 6 sigmas (~67 s at 2 MP); else 20 steps euler/simple without a
-    LoRA (~135 s). CFG 1. edit=N wires N pictures (img1..imgN = <Picture 1>..). SOL VAE (the t1 image VAE left a
-    checkerboard). width/height: the canvas, h3img_size() of the first picture. chroma: strength of lodestones'
+    LoRA (~135 s). CFG 1. edit=N wires N pictures (img1..imgN = <Picture 1>..). SOL VAE (the Mamad8 t1 image VAE was
+    rejected 2026-10-31 for a checkerboard; H3-Image's and LynnReal's decoders were compared 2026-11-11 and not kept).
+    Times above are from the 5-frame era; one frame is ~17-19% faster.
+    width/height: the canvas, h3img_size() of the first picture. chroma: strength of lodestones'
     chroma-h3 stills LoRA, chained after Pika (tested 2026-11-01 at 1.0: anthro/illustrated look, reads prompts
     better, no extra time; with references it barely changes the picture). Only tested on top of Pika."""
     g = h3()
@@ -338,8 +341,61 @@ def h3img(edit=1, fast=True, prompt=None, width=1440, height=1440, chroma=0.0):
             g["guider"]["inputs"]["model"] = ["chroma", 0]
     else:
         g["sel"]["inputs"]["sampler_name"] = "euler"
+    # SOL decodes (user's call 2026-11-11: the H3-Image VAE decoder was live 02:49-03:09 UTC, then everything but the
+    # H3 · Image model went back to SOL; see OPTIMIZATIONS.md). One frame since the h3_single_frame fix
     g["frame"] = {"class_type": "ImageFromBatch", "inputs": {"image": ["decode", 0], "batch_index": 0, "length": 1}}
     g["save"] = {"class_type": "SaveImage", "inputs": {"images": ["frame", 0], "filename_prefix": "v100_h3img_edit"}}
+    return g
+
+
+# Official MiniMax-H3-Image (2026-11-10; ComfyUI >= v0.45): H3 without audio, PDD-distilled to 6 steps, no CFG, own 2D
+# image VAE, same Qwen3-VL-32B text encoder. Comfy-Org's bf16 file converted with to_fp8_scaled.py (fl2va layer list,
+# the int8 attention tags dropped so v100_fp16's FlashAttention-V100 runs). Tested (outputs/h3image-2026-11-10): text
+# to image 2 MP 15 s, 4 MP 26 s, 8 MP 54 s, 16 MP 125 s; edits 2 MP ~40 s, 4 MP ~70 s, 8 MP ~110 s, 16 MP ~200 s.
+H3IMAGE_UNET = "minimax_h3_image_pruned_fp8_scaled.safetensors"
+H3IMAGE_VAE = "minimax_h3_image_vae_fp16.safetensors"
+H3IMAGE_T2I_PROMPT = ("A cozy bookshop on a rainy evening, warm lamplight spilling through a fogged front window onto "
+                      "the wet cobblestones. A wooden sign above the door reads \"THE QUIET PAGE\" in hand-painted gold "
+                      "letters. A tabby cat sleeps on a stack of books in the window.")
+
+
+def h3image(edit=0, prompt=None, width=1440, height=1440, ref_mp=2.0):
+    """MiniMax-H3-Image: text to image (edit=0) or an edit of edit=N pictures (img1..imgN = <Picture 1>..). The
+    official templates' sampling: euler/simple 6 steps (the model maps them onto its PDD sigma grid), CFG 1, no
+    negative. width/height: the canvas (h3img_size() of the shape, or of <Picture 1> for edits). As in the official
+    edit template, <Picture 1> is first scaled to ref_mp megapixels (lanczos, 32 px grid; the model "doesn't work well
+    in low resolution": 1 MP sources gave weak edits). No prompt enhancer (the edit template's Qwen3.5-9B one)."""
+    g = {
+        "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": H3IMAGE_UNET, "weight_dtype": "default"}},
+        "clip": {"class_type": "CLIPLoader", "inputs": {
+            "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "type": "minimax", "device": "default"}},
+        "vae": {"class_type": "VAELoader", "inputs": {"vae_name": H3IMAGE_VAE}},
+        "cond": {"class_type": "MiniMaxH3ImageConditioning", "inputs": {
+            "clip": ["clip", 0], "vae": ["vae", 0], "prompt": prompt or ("Edit <Picture 1>. " + H3IMG_EDIT_PROMPT
+                                                                         if edit else H3IMAGE_T2I_PROMPT),
+            "width": width, "height": height},
+            "title": "Prompt (<Picture N> for edits) + canvas (2 MP; 4-16 MP for more detail)"},
+        "noise": {"class_type": "RandomNoise", "inputs": {"noise_seed": 0}},
+        "sel": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "sched": {"class_type": "BasicScheduler", "inputs": {
+            "model": ["unet", 0], "scheduler": "simple", "steps": 6, "denoise": 1.0}},
+        "guider": {"class_type": "BasicGuider", "inputs": {"model": ["unet", 0], "conditioning": ["cond", 0]}},
+        "sample": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["noise", 0], "guider": ["guider", 0], "sampler": ["sel", 0], "sigmas": ["sched", 0],
+            "latent_image": ["cond", 1]}},
+        "decode": {"class_type": "VAEDecode", "inputs": {"samples": ["sample", 0], "vae": ["vae", 0]}},
+        "save": {"class_type": "SaveImage", "inputs": {"images": ["decode", 0],
+                                                        "filename_prefix": "v100_h3image_edit" if edit else "v100_h3image"}},
+    }
+    for i in range(1, edit + 1):
+        g[f"img{i}"] = {"class_type": "LoadImage", "inputs": {"image": "v100_ref_bookshop.png"},
+                        "title": f"<Picture {i}>"}
+        g["cond"]["inputs"][f"images.image_{i}"] = [f"img{i}", 0]
+    if edit:
+        g["img1_scale"] = {"class_type": "ImageScaleToTotalPixels", "inputs": {
+            "image": ["img1", 0], "upscale_method": "lanczos", "megapixels": float(ref_mp), "resolution_steps": 32},
+            "title": "<Picture 1> to the output's megapixels (official edit template)"}
+        g["cond"]["inputs"]["images.image_1"] = ["img1_scale", 0]
     return g
 
 
@@ -529,6 +585,8 @@ WORKFLOWS = {
     "H3 image edit - Pika 6-step": h3img(),
     "H3 image edit - 20 steps": h3img(fast=False),
     "H3 image edit - Pika + chroma": h3img(chroma=1.0),
+    "H3-Image (official) - text to image 2 MP": h3image(),
+    "H3-Image (official) - edit 2 MP": h3image(edit=1),
 }
 
 def run(name, seed):

@@ -1,10 +1,21 @@
 # V100 Discord bot settings. install.sh copies this to config.toml; edit that copy.
 # The bot token goes in token.txt next to this file (chmod 600), never in here.
 # Discord IDs: turn on Developer Mode (User Settings -> Advanced), then right-click a server/user/role -> Copy ID.
+# Top-level keys must come before the first [section]: anything after a [section] line belongs to that section
+# (blocked_words sat under [comfy] until 2026-11-24, so the bot never saw it).
 
 guild_ids = []                # servers the bot works in; commands show up instantly there. Empty = any server.
 admin_ids = []                # your user ID: /pause, /resume, cancel anyone's job, no limits
 require_nsfw_channel = false  # true = only answer in channels marked age-restricted
+
+# Prompts matching any of these whole words/phrases are refused and logged. Discord bans sexual content
+# involving minors outright, and the Anima finetunes will draw anything, so keep this list.
+blocked_words = [
+    "loli", "lolicon", "shota", "shotacon", "child", "children", "kid", "kids", "toddler", "infant",
+    "baby", "underage", "minor", "minors", "preteen", "pre-teen", "little girl", "little boy",
+    "young girl", "young boy", "schoolgirl", "schoolboy", "elementary school", "middle school",
+    "aged down", "age regression", "cub", "jailbait",
+]
 
 [limits]
 max_jobs_per_user = 2         # queued + running, per person
@@ -22,15 +33,12 @@ anima_rating = "safe"         # Anima rating tag when /imagine gets none: safe, 
 anima_prefix ="masterpiece, best quality, score_8, "   # added to Anima prompts that have no quality tags
 
 [comfy]
+# 32 GB card: video and the H3 models (with no small_url: everything)
 url = "http://127.0.0.1:8188"
 start_script = "~/start-comfy.sh"                 # run when ComfyUI is down; "" = never start it
 gpu_busy_urls = ["http://127.0.0.1:8080/health"]  # if one answers (the LLM is up), jobs wait instead
-
-# Prompts matching any of these whole words/phrases are refused and logged. Discord bans sexual content
-# involving minors outright, and the Anima finetunes will draw anything, so keep this list.
-blocked_words = [
-    "loli", "lolicon", "shota", "shotacon", "child", "children", "kid", "kids", "toddler", "infant",
-    "baby", "underage", "minor", "minors", "preteen", "pre-teen", "little girl", "little boy",
-    "young girl", "young boy", "schoolgirl", "schoolboy", "elementary school", "middle school",
-    "aged down", "age regression", "cub", "jailbait",
-]
+# 16 GB card: every other image model (graphs.lane). Remove small_url to run everything on the 32 GB card again.
+# If this ComfyUI is down and won't start, its jobs go to the 32 GB card for 10 minutes.
+small_url = "http://127.0.0.1:8189"
+small_start_script = "~/start-comfy16.sh"
+small_gpu_busy_urls = []

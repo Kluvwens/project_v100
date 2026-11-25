@@ -5,10 +5,12 @@
 #   [REF_PIXELS=n SEED=n TAG=x] venv/bin/python test-graphs.py ref FILE...  one 5 s Pika reference clip (pictures, videos, sounds
 #                                               by extension, shrunk with media.py like the bot does)
 #   (imagine and edit also take LORA=a graphs.IMAGE_LORAS key, e.g. LORA=furry)
-#   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref|refadapter)
+#   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref|snapref2|refadapter)
 #   [QUALITY=fast|full|hires SEED=n NEGATIVE=…] venv/bin/python test-graphs.py imagine MODEL "PROMPT" [shape]   one /imagine
-#   [QUALITY=fast|full|hires MODEL=h3|h3full|h3chroma|qwen21base|qwen21 SHAPE=wide…] venv/bin/python test-graphs.py edit "PROMPT" PICTURE [PICTURE2…]
+#   [QUALITY=fast|full|hires|8mp|16mp MODEL=h3|h3full|h3chroma|h3image|qwen21base|qwen21 SHAPE=wide…] venv/bin/python test-graphs.py edit "PROMPT" PICTURE [PICTURE2…]
 #                                               one /edit
+#   COMFY_URL=http://127.0.0.1:8189 runs on the 16 GB card's ComfyUI (default :8188, the 32 GB card); LANE=small|big
+#   limits the every-model run to that card's models (graphs.lane)
 import asyncio
 import os
 import sys
@@ -27,6 +29,8 @@ TEXT = 'A cozy bookshop on a rainy evening, a hand-painted sign reads "MOSS & PA
 def image_cases():
     shapes = list(graphs.SHAPES)
     for i, (key, (_, family, _)) in enumerate(graphs.IMAGINE_MODELS.items()):
+        if os.environ.get("LANE") and graphs.lane("image", key) != os.environ["LANE"]:
+            continue
         prompt = ANIMA if family == "anima" else TEXT if family in ("moss", "kromoss") else SCENE
         yield key, {"model": key, "prompt": prompt, "shape": shapes[i % len(shapes)], "quality": "fast",
                     "negative": "", "rating": "safe", "seed": 42}
@@ -59,7 +63,7 @@ async def run(c, name, graph, timeout):
 
 async def main():
     os.makedirs(OUT, exist_ok=True)
-    c = Comfy("http://127.0.0.1:8188")
+    c = Comfy(os.environ.get("COMFY_URL", "http://127.0.0.1:8188"))
     try:
         if sys.argv[1:2] == ["video"]:
             args = sys.argv[2:]
@@ -81,7 +85,7 @@ async def main():
                 with open(os.environ["CHARACTER"], "rb") as f:
                     png, _ = media.image(f.read())
                 p["character"] = await c.upload(png, "test-character.png")
-                p["char_adapter"] = os.environ.get("CHAR_ADAPTER")  # snapref (default) or refadapter
+                p["char_adapter"] = os.environ.get("CHAR_ADAPTER")  # snapref (default), snapref2 (v2a) or refadapter
             graph, note = graphs.image(p, "masterpiece, best quality, score_8, ")
             if note:
                 print("note:", note, flush=True)

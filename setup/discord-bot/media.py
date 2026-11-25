@@ -136,3 +136,41 @@ def video(data, max_frames, max_pixels):
     except av.FFmpegError:
         sound = None
     return buf.getvalue(), sound, seconds, (w, h)
+
+
+def shrink_video(data, limit):
+    """Finished clip over Discord's upload limit -> the same clip re-encoded to fit (sound copied as is).
+    H3 output is ~10 Mbps, so a 10 s clip with sound can pass 10 MB. Returns data unchanged if it can't help."""
+    with av.open(io.BytesIO(data)) as src:
+        v = src.streams.video[0]
+        seconds = float(src.duration / 1e6) if src.duration else float(v.duration * v.time_base)
+        audio_bits = sum(s.bit_rate or 0 for s in src.streams.audio)
+    # leave ~5% for the MP4 container; single-pass x264 can overshoot, so step down until it fits
+    target = limit * 8 * 0.95 / seconds - audio_bits
+    for factor in (1.0, 0.85, 0.7, 0.5):
+        out = _reencode(data, int(target * factor))
+        if len(out) <= limit:
+            return out
+    return out
+
+
+def _reencode(data, video_bits):
+    buf = io.BytesIO()
+    with av.open(io.BytesIO(data)) as src, av.open(buf, "w", format="mp4") as dst:
+        v = src.streams.video[0]
+        ov = dst.add_stream("libx264", rate=v.average_rate,
+                            options={"preset": "medium", "maxrate": str(int(video_bits * 1.2)),
+                                     "bufsize": str(int(video_bits * 2))})
+        ov.width, ov.height, ov.pix_fmt, ov.bit_rate = v.width, v.height, "yuv420p", video_bits
+        audio = {s.index: dst.add_stream_from_template(s) for s in src.streams.audio}
+        for packet in src.demux(v, *src.streams.audio):
+            if packet.stream.type == "video":
+                for frame in packet.decode():
+                    for p in ov.encode(frame):
+                        dst.mux(p)
+            elif packet.dts is not None:
+                packet.stream = audio[packet.stream.index]
+                dst.mux(packet)
+        for p in ov.encode():
+            dst.mux(p)
+    return buf.getvalue()

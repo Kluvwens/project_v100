@@ -41,6 +41,10 @@ MODELS = {
     # Pika + lodestones' chroma-h3 stills LoRA at 1.0 (tested 2026-11-01, outputs/chroma-h3-2026-11-01): real anthro
     # characters, more illustrated, reads prompts better, same speed. Always Pika 6-step (quality full = fast)
     "h3chroma": ("H3 · Pika + chroma (~1 min)", "h3img", H3IMG_UNET),
+    # official MiniMax-H3-Image (user's call 2026-11-10 after outputs/h3image-2026-11-10): 6-step distilled stills
+    # model, 2 MP 15 s (hi-res = 4 MP 26 s; the owner also gets 8 / 16 MP). Best text and edits of the H3s, weaker
+    # anthro than Pika + chroma; one edit in ~25 came back unchanged with a crunchy texture (seed 42, fine on seed 7)
+    "h3image": ("H3 · Image (official, ~15 s)", "h3image", mw.H3IMAGE_UNET),
 }
 # only offered in the owner's DMs with the bot (realDream was taken off the server 2026-10-29)
 DM_MODELS = {
@@ -48,6 +52,20 @@ DM_MODELS = {
 }
 IMAGINE_MODELS = {**MODELS, **DM_MODELS}
 ALL_MODELS = IMAGINE_MODELS
+# Two ComfyUIs since 2026-11-24, one per V100. Video and the H3 family (20 GB DiT + 15 GB encoder) run on the 32 GB
+# card ("big", :8188); every other image model fits the 16 GB card ("small", :8189), so pictures don't wait behind
+# videos and the two don't evict each other's models.
+BIG_FAMILIES = {"h3img", "h3image"}
+LANES = ("big", "small")
+
+
+def lane(kind, model=None):
+    """Which card a job runs on: "big" (32 GB) or "small" (16 GB)."""
+    if kind == "video" or ALL_MODELS.get(model, (None, None))[1] in BIG_FAMILIES:
+        return "big"
+    return "small"
+
+
 # slow models an empty /imagine model never falls back to as "the loaded one" (an H3 edit before it would otherwise
 # turn the next quick /imagine into a ~1 min job)
 NO_AUTO_MODELS = {"h3", "h3full", "h3chroma"}
@@ -67,12 +85,14 @@ EDIT_MODELS = {"qwen21base": "base Qwen 2.1 (default, ~19 s; best with 1-2 pictu
                "noctq": "NoctQ (uncensored realism, ~19 s; full = 25 steps CFG 3, ~1 min)",
                "h3": "H3 · Pika 6-step (best, ~1 min, +25 s per extra picture; 2+ pictures can zoom in)",
                "h3full": "H3 · 20 steps (most careful, ~2.5 min, a lot slower with many pictures)",
-               "h3chroma": "H3 · Pika + chroma (~1 min; more illustrated, pushes restyles further)"}
+               "h3chroma": "H3 · Pika + chroma (~1 min; more illustrated, pushes restyles further)",
+               "h3image": "H3 · Image (official, ~40 s, hi-res 4 MP ~70 s; best text; now and then changes nothing)"}
 # the same for the /imagine model list, after the model's name
 IMAGINE_HINTS = {"qwen21base": "photo look unless you name a style", "qwen21": "photo look unless you name a style",
                  "noctq": "photo look; full = CFG 3, negative works",
                  "h3": "plain sentences", "h3full": "plain sentences",
-                 "h3chroma": "sentences or tags, illustrated, good anthro"}
+                 "h3chroma": "sentences or tags, illustrated, good anthro",
+                 "h3image": "photos, paintings, text; weak anthro"}
 
 
 def edit_model(prompt):
@@ -85,13 +105,25 @@ SHAPES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 8
 QUALITIES = {
     "fast": "fast (Anima: turbo LoRA, ~5 s)",
     "full": "full (Anima: 30 steps, finetune style, negative works; Qwen: 25 steps; ~30-40 s)",
-    "hires": "hi-res 1.5x (Anima, Krea 2, Qwen; ~30-45 s; H3: 3 MP)",
+    "hires": "hi-res 1.5x (Anima, Krea 2, Qwen; ~30-45 s; H3: 3 MP; H3 · Image: 4 MP)",
 }
 EDIT_QUALITIES = {
-    "fast": "fast (H3: Pika 6 steps, ~70 s; Qwen: 8 steps, ~19 s)",
+    "fast": "fast (H3: Pika 6 steps, ~70 s; H3 · Image ~40 s; Qwen: 8 steps, ~19 s)",
     "full": "full (H3: 20 steps, ~2.5 min; Qwen: 25 steps, ~35 s)",
-    "hires": "hi-res (bigger: H3 3 MP, Qwen 1.5x; slower)",
+    "hires": "hi-res (bigger: H3 3 MP, H3 · Image 4 MP, Qwen 1.5x; slower)",
 }
+# owner-only sizes for H3 · Image (user's call 2026-11-10): offered in the quality list only to config admin_ids
+# (bot.py qualities_for); they pick H3 · Image when no model is given, other models run them as hi-res
+OWNER_QUALITIES = {"8mp": "8 MP (H3 · Image, owner only; ~1 min, edits ~2 min)",
+                   "16mp": "16 MP (H3 · Image, owner only; ~2 min, edits ~3.5 min)"}
+H3IMAGE_MP = {"fast": 2, "full": 2, "hires": 4, "8mp": 8, "16mp": 16}
+
+
+def quality_text(p):
+    """The quality as the job lines show it: H3 · Image's are sizes."""
+    if ALL_MODELS.get(p.get("model"), (None, None))[1] == "h3image":
+        return f"{H3IMAGE_MP.get(p['quality'], 2)} MP"
+    return p["quality"]
 H3IMG_RESHAPE = {  # added to an H3 edit made wider (True) or taller (False) than its first picture
     True: " Show more of the scene to the left and right, keep everything at the same size, don't crop it.",
     False: " Show more of the scene above and below, keep everything at the same size, don't crop it."}
@@ -105,8 +137,15 @@ ANIMA_REF_ADAPTER = "anima_ref_adapter_v2_r64.safetensors"
 # (custom_nodes/ComfyUI-SnapRef, trained defaults: mode cs, strength 0, no separate reference guidance): same identity
 # as the Ref Adapter, full ~30 s vs 50 s, turbo ~10 s vs 14 s. The owner can switch back with /character_adapter; each
 # job stores its adapter as params["char_adapter"] (jobs without it use CHARACTER_ADAPTER).
-SNAPREF_ADAPTER = "snapref_v1a.safetensors"
-CHARACTER_ADAPTERS = {"snapref": "SnapRef v1a (default, faster)", "refadapter": "Anima Ref Adapter v2 (the old one)"}
+# Since 2026-11-10 SnapRef v2a is a per-job choice (/imagine character_fit: strict, user's call after
+# outputs/snapref-v2a-2026-11-10/index.html): same node and speed, keeps the reference outfit far more reliably but
+# also copies held props and adapts less to the scene. v1a stays the default ("scene").
+SNAPREF_ADAPTERS = {"snapref": "snapref_v1a.safetensors", "snapref2": "snapref_v2a.safetensors"}
+CHARACTER_ADAPTERS = {"snapref": "SnapRef v1a (default, faster)", "snapref2": "SnapRef v2a (strict: keeps the outfit)",
+                      "refadapter": "Anima Ref Adapter v2 (the old one)"}
+# /imagine character_fit choices -> adapter key; the choice names carry the tip (user prefers tips up front)
+CHARACTER_FITS = {"scene": ("scene: outfit and props can change to suit the scene", "snapref"),
+                  "strict": ("strict: keeps the outfit exactly, may also copy props from the picture", "snapref2")}
 CHARACTER_ADAPTER = "snapref"
 CHARACTER_SKIPPED = "the character picture only works with the Anima models, so it was skipped"
 VIDEO_SHAPES ={"landscape": (864, 480), "portrait": (480, 864)}
@@ -167,6 +206,29 @@ def image(p, anima_prefix=""):
     if lora and family != lora[3]:
         notes.append(lora_skipped(lora))
         lora = None
+    if quality in OWNER_QUALITIES and family != "h3image":
+        notes.append(f"{quality[:-2]} MP only works with H3 · Image, so this ran at hi-res")
+        quality, hires = "hires", True
+    if family == "h3image":
+        # 2 MP (the bot's H3 size), hi-res 4 MP (the official templates' size), owner 8 / 16 MP; edits in the first
+        # picture's aspect (or the shape's), with <Picture 1> scaled to the same megapixels first
+        if quality == "full":
+            notes.append("H3 · Image is made for 6 steps and has no full mode; hi-res (4 MP) is its slower, more "
+                         "detailed option")
+        mp = H3IMAGE_MP.get(quality, 2)
+        size = refs[0].get("size", (1024, 1024)) if refs else None
+        w, h = mw.h3img_size(*(SHAPES[p["shape"]] if p.get("shape") or not refs else size), mp * 1024 * 1024)
+        g = mw.h3image(edit=len(refs), prompt=mw.h3img_prompt(prompt, task=False) if refs else prompt,
+                       width=w, height=h, ref_mp=mp)
+        for i, r in enumerate(refs, 1):
+            g[f"img{i}"]["inputs"]["image"] = r["file"]
+        if (mw.QI21_RGBA_EDIT if refs else mw.QI21_RGBA_ASK).search(prompt):
+            notes.append("H3 can't make transparent backgrounds; pick a Qwen 2.1 model for that")
+        if negative:
+            notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+        g["noise"]["inputs"]["noise_seed"] = p["seed"]
+        g["save"]["inputs"]["filename_prefix"] = "discord/img"
+        return _api(g), "; ".join(notes) or None
     if family == "h3img":
         # h3: fast and hi-res = Pika 6-step, full = 20 steps; h3full: always 20 steps; h3chroma: always Pika 6-step
         # + chroma. ~2 MP (hi-res 3 MP) in the
@@ -230,10 +292,11 @@ def image(p, anima_prefix=""):
         if p.get("character"):
             # the adapter wraps the model (after the turbo LoRA) for every sampler, the hi-res pass included
             g["charimg"] = {"class_type": "LoadImage", "inputs": {"image": p["character"]}}
-            if (p.get("char_adapter") or CHARACTER_ADAPTER) == "snapref":
+            adapter = p.get("char_adapter") or CHARACTER_ADAPTER
+            if adapter in SNAPREF_ADAPTERS:
                 g["charref"] = {"class_type": "SnapRef", "inputs": {
                     "model": g["sampler"]["inputs"]["model"], "clip": ["clip", 0], "vae": ["vae", 0],
-                    "image": ["charimg", 0], "adapter": SNAPREF_ADAPTER, "mode": "cs", "ref_in_uncond": False,
+                    "image": ["charimg", 0], "adapter": SNAPREF_ADAPTERS[adapter], "mode": "cs", "ref_in_uncond": False,
                     "ref_megapixels": 1.0, "strength": 0.0, "ref_caption": "", "ref_guidance_on": False,
                     "ref_guidance": 4.5, "correction": "apg", "ref_end": 1.0}}
             else:

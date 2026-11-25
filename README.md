@@ -20,7 +20,7 @@
 ## ComfyUI
 
 - **Location:** ComfyUI 0.43 at `~/ComfyUI` (venv), updated 2026-10-30 to commit b5a43215 for the SOL VAE. Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
-- **Start:** `bash ~/start-comfy.sh` runs it in tmux session `comfy` on :8188, with `--fp16-unet` by default. The log is at `~/comfy.log`.
+- **Start:** `bash ~/start-comfy.sh` runs it in tmux session `comfy` on :8188 on the 32 GB card, with `--fp16-unet` by default. The log is at `~/comfy.log`. Since 2026-11-24, `bash ~/start-comfy16.sh` runs a second one on the 16 GB card (tmux `comfy16`, :8189, `~/comfy16.log`, own output/temp/user folders). The bot sends video and H3 jobs to the first one and all other image models to the second (see `setup/discord-bot/README.md`).
 - **comfy_kitchen:** the `cuda` and `triton` backends are off, because ComfyUI wants cu130. The eager backend handles nvfp4/fp8 dequantization.
 
 ## MiniMax H3 (text to video+audio)
@@ -220,7 +220,9 @@ To recheck correctness and speed against SDPA:
 
 | Script | Purpose |
 |---|---|
-| `start-comfy.sh` | (re)start ComfyUI in tmux; extra args are passed through |
+| `start-comfy.sh` | (re)start ComfyUI in tmux; extra args are passed through. `CARD=16` = the 16 GB card's one (:8189, tmux `comfy16`) |
+| `start-comfy16.sh` | the same as `CARD=16 bash start-comfy.sh` (the bot's `small_start_script`) |
+| `restart-bot-when-idle.sh` | restart the bot (USR1) once it has no jobs and both ComfyUIs are idle |
 | `start-llm.sh [model.gguf]` | (re)start llama-server in tmux `llm` on :8080 with the V100 Qwen preset |
 | `llm-test.py` | short and ~22k-token chat requests against :8080; prints server-side speeds |
 | `h3-test.py [w h secs [steps]]` | queue one H3 job through the API and report timing |

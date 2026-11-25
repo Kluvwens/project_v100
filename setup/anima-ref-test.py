@@ -34,12 +34,12 @@ snap = os.environ.get("ADAPTER", "") == "snapref"
 if ref != "none" and snap:
     # SnapRef v1a (HF 0ppxnhximxr/snapref-v1a, node pack comfyui/snapref, 2026-11-07): cached reference K/V.
     # Trained defaults: mode cs, strength 0, no separate reference guidance; rg=N turns that guidance on at N.
-    # SNAP_STRENGTH env: detail strength (card: try 1-2).
+    # SNAP_STRENGTH env: detail strength (card: try 1-2). SNAP_FILE env: adapter file (v1a default; v2a tested 2026-11-10).
     rg_on = any(a.startswith("rg=") for a in extra)
     g["refimg"] = {"class_type": "LoadImage", "inputs": {"image": ref}}
     g["ref"] = {"class_type": "SnapRef", "inputs": {
         "model": g["sampler"]["inputs"]["model"], "clip": ["clip", 0], "vae": ["vae", 0], "image": ["refimg", 0],
-        "adapter": "snapref_v1a.safetensors", "mode": "cs", "ref_in_uncond": False, "ref_megapixels": 1.0,
+        "adapter": os.environ.get("SNAP_FILE", "snapref_v1a.safetensors"), "mode": "cs", "ref_in_uncond": False, "ref_megapixels": 1.0,
         "strength": float(os.environ.get("SNAP_STRENGTH", 0)), "ref_caption": "", "ref_guidance_on": rg_on,
         "ref_guidance": rg, "correction": "apg", "ref_end": 1.0}}
     g["sampler"]["inputs"]["model"] = ["ref", 0]
@@ -71,6 +71,6 @@ while True:
 st = h[pid]["status"]
 err = [m[1].get("exception_message", "")[:500] for m in st.get("messages", []) if m[0] == "execution_error"]
 files = [o["filename"] for out in h[pid]["outputs"].values() for o in out.get("images", [])]
-print("RESULT", json.dumps({"tag": tag, "adapter": "snapref" if snap and ref != "none" else "arc" if ref != "none" else "",
+print("RESULT", json.dumps({"tag": tag, "adapter": os.environ.get("SNAP_FILE", "snapref_v1a") if snap and ref != "none" else "arc" if ref != "none" else "",
                             "unet": unet, "ref": ref, "scene": scene, "seed": seed, "turbo": turbo,
                             "speed": speed, "rg": rg, "total_s": round(time.time() - t0), "error": err, "files": files}))
