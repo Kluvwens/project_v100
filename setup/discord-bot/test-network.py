@@ -153,10 +153,18 @@ async def main():
         async def up(self):
             return True
 
-        async def run(self, graph, on_queued, on_progress, timeout, resume):
+        async def run(self, graph, on_queued, on_progress, timeout, resume, timing=None):
+            timing = timing or bot.Timing()
+            timing.accepted()
             await on_queued("pid", "cid")
-            for node, value in (("unet", None), ("sampler", 1), ("sampler", 7), ("decode", None), ("save", None)):
+            timing.cached = ["clip", "vae"]
+            for node, value in (("unet", None), ("sampler", None), ("sampler", 1), ("sampler", 7), ("decode", None), ("save", None)):
+                if value is None:
+                    timing.node(node)
+                else:
+                    timing.progress(node, value, 14)
                 await on_progress(node, value, 14 if value else None)
+            timing.done()
             return [("img_00004_.png", b"x" * 100)]
 
     real_comfies, real_busy = dict(bot.comfies), bot.gpu_busy
@@ -171,10 +179,18 @@ async def main():
             break
     ok("a job whose status edits all fail is still delivered", [r["outcome"] for r in log_of(6)] == ["done"])
     ok("...with the result posted once", job.channel.send.call_count == 1)
+    rec = log_of(6)[0]
+    t = rec.get("timing", {})
+    ok("the log has queued_at, wait and ComfyUI's per-node timing",
+       rec.get("queued_at") and rec.get("wait") is not None and set(t.get("nodes", {})) == {"unet", "sampler",
+                                                                                           "decode", "save"})
+    ok("...the sampler's steps, time to its first step, cached nodes and the deliver time",
+       t.get("steps") == {"sampler": 14} and "sampler" in t.get("first_step", {})
+       and t.get("cached") == ["clip", "vae"] and "deliver" in t and t.get("other_busy") is False)
 
     # 7. the worker survives a job that blows up in an unexpected way and runs the next one
     class BrokenComfy(FakeComfy):
-        async def run(self, *a):
+        async def run(self, *a, **k):
             raise RuntimeError("unexpected")
     bot.comfies["big"] = BrokenComfy()
     bad, good = make_job(7), make_job(8)
@@ -234,11 +250,11 @@ async def main():
         async def up(self):
             return self.alive
 
-        async def run(self, graph, on_queued, on_progress, timeout, resume):
+        async def run(self, graph, on_queued, on_progress, timeout, resume, timing=None):
             if self.gate:
                 await self.gate.wait()
             self.ran.append(graph is not None)
-            return await super().run(graph, on_queued, on_progress, timeout, resume)
+            return await super().run(graph, on_queued, on_progress, timeout, resume, timing)
 
     big, small = Card("big", gate=video_go), Card("small")
     bot.comfies.clear()
@@ -260,6 +276,7 @@ async def main():
     ok("the picture finishes while the video still runs", [r["outcome"] for r in log_of(21)] == ["done"]
        and not log_of(20) and bot.running.get("big") is video)
     ok("...on the 16 GB card, logged as such", small.ran and log_of(21)[0]["lane"] == "small")
+    ok("...with the video running on the other card noted", log_of(21)[0]["timing"]["other_busy"] is True)
     with open(bot.STATE, encoding="utf-8") as f:
         saved = json.load(f)["jobs"]
     ok("the running video is saved with its card", [(r["id"], r["lane"]) for r in saved] == [(20, "big")])
@@ -270,6 +287,9 @@ async def main():
             break
     ok("...and the video finishes on the 32 GB card", [r["outcome"] for r in log_of(20)] == ["done"]
        and log_of(20)[0]["lane"] == "big")
+    ok("...logged as coming after the last job on that card (#8), with its idle time",
+       log_of(20)[0]["timing"].get("after") == 8 and log_of(20)[0]["timing"].get("after_model") == "animaika"
+       and log_of(20)[0]["timing"].get("idle") is not None)
 
     # the 16 GB card's ComfyUI is down and its start script fails: the job runs on the 32 GB card instead of failing
     small.alive = False
@@ -325,6 +345,90 @@ async def main():
     bot.comfies.clear()
     bot.comfies.update(real_comfies)
     bot.gpu_busy = real_busy
+
+    # 10. Timing on its own, with made-up clock times: ComfyUI's message order for a job with a cached loader
+    tm = bot.Timing()
+    tm.accepted(now=100.0)
+    tm.cached = ["unet"]
+    tm.node("pos", now=100.5)
+    tm.node("sampler", now=102.0)
+    tm.progress("sampler", 1, 8, now=110.0)   # GPU load + step 1
+    tm.progress("sampler", 8, 8, now=124.0)
+    tm.node("decode", now=124.5)
+    tm.done(now=126.0)
+    d = tm.as_dict()
+    ok("Timing: prep, per-node seconds, first step, steps, cached",
+       d == {"prep": 0.5, "nodes": {"pos": 1.5, "sampler": 22.5, "decode": 1.5}, "first_step": {"sampler": 8.0},
+             "steps": {"sampler": 8}, "cached": ["unet"]})
+    tm.done(now=200.0)
+    ok("...and a second done() changes nothing", tm.as_dict() == d)
+
+    # 11. restore() seeds "what ran last on each card" from the job log, so the first job after a restart has it
+    bot.lane_last.clear()
+    client = MagicMock()
+    client.fetch_channel = AsyncMock(return_value=MagicMock(id=1))
+    client.fetch_user = AsyncMock(return_value=MagicMock(id=1))
+    with open(bot.STATE, "w", encoding="utf-8") as f:
+        json.dump({"next_id": 40, "jobs": []}, f)
+    await bot.restore(client)
+    ok("restore() knows the last job of each card", bot.lane_last.get("big", {}).get("job") == 22
+       and bot.lane_last.get("small", {}).get("job") == 21)
+
+    # 12. /status: nvidia-smi rows, ComfyUI stats and the log, all faked
+    row = lambda total, temp, reasons: dict(zip(bot.GPU_FIELDS.split(","), (
+        str(total), "12000", str(temp), str(temp + 3), "180.5", "200.00", "97", reasons, "0")))
+    ok("gpu_line shows temperature, power, VRAM and a thermal slowdown",
+       all(s in bot.gpu_line(row(32768, 81, "0x0000000000000020")) for s in ("81 °C (HBM 84)", "180/200 W",
+                                                                              "VRAM 11.7/32 GB", "thermal")))
+    ok("...and no warning at the power cap alone", "⚠️" not in bot.gpu_line(row(16384, 60, "0x0000000000000004")))
+    real_rows = bot.gpu_rows
+    bot.gpu_rows = AsyncMock(return_value={"big": row(32768, 70, "0x0"), "small": row(16384, 50, "0x0")})
+
+    class StatCard(FakeComfy):
+        def __init__(self, alive):
+            self.alive, self.freed = alive, 0
+
+        async def stats(self):
+            return {"system": {"comfyui_version": "0.45.0"}, "devices": []} if self.alive else None
+
+        async def free(self):
+            if not self.alive:
+                raise aiohttp.ClientConnectionError("refused")
+            self.freed += 1
+
+    big, small = StatCard(True), StatCard(False)
+    bot.comfies.clear()
+    bot.comfies.update(big=big, small=small)
+    bot.queue.clear()
+    bot.running.clear()
+    text = await bot.status_text()
+    print(text.replace("\n", "\n      | "))
+    ok("/status names both cards with their GPU line and ComfyUI state",
+       "32 GB card" in text and "16 GB card" in text and "70 °C" in text and "0.45.0" in text
+       and "not answering" in text)
+    ok("...the last job per card and today's summary", "Last ran: #22" in text and "Today:" in text)
+    ok("...the last failure from the log", "Last failure:" in text)
+    ok("...and fits in one Discord message", len(text) <= 2000)
+
+    # 13. /free: owner only; frees each card's ComfyUI and says which one didn't answer
+    inter = MagicMock()
+    inter.user.id = next(iter(bot.ADMIN_IDS), 1)
+    inter.response.defer = AsyncMock()
+    inter.followup.send = AsyncMock()
+    await bot.free.callback(inter, "both")
+    reply = inter.followup.send.call_args.args[0]
+    ok("/free frees the card that answers and reports the one that doesn't",
+       big.freed == 1 and "freed" in reply and "didn't take it" in reply)
+    stranger = MagicMock()
+    stranger.user.id = 12345
+    stranger.response.send_message = AsyncMock()
+    await bot.free.callback(stranger, "both")
+    await bot.show_status.callback(stranger)
+    ok("/free and /status refuse anyone but the owner", big.freed == 1
+       and stranger.response.send_message.call_count == 2)
+    bot.gpu_rows = real_rows
+    bot.comfies.clear()
+    bot.comfies.update(real_comfies)
 
     print(f"\nall {len(passed)} checks passed")
 

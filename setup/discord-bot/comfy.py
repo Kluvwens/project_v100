@@ -25,6 +25,51 @@ def _prompt_error(j):
     return "; ".join(parts)
 
 
+class Timing:
+    """Where a job's time went inside ComfyUI, from its websocket messages. ComfyUI runs one node at a time, so a
+    node's time is from its "executing" message to the next one. Nodes whose output ComfyUI kept from the previous
+    job arrive in one "execution_cached" message and don't run: a cached "unet" means no model switch. The model
+    weights go to the GPU inside the sampler node, so "first_step" (sampler start to its first progress message =
+    load + 1 step) next to "seconds / steps" shows the load cost."""
+
+    def __init__(self):
+        self.prep = None          # /prompt accepted -> first node running
+        self.nodes = {}           # node id -> seconds
+        self.first_step = {}      # node id -> seconds to its first progress message
+        self.steps = {}           # node id -> its progress max (sampler steps)
+        self.cached = []
+        self._accepted = None
+        self._node = None
+        self._since = None
+
+    def accepted(self, now=None):
+        self._accepted = time.monotonic() if now is None else now
+
+    def node(self, node, now=None):
+        """A node starts running (node None: the job is done)."""
+        now = time.monotonic() if now is None else now
+        if self._node is not None:
+            self.nodes[self._node] = round(self.nodes.get(self._node, 0) + now - self._since, 2)
+        elif self.prep is None and self._accepted is not None and node is not None:
+            self.prep = round(now - self._accepted, 2)
+        self._node, self._since = node, now
+
+    def progress(self, node, value, mx, now=None):
+        now = time.monotonic() if now is None else now
+        if node == self._node and node not in self.first_step:
+            self.first_step[node] = round(now - self._since, 2)
+        if mx:
+            self.steps[node] = mx
+
+    def done(self, now=None):
+        self.node(None, now)
+
+    def as_dict(self):
+        d = {"prep": self.prep, "nodes": self.nodes, "first_step": self.first_step, "steps": self.steps,
+             "cached": self.cached}
+        return {k: v for k, v in d.items() if v not in (None, {}, [])}
+
+
 class Comfy:
     def __init__(self, url):
         self.url = url.rstrip("/")
@@ -86,10 +131,29 @@ class Comfy:
             q = await r.json()
         return any(item[1] == prompt_id for item in q.get("queue_running", []) + q.get("queue_pending", []))
 
-    async def run(self, graph, on_queued=None, on_progress=None, timeout=1800, resume=None):
+    async def stats(self):
+        """ComfyUI's /system_stats (RAM, VRAM per device, version), or None if it doesn't answer."""
+        try:
+            s = await self.session()
+            async with s.get(self.url + "/system_stats", timeout=aiohttp.ClientTimeout(total=3)) as r:
+                return await r.json() if r.status == 200 else None
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):
+            return None
+
+    async def free(self):
+        """Ask ComfyUI to unload its models and free VRAM. It does this between jobs, so a running one finishes."""
+        s = await self.session()
+        async with s.post(self.url + "/free", json={"unload_models": True, "free_memory": True},
+                          timeout=aiohttp.ClientTimeout(total=5)) as r:
+            if r.status != 200:
+                raise ComfyError(f"/free answered HTTP {r.status}")
+
+    async def run(self, graph, on_queued=None, on_progress=None, timeout=1800, resume=None, timing=None):
         """Queue `graph` and wait for it. on_queued(prompt_id, client_id) runs once it's accepted; on_progress(node,
         value, max) as nodes start (value None) and samplers step. Returns [(filename, bytes)] of its saved outputs.
-        resume=(prompt_id, client_id) follows a job queued earlier (before a bot restart) instead of queueing graph."""
+        resume=(prompt_id, client_id) follows a job queued earlier (before a bot restart) instead of queueing graph.
+        timing: a Timing to fill in (a resumed job's only covers the part after the restart)."""
+        timing = timing or Timing()
         s = await self.session()
         cid = resume[1] if resume else uuid.uuid4().hex
         # connect first so no progress message is missed. ComfyUI sends progress to the client id that queued the
@@ -107,6 +171,7 @@ class Comfy:
                     if r.status != 200:
                         raise ComfyError(_prompt_error(j))
                 pid = j["prompt_id"]
+                timing.accepted()
                 if on_queued:
                     await on_queued(pid, cid)
             deadline = time.monotonic() + timeout
@@ -139,19 +204,26 @@ class Comfy:
                 if d.get("prompt_id") != pid:
                     continue
                 if t == "executing":
+                    timing.node(d.get("node"))
                     if d.get("node") is None:
                         break
                     if on_progress:
                         await on_progress(d["node"], None, None)
-                elif t == "progress" and on_progress:
-                    await on_progress(d.get("node"), d.get("value"), d.get("max"))
+                elif t == "execution_cached":
+                    timing.cached = [str(n) for n in d.get("nodes", [])]
+                elif t == "progress":
+                    timing.progress(d.get("node"), d.get("value"), d.get("max"))
+                    if on_progress:
+                        await on_progress(d.get("node"), d.get("value"), d.get("max"))
                 elif t == "execution_success":
+                    timing.done()
                     break
                 elif t == "execution_interrupted":
                     raise Interrupted("cancelled")
                 elif t == "execution_error":
                     raise ComfyError(f"{d.get('node_type')}: {str(d.get('exception_message', '')).strip()}")
 
+        timing.done()  # closes the last node if the loop ended another way (history check, websocket closed)
         entry = await self._history(pid)
         if not entry:
             raise ComfyError("the image server stopped before the job finished")

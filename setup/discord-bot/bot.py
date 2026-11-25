@@ -11,6 +11,7 @@ import mimetypes
 import os
 import random
 import re
+import shutil
 import socket
 import time
 import tomllib
@@ -25,7 +26,7 @@ from PIL import Image
 
 import graphs
 import media
-from comfy import Comfy, ComfyError, Interrupted
+from comfy import Comfy, ComfyError, Interrupted, Timing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 log = logging.getLogger("v100bot")
@@ -87,6 +88,9 @@ class Job:
     last_edit: float = 0.0
     created: float = field(default_factory=time.time)
     lane: str = "big"             # the card it runs on: its home card, or the one that took it (see lane_of)
+    # for the job log: the bot's own timings (upload, deliver, ComfyUI start) and what ran before it on the card
+    timing: dict = field(default_factory=dict)
+    comfy_timing: Timing | None = None  # filled in by Comfy.run from ComfyUI's websocket
 
 
 queue: list[Job] = []
@@ -105,6 +109,10 @@ LANE_NAMES = {"big": "32 GB card (video, H3)", "small": "16 GB card (images)"}
 # while the small card's ComfyUI is down and won't start, its jobs go to the big card until this time.monotonic()
 small_down_until = 0.0
 SMALL_DOWN_SECONDS = 10 * 60
+# lane -> the last job that ran on that card: {"job", "kind", "model", "ended" (time.time())}. Seeded from jobs.jsonl
+# at start (restore), so the first job after a restart still logs what ran before it
+lane_last: dict[str, dict] = {}
+BOT_STARTED = time.time()
 
 
 def home_lane(kind, model=None):
@@ -168,12 +176,24 @@ def describe(job):
     return f"Pika H3 Flex{lora} video · {p['seconds']} s · {p['shape']}{extra} · seed {p['seed']}"
 
 
+def job_timing(job):
+    """The timing fields of a job's log record (see README "Job log"): when it was queued, how long it waited for
+    its card, and where its run time went."""
+    rec = {"queued_at": datetime.datetime.fromtimestamp(job.created).isoformat(timespec="seconds")}
+    if job.started:
+        rec["wait"] = round(max(0.0, job.started - job.created), 1)
+    timing = {**job.timing, **(job.comfy_timing.as_dict() if job.comfy_timing else {})}
+    if timing:
+        rec["timing"] = timing
+    return rec
+
+
 def log_job(job, outcome, seconds=None, reason=None):
     global last_image_model
     rec = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "job": job.id, "user_id": job.user.id,
            "user": str(job.user), "channel_id": getattr(job.channel, "id", None), "kind": job.kind,
            "params": job.params, "outcome": outcome, "seconds": round(seconds, 1) if seconds else None,
-           "reason": reason, "lane": job.lane}
+           "reason": reason, "lane": job.lane, **job_timing(job)}
     with open(JOB_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     if job.kind == "image" and outcome == "done" and job.params["model"] not in graphs.NO_AUTO_MODELS:
@@ -248,7 +268,12 @@ async def restore(client):
     except (FileNotFoundError, json.JSONDecodeError):
         state = {}
     # job numbers keep counting across restarts, so the Again button can find a job in jobs.jsonl by number
-    next_id = max([state.get("next_id", 1)] + [r["job"] + 1 for r in logged_jobs()])
+    records = logged_jobs()
+    next_id = max([state.get("next_id", 1)] + [r["job"] + 1 for r in records])
+    for r in records:
+        if r.get("lane") and r.get("seconds") is not None and r["outcome"] in ("done", "failed", "undelivered"):
+            lane_last[r["lane"]] = {"job": r["job"], "kind": r["kind"], "model": r["params"].get("model"),
+                                    "ended": datetime.datetime.fromisoformat(r["time"]).timestamp()}
     paused = state.get("paused", False)
     if state.get("char_adapter") in graphs.CHARACTER_ADAPTERS:
         char_adapter = state["char_adapter"]
@@ -461,7 +486,10 @@ async def wait_for_gpu(job):
             if await c.up():
                 return True
             await set_status(job, f"🔌 **#{job.id}** {job.user.mention} · starting the image server…", force=True)
-            if await start_comfy(lane):
+            t = time.monotonic()
+            started = await start_comfy(lane)
+            job.timing["comfy_start"] = round(time.monotonic() - t, 1)
+            if started:
                 return True
             if lane == "small":
                 # the big card ran everything before the second one went in: send this job and the next ones
@@ -516,7 +544,11 @@ async def run_job(job):
         await set_status(job, running_text(job, f" {value}/{mx}" if value is not None else ""))
 
     note = None
+    job.comfy_timing = Timing()
+    if resume:
+        job.timing["resumed"] = True  # ComfyUI's timings then only cover the part after the restart
     try:
+        t = time.monotonic()
         for key, name, data in job.uploads:
             # job number and slot in the name: Discord files are often all called image.png, names are cut to 60
             # characters, and Again reuses the file
@@ -526,6 +558,8 @@ async def run_job(job):
                 job.params["refs"][int(m[2])]["file" if m[1] == "ref" else "sound"] = stored
             else:
                 job.params[key] = stored
+        if job.uploads:
+            job.timing["upload"] = round(time.monotonic() - t, 2)
         job.uploads = []
         if job.kind == "image":
             graph, note = graphs.image(job.params, DEFAULTS.get("anima_prefix", ""))
@@ -538,7 +572,7 @@ async def run_job(job):
             timeout = TIMEOUTS["video"][job.params["seconds"]] * (2 if job.params.get("refs") else 1)
         if resume:
             timeout = max(60, timeout - (time.time() - job.started))
-        files = await comfy.run(graph, on_queued, on_progress, timeout, resume)
+        files = await comfy.run(graph, on_queued, on_progress, timeout, resume, timing=job.comfy_timing)
     except Interrupted:
         await cancelled(job)
         return
@@ -570,10 +604,13 @@ def shrink(data, limit):
 
 async def deliver(job, files, note):
     seconds = time.time() - job.started
+    t = time.monotonic()
     ready, too_big = [], []  # ready: (file name, bytes) to attach
     for name, data in files:
         if len(data) > job.filesize_limit and job.kind == "image":
-            data, name = shrink(data, job.filesize_limit), os.path.splitext(name)[0] + ".jpg"
+            # a thread: up to 3 JPEG encodes of a 16 MP picture would hold up the other card's job and Discord
+            data = await asyncio.to_thread(shrink, data, job.filesize_limit)
+            name = os.path.splitext(name)[0] + ".jpg"
         elif len(data) > job.filesize_limit and name.lower().endswith(".mp4"):
             before = len(data)
             try:
@@ -613,6 +650,7 @@ async def deliver(job, files, note):
         await discord_call(f"tell the user #{job.id} wasn't posted", lambda: job.channel.send(
             f"⚠️ {job.user.mention} · #{job.id} finished, but I couldn't post it ({safe(clip(error, 300))}). "
             f"It's kept on the server as {safe(kept)}.", allowed_mentions=pings), delays=(5, 15))
+    job.timing["deliver"] = round(time.monotonic() - t, 1)  # shrinking + posting (+ retries while offline)
     await delete_status(job)
     log_job(job, "done" if posted is not None else "undelivered", seconds, None if posted is not None else error)
 
@@ -638,6 +676,18 @@ async def cancelled(job):
     log_job(job, "cancelled")
 
 
+def note_neighbours(job, lane):
+    """For the job log: what ran on this card before (a model switch costs 20-40 s) and how long it sat idle, and
+    whether the other card was busy at the start (both cards share the CPU, RAM and disk)."""
+    prev = lane_last.get(lane)
+    if prev:
+        job.timing["after"] = prev["job"]
+        job.timing["after_model"] = prev["model"] if prev["kind"] == "image" else prev["kind"]
+        job.timing["idle"] = round(max(0.0, time.time() - prev["ended"]), 1)
+    other = [j for other_lane, j in running.items() if j and other_lane != lane]
+    job.timing["other_busy"] = bool(other)
+
+
 def next_job(lane):
     return None if paused else next((j for j in queue if lane_of(j) == lane), None)
 
@@ -660,6 +710,7 @@ async def worker(lane):
             job = next_job(lane)
             queue.remove(job)
             job.lane = lane  # the card it runs on, also when the big one stands in for the small one
+            note_neighbours(job, lane)
             running[lane] = job
             save_state()
             await refresh_queue()
@@ -675,6 +726,9 @@ async def worker(lane):
                 await asyncio.sleep(5)  # failed before taking a job: don't spin
         finally:
             running[lane] = None
+            if job and job.started:
+                lane_last[lane] = {"job": job.id, "kind": job.kind, "model": job.params.get("model"),
+                                   "ended": time.time()}
             try:
                 save_state()
             except Exception:
@@ -1307,6 +1361,219 @@ async def character_adapter(interaction: discord.Interaction, adapter: str | Non
     await interaction.response.send_message(
         f"{'Now using' if adapter else 'Using'} **{graphs.CHARACTER_ADAPTERS[char_adapter]}** for `character` "
         "pictures (new jobs; Again keeps each job's own).", ephemeral=True)
+
+
+# --- owner: /status, /free --------------------------------------------------------------------------------------
+
+GPU_FIELDS = ("memory.total,memory.used,temperature.gpu,temperature.memory,power.draw,power.limit,"
+              "utilization.gpu,clocks_event_reasons.active,ecc.errors.uncorrected.aggregate.total")
+THERMAL_SLOWDOWN = 0x08 | 0x20 | 0x40  # hw slowdown, sw thermal, hw thermal (nvidia-smi clocks event reasons)
+
+
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds} s"
+    if seconds < 90 * 60:
+        return f"{seconds // 60} min"
+    if seconds < 36 * 3600:
+        return f"{seconds / 3600:.1f} h"
+    return f"{seconds / 86400:.1f} d"
+
+
+async def gpu_rows():
+    """nvidia-smi per card -> {"big"/"small": dict of GPU_FIELDS}; the card's lane by its memory size. {} if
+    nvidia-smi fails (the error is logged)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "nvidia-smi", f"--query-gpu={GPU_FIELDS}", "--format=csv,noheader,nounits",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(proc.communicate(), 10)
+    except (OSError, asyncio.TimeoutError) as e:
+        log.warning("nvidia-smi failed: %s", e)
+        return {}
+    if proc.returncode:
+        log.warning("nvidia-smi failed: %s", out.decode(errors="replace").strip()[:300])
+        return {}
+    rows = {}
+    for line in out.decode().strip().splitlines():
+        vals = dict(zip(GPU_FIELDS.split(","), (v.strip() for v in line.split(","))))
+        try:
+            rows["big" if float(vals["memory.total"]) > 24000 else "small"] = vals
+        except ValueError:
+            pass
+    return rows
+
+
+def gpu_line(g):
+    def num(key):
+        try:
+            return float(g[key])
+        except (KeyError, ValueError):
+            return None
+    used, total, temp, hbm = num("memory.used"), num("memory.total"), num("temperature.gpu"), num("temperature.memory")
+    power, limit, util = num("power.draw"), num("power.limit"), num("utilization.gpu")
+    parts = []
+    if temp is not None:
+        parts.append(f"{temp:.0f} °C" + (f" (HBM {hbm:.0f})" if hbm is not None else ""))
+    if power is not None:
+        parts.append(f"{power:.0f}/{limit:.0f} W" if limit else f"{power:.0f} W")
+    if util is not None:
+        parts.append(f"{util:.0f}% busy")
+    if used is not None and total:
+        parts.append(f"VRAM {used / 1024:.1f}/{total / 1024:.0f} GB")
+    line = " · ".join(parts)
+    try:
+        if int(g.get("clocks_event_reasons.active", "0"), 16) & THERMAL_SLOWDOWN:
+            line += " · ⚠️ thermal slowdown"
+    except ValueError:
+        pass
+    if num("ecc.errors.uncorrected.aggregate.total"):
+        line += f" · ⚠️ {g['ecc.errors.uncorrected.aggregate.total']} uncorrected ECC errors"
+    return line
+
+
+def host_lines():
+    """RAM, swap, disks and Wi-Fi of the server, from /proc. Missing pieces are left out."""
+    lines = []
+    try:
+        with open("/proc/meminfo") as f:
+            mem = {k: int(v.split()[0]) / 2 ** 20 for k, v in (line.split(":", 1) for line in f)}
+        ram = f"RAM {mem['MemTotal'] - mem['MemAvailable']:.0f}/{mem['MemTotal']:.0f} GB used"
+        if mem.get("SwapTotal"):
+            ram += f" · swap {mem['SwapTotal'] - mem['SwapFree']:.1f} GB"
+        lines.append(ram)
+    except (OSError, KeyError, ValueError):
+        pass
+    disks = []
+    for label, path in (("models", HERE), ("outputs", os.path.expanduser("~/ComfyUI/output"))):
+        try:
+            disks.append(f"{label} {shutil.disk_usage(os.path.realpath(path)).free / 1e9:.0f} GB free")
+        except OSError:
+            pass
+    if disks:
+        lines.append(" · ".join(disks))
+    try:
+        with open("/proc/net/wireless") as f:
+            for line in f.readlines()[2:]:
+                name, rest = line.split(":", 1)
+                lines.append(f"Wi-Fi {float(rest.split()[2]):.0f} dBm ({name.strip()})")
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open("/proc/uptime") as f:
+            lines.append(f"up {ago(float(f.read().split()[0]))} · bot up {ago(time.time() - BOT_STARTED)}")
+    except (OSError, ValueError):
+        pass
+    return lines
+
+
+def log_summary(records):
+    """Today's jobs (limits.timezone) and the last failure, from jobs.jsonl records."""
+    today = datetime.datetime.now(TZ).date()
+
+    def day(r):
+        return datetime.datetime.fromisoformat(r["time"]).astimezone(TZ).date()
+    todays = [r for r in records if r.get("job") and day(r) == today]
+    done = [r for r in todays if r["outcome"] == "done"]
+    kinds = {k: sum(1 for r in done if r["kind"] == k) for k in ("image", "video")}
+    def n(count, word):
+        return f"{count} {word}{'' if count == 1 else 's'}"
+    text = f"Today: {len(done)} done ({n(kinds['image'], 'image')}, {n(kinds['video'], 'video')})"
+    bad = sum(1 for r in todays if r["outcome"] in ("failed", "undelivered"))
+    if bad:
+        text += f", {bad} failed or undelivered"
+    waits = sorted(r["wait"] for r in done if r.get("wait") is not None)
+    if waits:
+        text += f" · median wait {waits[len(waits) // 2]:.0f} s, longest {waits[-1]:.0f} s"
+    lines = [text]
+    last_bad = next((r for r in reversed(records) if r["outcome"] in ("failed", "undelivered")), None)
+    if last_bad:
+        when = time.time() - datetime.datetime.fromisoformat(last_bad["time"]).timestamp()
+        lines.append(f"Last failure: #{last_bad['job']}, {ago(when)} ago: {clip(last_bad.get('reason') or '?', 200)}")
+    return lines
+
+
+def model_name(model, kind="image"):
+    if kind != "image":
+        return kind
+    return graphs.ALL_MODELS[model][0].split(" (")[0] if model in graphs.ALL_MODELS else str(model)
+
+
+async def status_text():
+    gpus, stats = await gpu_rows(), {}
+    for lane, c in comfies.items():
+        stats[lane] = await c.stats()
+    records = await asyncio.to_thread(logged_jobs)
+    out = ["Paused by the owner." if paused else "", ""]
+    for lane in ("big", "small"):
+        if lane not in comfies and lane not in gpus:
+            continue
+        name = LANE_NAMES[lane] if lane in comfies else "16 GB card (not used: no small_url)"
+        lines = [f"**{name}**"]
+        if lane in gpus:
+            lines.append(gpu_line(gpus[lane]))
+        if lane in comfies:
+            st = stats.get(lane)
+            comfy = f"ComfyUI {st['system'].get('comfyui_version', '')} up".replace("  ", " ") if st \
+                else "ComfyUI **not answering** (the next job starts it)"
+            if lane == "small" and time.monotonic() < small_down_until:
+                comfy += f" · its jobs go to the 32 GB card for {ago(small_down_until - time.monotonic())}"
+            lines.append(comfy)
+            job = running.get(lane)
+            if job:
+                elapsed = time.time() - job.started if job.started else 0
+                lines.append(f"▶️ #{job.id} {job.user.display_name} · {model_name(job.params.get('model'), job.kind)}"
+                             f" · {job.phase} · {ago(elapsed)}")
+            waiting = sum(1 for j in queue if lane_of(j) == lane)
+            prev = lane_last.get(lane)
+            if prev:
+                lines.append(f"Last ran: #{prev['job']} {model_name(prev['model'], prev['kind'])}, "
+                             f"{ago(time.time() - prev['ended'])} ago" + (f" · {waiting} waiting" if waiting else ""))
+            elif waiting:
+                lines.append(f"{waiting} waiting")
+        out.append("\n".join(lines))
+    out.append("\n".join(host_lines() + log_summary(records)))
+    return clip("\n\n".join(p for p in out if p).strip(), 2000)
+
+
+def owner_only(interaction):
+    return interaction.user.id in ADMIN_IDS
+
+
+@bot.tree.command(name="status", description="Owner: both GPUs, ComfyUIs, the server and today's jobs")
+@app_commands.default_permissions(administrator=True)
+async def show_status(interaction: discord.Interaction):
+    if not owner_only(interaction):
+        return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)  # nvidia-smi can take a second or two
+    await interaction.followup.send(await status_text(), ephemeral=True, allowed_mentions=NO_PINGS)
+
+
+@bot.tree.command(name="free", description="Owner: unload the models from a card's ComfyUI (the next job reloads)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(card="Which card (default both)")
+@app_commands.choices(card=[app_commands.Choice(name="both", value="both"),
+                            app_commands.Choice(name="32 GB card (video, H3)", value="big"),
+                            app_commands.Choice(name="16 GB card (images)", value="small")])
+async def free(interaction: discord.Interaction, card: str = "both"):
+    if not owner_only(interaction):
+        return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    lines = []
+    for lane in [card] if card != "both" else list(comfies):
+        name = LANE_NAMES.get(lane, lane)
+        if lane not in comfies:
+            lines.append(f"{name}: not in use (no small_url in config.toml)")
+            continue
+        try:
+            await comfies[lane].free()
+            job = running.get(lane)
+            lines.append(f"{name}: freed" + (f" once #{job.id} finishes" if job else ""))
+            log.info("/free on the %s card", lane)
+        except (ComfyError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            lines.append(f"{name}: ComfyUI didn't take it ({type(e).__name__}: {e})")
+    await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="help", description="How to use this bot")
