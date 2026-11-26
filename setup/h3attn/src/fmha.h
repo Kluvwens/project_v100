@@ -487,6 +487,12 @@ struct H3FMHAKernel {
     int keys;
     int heads;
     float scale;
+    int64_t q_stride = 0;
+    int64_t k_stride = 0;
+    int64_t v_stride = 0;
+    int64_t q_batch_stride = 0;
+    int64_t k_batch_stride = 0;
+    int64_t v_batch_stride = 0;
     const int* block_indices = nullptr;
     const int* block_counts = nullptr;
     const int* block_sizes = nullptr;
@@ -507,13 +513,26 @@ struct H3FMHAKernel {
     {
       const int32_t threadblock_idx = blockIdx.x;
       const int group = blockIdx.y;
-      const int64_t stride = int64_t(params.heads) * 128;
+      const int batch_idx = group / params.heads;
+      const int head_idx = group % params.heads;
+      const int64_t o_stride = int64_t(params.heads) * 128;
+      const int64_t q_stride = params.q_stride ? params.q_stride : o_stride;
+      const int64_t k_stride = params.k_stride ? params.k_stride : o_stride;
+      const int64_t v_stride = params.v_stride ? params.v_stride : o_stride;
       const int64_t q_offset =
-          int64_t(group / params.heads) * params.queries * stride +
-          (group % params.heads) * 128;
-      const int64_t kv_offset =
-          int64_t(group / params.heads) * params.keys * stride +
-          (group % params.heads) * 128;
+          int64_t(batch_idx) * (params.q_batch_stride ? params.q_batch_stride
+                                                      : params.queries * q_stride) +
+          head_idx * 128;
+      const int64_t k_offset =
+          int64_t(batch_idx) * (params.k_batch_stride ? params.k_batch_stride
+                                                      : params.keys * k_stride) +
+          head_idx * 128;
+      const int64_t v_offset =
+          int64_t(batch_idx) * (params.v_batch_stride ? params.v_batch_stride
+                                                      : params.keys * v_stride) +
+          head_idx * 128;
+      const int64_t o_offset =
+          int64_t(batch_idx) * params.queries * o_stride + head_idx * 128;
       const GemmCoord problem_size0(params.queries, params.keys, 128);
       const GemmCoord problem_size1(params.queries, 128, params.keys);
 
@@ -529,8 +548,8 @@ struct H3FMHAKernel {
             -cutlass::platform::numeric_limits<ElementAccumulator>::infinity();
       }
 
-      ElementO* ptr_O = (params.output + q_offset) +
-                        TileParams::query_start(threadblock_idx) * stride;
+      ElementO* ptr_O = (params.output + o_offset) +
+                        int64_t(TileParams::query_start(threadblock_idx)) * o_stride;
       static_assert(kKeepOutputInRF);
       ElementOAccum* ptr_O_accum = nullptr;
       const int num_queries =
@@ -540,7 +559,7 @@ struct H3FMHAKernel {
       auto createOutputIter = [&](int col) -> typename MM1::OutputTileIterator {
         using OutputTileIterator = typename MM1::OutputTileIterator;
         return OutputTileIterator(
-            typename OutputTileIterator::Params{(int32_t)stride}, ptr_O,
+            typename OutputTileIterator::Params{(int32_t)o_stride}, ptr_O,
             typename OutputTileIterator::TensorCoord{num_queries,
                                                      problem_size1.n()},
             thread_id(), {0, col});
@@ -550,7 +569,7 @@ struct H3FMHAKernel {
           [&](int col) -> typename MM1::OutputTileIteratorAccum {
         using OutputTileIteratorAccum = typename MM1::OutputTileIteratorAccum;
         return OutputTileIteratorAccum(
-            typename OutputTileIteratorAccum::Params{(int32_t)stride},
+            typename OutputTileIteratorAccum::Params{(int32_t)o_stride},
             ptr_O_accum,
             typename OutputTileIteratorAccum::TensorCoord{num_queries,
                                                           problem_size1.n()},
@@ -573,7 +592,7 @@ struct H3FMHAKernel {
         auto q_ref = shared_storage.q.accum_ref();
         const ElementQ* q_tile =
             (params.q + q_offset) +
-            TileParams::query_start(threadblock_idx) * stride;
+            int64_t(TileParams::query_start(threadblock_idx)) * q_stride;
         constexpr int kLoads = kQueriesPerBlock * 128 / 8;
         CUTLASS_PRAGMA_UNROLL
         for (int i = thread_id(); i < kLoads; i += kThreadCount) {
@@ -582,7 +601,7 @@ struct H3FMHAKernel {
           uint64_t lo = 0, hi = 0;
           if (r < num_queries) {
             const uint64_t* src = reinterpret_cast<const uint64_t*>(
-                q_tile + int64_t(r) * stride + c);
+                q_tile + int64_t(r) * q_stride + c);
             lo = src[0];
             hi = src[1];
           }
@@ -619,8 +638,8 @@ struct H3FMHAKernel {
 
         auto prologueV = [&](int blockN) {
           typename MM1::Mma::IteratorB iterator_V(
-              typename MM1::IteratorB::Params{typename MM1::LayoutB(stride)},
-              (params.v + kv_offset) + iter_key_start * stride,
+              typename MM1::IteratorB::Params{typename MM1::LayoutB(v_stride)},
+              (params.v + v_offset) + int64_t(iter_key_start) * v_stride,
               {problem_size_1_k, problem_size_1_n}, thread_id(),
               cutlass::MatrixCoord{0, blockN * MM1::Mma::Shape::kN});
 
@@ -645,8 +664,8 @@ struct H3FMHAKernel {
         // Q is already in shared memory: stream K only.
         typename MM0::IteratorBQ iterator_B(
             typename MM0::IteratorBQ::Params{
-                typename MM0::MmaCore::LayoutB(stride)},
-            (params.k + kv_offset) + iter_key_start * stride,
+                typename MM0::MmaCore::LayoutB(k_stride)},
+            (params.k + k_offset) + int64_t(iter_key_start) * k_stride,
             {problem_size_0_k, problem_size_0_n}, thread_id(), {0, 0});
 
         typename MM0::MmaQ mma(shared_storage.q.accum_ref(),
@@ -664,18 +683,18 @@ struct H3FMHAKernel {
         mma(gemm_k_iterations, accum, iterator_B, accum);
 #else
         ElementQ* ptr_Q = (params.q + q_offset) +
-                          TileParams::query_start(threadblock_idx) * stride;
+                          int64_t(TileParams::query_start(threadblock_idx)) * q_stride;
 
         // Construct iterators to A and B operands
         typename MM0::IteratorA iterator_A(
             typename MM0::IteratorA::Params(
-                typename MM0::MmaCore::LayoutA(stride)),
+                typename MM0::MmaCore::LayoutA(q_stride)),
             ptr_Q, {problem_size_0_m, problem_size_0_k}, thread_id(), {0, 0});
 
         typename MM0::IteratorB iterator_B(
             typename MM0::IteratorB::Params(
-                typename MM0::MmaCore::LayoutB(stride)),
-            (params.k + kv_offset) + iter_key_start * stride,
+                typename MM0::MmaCore::LayoutB(k_stride)),
+            (params.k + k_offset) + int64_t(iter_key_start) * k_stride,
             {problem_size_0_k, problem_size_0_n}, thread_id(), {0, 0});
 
         // Construct thread-scoped matrix multiply
@@ -755,8 +774,8 @@ struct H3FMHAKernel {
         typename MM1::Mma::FragmentB prefetched_v;
         {
           typename MM1::IteratorB early_v(
-              typename MM1::IteratorB::Params{typename MM1::LayoutB(stride)},
-              params.v + kv_offset + iter_key_start * stride,
+              typename MM1::IteratorB::Params{typename MM1::LayoutB(v_stride)},
+              params.v + v_offset + int64_t(iter_key_start) * v_stride,
               {problem_size_1_k, problem_size_1_n}, thread_id(), {0, 0});
           early_v.set_residual_tile(problem_size_1_k <= MM1::Mma::Shape::kK);
           prefetched_v.clear();
@@ -828,8 +847,8 @@ struct H3FMHAKernel {
           }
 
           typename MM1::Mma::IteratorB iterator_V(
-              typename MM1::IteratorB::Params{typename MM1::LayoutB(stride)},
-              (params.v + kv_offset) + iter_key_start * stride,
+              typename MM1::IteratorB::Params{typename MM1::LayoutB(v_stride)},
+              (params.v + v_offset) + int64_t(iter_key_start) * v_stride,
               {problem_size_1_k, problem_size_1_n}, thread_id(),
               cutlass::MatrixCoord{0, blockN * MM1::Mma::Shape::kN});
 

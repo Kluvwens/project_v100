@@ -11,7 +11,13 @@ import glob
 import importlib.util
 import os
 import statistics
+import subprocess
 import time
+
+GPU32 = "GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3"
+if "CUDA_VISIBLE_DEVICES" not in os.environ:
+    if GPU32 in subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout:
+        os.environ["CUDA_VISIBLE_DEVICES"] = GPU32
 
 import torch
 import torch.nn.functional as F
@@ -63,7 +69,9 @@ def timed(fn, reps):
 
 
 def temp():
-    return os.popen("nvidia-smi --query-gpu=temperature.gpu,power.draw,clocks.sm --format=csv,noheader,nounits").read().strip()
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0]
+    sel = f"-i {vis} " if vis else ""
+    return os.popen(f"nvidia-smi {sel}--query-gpu=temperature.gpu,power.draw,clocks.sm --format=csv,noheader,nounits").read().strip()
 
 
 def cases():

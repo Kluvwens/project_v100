@@ -10,6 +10,7 @@ import urllib.request
 
 API = "http://127.0.0.1:8188"
 OUT = os.path.expanduser("~/ComfyUI/user/default/workflows/v100")
+OUT16 = os.path.expanduser("~/comfy16/user/default/workflows/v100")
 
 
 def object_info():
@@ -173,7 +174,7 @@ def anima(turbo=False, hires=False):
     unet = "animaika_v49_fp16.safetensors"
     if turbo:
         return image_graph(unet, "qwen_3_06b_base_fp16.safetensors", "stable_diffusion",
-                           "qwen_image_vae.safetensors", "EmptyLatentImage", ANIMA_PROMPT, ANIMA_NEG, 14, 1.0,
+                           "qwen_image_vae.safetensors", "EmptyLatentImage", ANIMA_PROMPT, "", 14, 1.0,
                            "euler", lora=("anima-turbo-lora-v0.2.safetensors", 0.6),
                            hires=(18, 0.35) if hires else None)
     return image_graph(unet, "qwen_3_06b_base_fp16.safetensors", "stable_diffusion", "qwen_image_vae.safetensors",
@@ -620,14 +621,19 @@ if __name__ == "__main__":
         run(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 42)
         sys.exit()
     info = object_info()
-    os.makedirs(OUT, exist_ok=True)
+    out_dirs = [OUT]
+    if os.path.isdir(os.path.dirname(OUT16)) and os.path.realpath(OUT16) != os.path.realpath(OUT):
+        out_dirs.append(OUT16)
+    for d in out_dirs:
+        os.makedirs(d, exist_ok=True)
     for name, api in WORKFLOWS.items():
         missing = [n["class_type"] for n in api.values() if n["class_type"] not in info]
         if missing:
             print(f"SKIP {name}: unknown nodes {missing}")
             continue
-        path = os.path.join(OUT, name + ".json")
         ui = to_ui(api, info)  # before opening: a conversion error mustn't leave an empty file
-        with open(path, "w") as f:
-            json.dump(ui, f, indent=1)
-        print("wrote", path)
+        for d in out_dirs:
+            path = os.path.join(d, name + ".json")
+            with open(path, "w") as f:
+                json.dump(ui, f, indent=1)
+            print("wrote", path)

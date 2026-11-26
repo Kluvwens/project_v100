@@ -191,7 +191,13 @@ class Comfy:
                     # ComfyUI sends no message for that, so without this the bot would wait until the timeout
                     raise Interrupted("removed from the queue")
                 if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                    # ComfyUI restarted or crashed: give it a minute to show up in history, else give up
+                    # If the job is still running/queued in ComfyUI, reconnect; else wait up to a minute for history
+                    if await self._history(pid):
+                        break
+                    if await self._queued(pid):
+                        await asyncio.sleep(2)
+                        return await self.run(graph, on_queued, on_progress,
+                                              max(60, int(deadline - time.monotonic())), (pid, cid), timing)
                     for _ in range(6):
                         if await self._history(pid):
                             break

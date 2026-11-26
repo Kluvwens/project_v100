@@ -1,25 +1,24 @@
-# V100 local-AI server: status as of 2026-10-28
+# V100 local-AI server: status as of 2026-11-25
 
 ## Hardware and base stack
 
-- **Box:** headless `v100`, user `alara`, SSH key auth from this PC. Since 2026-10-29 it's in another room on Wi-Fi only. The router hands out its address by DHCP (192.168.0.12 on 2026-10-29; it was .213 before). Once `headless.sh` has been run with avahi, it's also reachable as `v100.local`. On Ethernet it's 192.168.0.81. It's shut down at night.
-- **Wi-Fi:** TP-Link Archer T3U (RTL8812BU, in-kernel `rtw_8822bu` driver) on 5 GHz, config in `/etc/netplan/60-wifi.yaml`. Ethernet is preferred when plugged in (route metric 100 vs 600).
-- **Running without monitor, keyboard and Ethernet:** `setup/headless.sh` (run once with sudo) does three things at every boot. It turns Wi-Fi power saving off, through a service tied to the interface, because a udev rule matching `wlx…` never fires while the adapter is still called `wlan0`. It sets the 200 W GPU limit with persistence mode on, because without persistence mode the limit is lost when the GPU goes idle. And it installs avahi, which gives the `v100.local` name. Tested 2026-10-29: the box boots fine with no monitor, keyboard or Ethernet (about 30 s), and no boot step waits for Ethernet. The R7 370 stays in, because the i7-5820K has no built-in graphics. Wake-on-LAN only works over Ethernet, so power it on with the button, or set the BIOS to power on when AC power returns and use a smart plug.
+- **Box:** headless `v100`, user `alara`, SSH key auth from this PC, reachable as `v100.local` (avahi). Since 2026-10-29 it's in another room on Wi-Fi (DHCP; moved to `192.168.1.x` on 2026-11-07) and stays up continuously.
+- **Wi-Fi:** TP-Link Archer T3U (RTL8812BU, in-kernel `rtw_8822bu` driver) on 5 GHz, config in `/etc/netplan/60-wifi.yaml`, supervised by `wifi-watchdog.service`. Ethernet is preferred when plugged in (route metric 100 vs 600).
+- **Running without monitor, keyboard and Ethernet:** `setup/headless.sh` (run once with sudo) sets Wi-Fi power saving off at boot, sets the 200 W GPU power limit with persistence mode on (applies to both V100s), and installs avahi (`v100.local`). The idle Radeon R7 370 was removed on 2026-11-10. Wake-on-LAN only works over Ethernet, so power it on with the button or BIOS AC-return + smart plug.
 - **Parts:**
-  - Tesla V100 PCIe 32 GB (sm_70, fan shroud)
-  - i7-5820K
-  - ASRock X99 Extreme4
-  - 32 GB RAM, with another 32 GB planned
-  - Radeon R7 370 for the console
+  - **Tesla V100 PCIe 32 GB** (`sm_70`, GPU 1, UUID `GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3`): video + H3 models, and LLM when ComfyUI on :8188 is stopped
+  - **Tesla V100 PCIe 16 GB** (`sm_70`, GPU 0, UUID `GPU-17b166e3-ccc3-8371-2f2b-2e9185a98bee`, added 2026-11-24): all other image models
+  - Shroud fans on an **ARCTIC USB fan controller**, driven per card from `max(GPU, HBM)` by `fancurve.service` (`setup/fancurve/`, since 2026-11-25)
+  - ASRock X99 Extreme4, **64 GB RAM** (upgraded 2026-11-24)
 - **OS and drivers:** Ubuntu Server 24.04.5. NVIDIA 580-server driver, the last branch that supports Volta. CUDA 12.9 toolkit at `/usr/local/cuda`.
-- **Hard limits for this card:** no CUDA 13, no `-open` driver, no cu128+ PyTorch (all of these dropped sm_70). PyTorch must come from the **cu126** index (2.14.1).
-- **Disk and swap:** LV at 455 GB, `/swap.img` at 48 GB.
+- **Hard limits for these cards:** no CUDA 13, no `-open` driver, no cu128+ PyTorch (all dropped `sm_70`). PyTorch must come from the **cu126** index (2.14.1).
+- **Disks and swap:** boot SATA SSD (`/`), NVMe at `/home` (models, ComfyUI, bot since 2026-11-10), 1 TB WD HDD at `/mnt/hdd` (`~/ComfyUI/output`, `~/ComfyUI/input`, and test folders symlinked there since 2026-11-11; mounted `nofail`), `/swap.img` at 48 GB (unused under normal load with 64 GB RAM).
 - **Other software:** Docker with the NVIDIA toolkit, installed. Ollama was removed 2026-11-09 (unused; the LLM runs on the llama.cpp fork below).
 - **Upgrades:** automatic upgrades are off since 2026-11-09 (`/etc/apt/apt.conf.d/99-v100-no-auto-upgrades`); upgrade by hand and reboot (see `COMMANDS.md`). pip in the ComfyUI venv is pinned to the cu126 torch builds (`setup/v100-constraints.txt`).
 
 ## ComfyUI
 
-- **Location:** ComfyUI 0.43 at `~/ComfyUI` (venv), updated 2026-10-30 to commit b5a43215 for the SOL VAE. Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
+- **Location:** ComfyUI `0.45.0` (`989d93d0d`) at `~/ComfyUI` (venv), updated 2026-10-30 for the SOL VAE and 2026-11-10 for MiniMax-H3-Image. Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
 - **Start:** `bash ~/start-comfy.sh` runs it in tmux session `comfy` on :8188 on the 32 GB card, with `--fp16-unet` by default. The log is at `~/comfy.log`. Since 2026-11-24, `bash ~/start-comfy16.sh` runs a second one on the 16 GB card (tmux `comfy16`, :8189, `~/comfy16.log`, own output/temp/user folders). The bot sends video and H3 jobs to the first one and all other image models to the second (see `setup/discord-bot/README.md`).
 - **comfy_kitchen:** the `cuda` and `triton` backends are off, because ComfyUI wants cu130. The eager backend handles nvfp4/fp8 dequantization.
 
@@ -49,19 +48,19 @@ The test workflow is `setup/h3-test.py`: Pika LoRA, 6 steps, `lcm` sampler with 
 | 8-step + EasyCache 0.5 | sampling 107 s (skips 2 of 8 steps) | — |
 
 - **Reference outputs:** `outputs/reference_5s_864x480.mp4` and `outputs/reference_10s_864x480.mp4`.
-- **Memory:** VRAM shows ~32 GB because ComfyUI fills free VRAM as a cache; that isn't a hard requirement. System RAM is the tight spot, since the 42 GB of models don't fit in 31 GB. That's why ComfyUI evicts and reloads models and sometimes swaps.
+- **Memory:** VRAM shows ~32 GB because ComfyUI fills free VRAM as a cache; that isn't a hard requirement. Since the 64 GB RAM + NVMe upgrades (2026-11-11 / 11-24), ~52 GB of model files stay in the OS page cache and swap stays at 0.
 
 ### The `v100_fp16` custom node
 
 The source is `setup/v100_fp16/__init__.py`, deployed to `~/ComfyUI/custom_nodes/v100_fp16`. It does two things.
 
-**1. fp16 compute with fp32 islands.** H3 only declares bf16/fp32, so ComfyUI ran it in fp32. Plain fp16 produced NaNs (black video, audio encode error). The node follows 1Cat-vLLM's SM70 recipe:
-- Only the attention/MLP GEMMs run in fp16, on inputs scaled per row by a power of two.
+**1. fp16 compute with fp32 islands.** H3 only declares bf16/fp32, so ComfyUI ran it in fp32. Plain fp16 produced NaNs (black video, audio encode error). The node follows 1Cat-vLLM's SM70 recipe, plus local optimizations:
+- Only the attention/MLP GEMMs run in fp16, on inputs scaled per row by a power of two (row max in `[2^10, 2^11)`). `fc1`'s row scale is put back in fp32 inside the compiled SwiGLU, so a gate/up value past fp16's range can't become inf (same-seed clip byte-identical to restoring in fp16, 2026-11-25).
 - The residual stream, AdaLN, text projection, token refiner and SwiGLU product stay fp32.
-- **Extra fix not in 1Cat:** block 49's fc2 output exceeds fp16 even from the scaled input. Rows that come back non-finite are recomputed with the input divided by a further 2^8.
+- **Extra fix not in 1Cat:** block 49's fc2 output exceeds fp16 even from the scaled input. Rows of `out_proj` and `fc2` that come back non-finite are recomputed with the input divided by a further 2^8.
 
 **2. FlashAttention-V100 attention.**
-- **Source:** 1Cat-vLLM's H3 kernel (non-causal D128, CUTLASS sm70 TensorOp, fp32 softmax/accumulation), built as a torch extension.
+- **Source:** 1Cat-vLLM's H3 kernel (non-causal D128, CUTLASS sm70 TensorOp, fp32 softmax/accumulation) with local persistent-Q, lazy-softmax, and zero-copy strided-QKV patches, built as a torch extension.
 - **vs PyTorch SDPA:** ~54 TFLOPS against 25–32. Error is at fp16 rounding level, and output is visually identical.
 - **Fallback:** if the extension isn't built, the node uses SDPA.
 
@@ -193,7 +192,7 @@ To recheck correctness and speed against SDPA:
 
 ## Discord bot
 
-- **What it is:** a bot that lets friends use ComfyUI from Discord, with `/imagine` (8 image models; realDream is left out of the bot), `/video` (Pika H3 Flex, the only video model, with optional start and end images), `/video_ref` (up to 5 references: pictures, 1 video, up to 3 sounds; shrunk by `media.py` first), `/queue` and `/cancel`. Jobs run one at a time.
+- **What it is:** a bot that lets friends use ComfyUI from Discord, with `/imagine` (16 image models across Anima, Krea 2, MOSS, Qwen 2.1, and H3 stills, plus `realDream` in owner DMs; optional SnapRef v1a/v2a `character` + `character_fit`), `/edit` (1–6 pictures on Qwen 2.1 or H3 / `H3 · Image`), `/video` (Pika H3 Flex, optional start/end images and style LoRAs), `/video_ref` (up to 5 references: pictures, 1 video, up to 3 sounds), `/queue`, `/cancel`, and owner `/status`, `/free`, `/pause`, `/resume`, `/character_adapter`. Video and H3 models run on the 32 GB card (:8188); all other image models run on the 16 GB card (:8189), with guarded fast-job work-stealing on the 32 GB card during bursts.
 - **Where:** source in `setup/discord-bot/`, deployed to `~/discord-bot/` (venv installed). Setup steps, config and behavior are in `setup/discord-bot/README.md`.
 - **Tested 2026-10-28 without Discord** (`test-graphs.py`):
   - All 9 models, all 5 shapes, plus full and hi-res quality.
@@ -211,9 +210,9 @@ To recheck correctness and speed against SDPA:
 - **At 220 W:** the same run is only 1.3% slower, peaks at 77C, and stops thermal throttling.
 - **At 200 W (the limit since 2026-11-04):** the bot's Pika H3 job is 3.5% slower than at 220 W (17.4 vs 16.9 s/step) and peaks about 4C cooler (72 vs 76C). A kernel sweep from 140 to 250 W (`setup/plbench.py`) found 180–200 W the most energy-efficient, with speed dropping steeply below 180 W. LLM generation isn't affected by any limit down to 140 W. Details are in OPTIMIZATIONS.md.
 - **Setting it:** `sudo nvidia-smi -pl 200`, which resets at reboot. Once `setup/headless.sh` has run, the `nvidia-power-limit` service sets it at every boot.
-- **Fans:** the shroud fan runs from a hardware fan hub at fixed speed; the GPU reports no fan speed.
-- **To revisit:** once the planned PWM hub and GPU-temp fan curve are in, re-test 200 vs 220 W with the curve active (see "GPU power limit" in OPTIMIZATIONS.md). 200 W was chosen partly because the fans can't ramp up yet.
-- **Continuous log (since 2026-10-29, after the move):** a cron job runs `templog.sh` every minute and takes 4 samples, one every 15 s. They go to `~/templog/YYYY-MM.csv`: GPU and HBM temperature, power, load, SM clock, throttle reasons, CPU package temperature, the idle Radeon's temperature (a stand-in for case air), load average and Wi-Fi signal, plus (since 2026-10-30) the V100's lifetime ECC error counts, retired pages and pending retirement. That's about 7 MB a month. As of 2026-10-30 the card has 0 ECC errors (lifetime), 0 retired pages, and no Xid errors in any boot. `templog-report.py [days]` prints a summary for each day.
+- **Fans (since 2026-11-25):** both shroud fan pairs are driven by an ARCTIC USB fan controller via `fancurve.service` (`setup/fancurve/`, in-process NVML polling + safety failsafes; see `COMMANDS.md`). Both cards under simultaneous 200 W GEMM load settle around 69 °C at ~55% (~11,000 rpm) with no thermal slowdown.
+- **To revisit:** optionally re-test 200 vs 220 W / 250 W with `sudo ~/ComfyUI/venv/bin/python ~/plbench.py` (`--gpu 32` / `--gpu 16`) now that the active fan curve is in.
+- **Continuous log (since 2026-10-29):** a cron job runs `templog.sh` every minute and takes 4 samples (every 15 s) to `~/templog/YYYY-MM.csv`: both V100s' GPU and HBM temperatures, power, load, SM clock, throttle reasons, lifetime ECC error counts / retired pages, shroud fan duty and RPM, CPU package temperature, load average and Wi-Fi signal. `templog-report.py [days]` prints a daily summary.
 - **Details:** see `OPTIMIZATIONS.md`.
 
 ## Scripts in `setup/` (also in the server's home folder)
@@ -237,9 +236,9 @@ To recheck correctness and speed against SDPA:
 ## Open items
 
 - ~~**4-step turbo LoRA**~~: tested (too soft), then replaced by Pika H3 Flex (6 steps) on 2026-10-29.
+- ~~**RAM upgrade to 64 GB + NVMe + PWM fan curve**~~: all installed (NVMe 2026-11-10, 64 GB RAM + 16 GB V100 2026-11-24, ARCTIC `fancurve` 2026-11-25).
 - **Anima VAEs:** if wanted, download the Civitai VAEs in a browser, drop them in the project folder, then copy them to `models/vae/` and check their SHA-256 against Civitai's listing.
-- **RAM upgrade to 64 GB:** all H3 parts would stay cached in RAM, so there'd be no reloads or swap between runs.
-- **LLM tuning:** try MTP, and Q5 (bartowski Q5_K_M or unsloth UD-Q5_K_XL, which hit the fork's Q5_K kernels), and compare with `llama-bench`. Gemma 4 31B is also untried.
+- **LLM tuning:** MTP is enabled (`32 -> 53 tok/s`); Q5 (`bartowski Q5_K_M` or `unsloth UD-Q5_K_XL`), `--spec-draft-p-min` gating, and Gemma 4 26B-A4B / 31B remain optional tests if LLM usage picks up.
 - **Gemini runbook (`Below is the consolidated, agent-re.txt`):** treat with caution.
   - Its cu124 torch / xformers 0.0.29 pins are wrong for this box.
   - Its "scrubber" script is unnecessary.

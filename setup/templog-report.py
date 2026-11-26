@@ -88,8 +88,12 @@ for day in shown:
 last = rows[-1]
 line = (f"\nlatest {last['time']}: 32 GB {last['gpu_c']}C ({last['gpu_w']} W, {last['gpu_util']} %), "
         f"HBM {last['hbm_c']}C")
+if last.get("f32_duty"):
+    line += f", fans {last['f32_duty']}% ({last.get('f32_rpm_a', '?')}/{last.get('f32_rpm_b', '?')} rpm)"
 if last.get("g16_c"):
     line += (f"; 16 GB {last['g16_c']}C ({last['g16_w']} W, {last['g16_util']} %), HBM {last['g16_hbm_c']}C"
+             + (f", fans {last['f16_duty']}% ({last.get('f16_rpm_a', '?')}/{last.get('f16_rpm_b', '?')} rpm)"
+                if last.get("f16_duty") else "")
              + (f", throttling: {last['g16_throttle']}" if last.get("g16_throttle") else ""))
 line += f"; CPU {last['cpu_c']}C, Wi-Fi {last['wifi_dbm']} dBm"
 if last["throttle"]:

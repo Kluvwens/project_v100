@@ -1,0 +1,22 @@
+{
+  "_doc": "Read at start and whenever this file changes. temp = max(GPU, HBM) of that card. curve = [temp C, duty %] points, linear between, flat outside. Channels are the controller's ports (1-10). Unlisted ports get 0.",
+  "cards": {
+    "32GB": {
+      "uuid": "GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3",
+      "channels": [1, 2],
+      "curve": [[50, 30], [62, 40], [72, 62], [78, 85], [81, 100]]
+    },
+    "16GB": {
+      "uuid": "GPU-17b166e3-ccc3-8371-2f2b-2e9185a98bee",
+      "channels": [6, 7],
+      "curve": [[50, 30], [62, 40], [72, 62], [78, 85], [81, 100]]
+    }
+  },
+  "interval_s": 2,
+  "down_hold_s": 30,
+  "down_step": 1,
+  "down_margin": 4,
+  "stall_rpm": 500,
+  "stall_s": 10,
+  "override_max_temp": 80
+}

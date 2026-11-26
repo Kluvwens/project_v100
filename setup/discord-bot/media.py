@@ -28,8 +28,8 @@ def _fit(w, h, max_pixels, multiple=1):
     return max(multiple, round(w * s / multiple) * multiple), max(multiple, round(h * s / multiple) * multiple)
 
 
-def image(data):
-    """-> (PNG bytes, (w, h)), at most 1 MP, EXIF rotation applied, transparency flattened onto white."""
+def image(data, max_pixels=MAX_IMAGE_PIXELS):
+    """-> (PNG bytes, (w, h)), at most max_pixels, EXIF rotation applied, transparency flattened onto white."""
     try:
         img = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
         if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
@@ -42,8 +42,8 @@ def image(data):
             img = img.convert("RGB")
     except Exception:
         raise MediaError("couldn't be read as an image. Try a PNG or JPEG.")
-    if img.width * img.height > MAX_IMAGE_PIXELS:
-        img = img.resize(_fit(img.width, img.height, MAX_IMAGE_PIXELS), Image.LANCZOS)
+    if img.width * img.height > max_pixels:
+        img = img.resize(_fit(img.width, img.height, max_pixels), Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue(), img.size

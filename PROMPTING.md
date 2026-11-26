@@ -67,11 +67,12 @@ negative `nsfw, explicit, nude, nipples` cut it to a few leaks, but doubled the 
 the turbo spec. **Decision: fast stays at CFG 1 and the plain rating tag. NSFW is likely even with `safe`, and
 the bot's help says so.** Longer prompts that describe the outfit and scene steer it best, as the card says.
 
-**With a `character` picture** (Anima Ref Adapter, since 2026-11-06): write only the scene, `1girl, solo` (or
-`1boy`, `furry female, anthro,` …) plus framing, pose and place, like `1girl, solo, cowboy shot, sitting, cafe,
-holding cup, smile`. No name, hair, eye or outfit tags: those come from the picture. A plain full-body picture on a
-simple background works best as the reference. Tested 2026-11-06 (`outputs/matrix-2026-11-06.html`): the outfit
-stays even where the scene suggests another (a raincoat at the beach), and pose words like "looking up" get weaker.
+**With a `character` picture** (SnapRef v1a/v2a, since 2026-11-08/10; replaces Anima Ref Adapter): write only the
+scene, `1girl, solo` (or `1boy`, `furry female, anthro,` …) plus framing, pose and place, like `1girl, solo, cowboy
+shot, sitting, cafe, holding cup, smile`. No name, hair, eye or outfit tags: those come from the picture. A plain
+full-body picture on a simple background works best as the reference. `character_fit: scene` (default, v1a) lets
+outfits/props adapt to the scene; `strict` (v2a) keeps the reference outfit reliably (even a raincoat at the beach)
+and may copy held props. Pose words like "looking up" are weaker on both.
 
 ## Krea 2 (Wulver, Kroma): `/imagine`
 
@@ -91,7 +92,7 @@ stays even where the scene suggests another (a raincoat at the beach), and pose 
 - The guide's negative is `nsfw, worst quality, bad anatomy, watermark, jpeg artifact`, but the bot's 4/8-step
   LoRAs run at CFG 1, so no negative prompt applies.
 
-## MiniMax H3 images and edits (`/imagine` and `/edit`, models "H3 · Pika 6-step" and "H3 · 20 steps")
+## MiniMax H3 images and edits (`/imagine` and `/edit`: `h3`, `h3full`, `h3chroma`, `h3image`)
 
 - Text to image: plain descriptive sentences, text in quotes (a 20-step poster got both lines exact).
 
@@ -113,7 +114,7 @@ stays even where the scene suggests another (a raincoat at the beach), and pose 
 - **Transparency:** `This is an RGBA image with transparency. … The image has alpha channel and the background
   is transparent.` The bot adds this when you ask for a transparent background or a sticker.
 - **Edits:** state requirements affirmatively, and name each picture's role (which one is the canvas).
-- **The bot adds:** the prompt-upsampler LoRA for prompts of 15 words or fewer, and the RGBA wording.
+- **The bot adds:** the prompt-upsampler LoRA (at 0.5 on top of turbo) for text-to-image prompts of 5 words or fewer (without quotes, lettering words or transparency), and the RGBA wording.
 
 ## Sources
 

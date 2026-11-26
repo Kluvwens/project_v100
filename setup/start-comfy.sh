@@ -11,6 +11,10 @@ ARGS=("$@")
 [[ ${#ARGS[@]} -eq 0 ]] && ARGS=(--fp16-unet)
 # Cards are pinned by UUID: the 16 GB card enumerates first (GPU 0), so plain indexes would swap them, and a slot
 # change can't move a job to the wrong card. Override: GPU=<uuid or index> PORT=<port> bash start-comfy.sh
+if [[ -L ~/ComfyUI/output && $(readlink ~/ComfyUI/output) == /mnt/hdd/* ]] && ! mountpoint -q /mnt/hdd; then
+    echo "ComfyUI ($CARD): /mnt/hdd is not mounted (~/ComfyUI/output points there)"
+    exit 1
+fi
 if [[ ${CARD:-32} == 16 ]]; then
     GPU=${GPU:-GPU-17b166e3-ccc3-8371-2f2b-2e9185a98bee}
     PORT=${PORT:-8189}
@@ -18,8 +22,9 @@ if [[ ${CARD:-32} == 16 ]]; then
     EXTRA=(--output-directory "$HOME/ComfyUI/output/card16" --temp-directory "$HOME/comfy16"
            --user-directory "$HOME/comfy16/user")
     mkdir -p ~/ComfyUI/output/card16 ~/comfy16/user/default
-    # first start: same settings and sidebar workflows as the main one
+    # first start: same settings as the main one; always refresh sidebar workflows so make-workflows.py reaches :8189
     [[ -e ~/comfy16/user/default/comfy.settings.json ]] || cp -r ~/ComfyUI/user/default/. ~/comfy16/user/default/
+    [[ -d ~/ComfyUI/user/default/workflows ]] && cp -r ~/ComfyUI/user/default/workflows ~/comfy16/user/default/
 else
     GPU=${GPU:-GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3}
     PORT=${PORT:-8188}

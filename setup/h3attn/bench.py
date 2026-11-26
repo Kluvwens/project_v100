@@ -3,7 +3,13 @@
 import glob
 import importlib.util
 import os
+import subprocess
 import time
+
+GPU32 = "GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3"
+if "CUDA_VISIBLE_DEVICES" not in os.environ:
+    if GPU32 in subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout:
+        os.environ["CUDA_VISIBLE_DEVICES"] = GPU32
 
 import torch
 import torch.nn.functional as F
@@ -25,15 +31,18 @@ def rand(s, mag=1.0):
     return torch.randn(1, s, H, D, device="cuda", dtype=torch.float16) * mag
 
 
-print("correctness (vs fp32 reference on 4 heads, then vs SDPA on all heads)")
+print("correctness (vs fp32 reference on 4 heads, then vs SDPA on all heads; q64 and production q128)")
 for s in (63, 777, 1024, 4099, 12345):
     for mag in (1.0, 4.0):
         q, k, v = rand(s, mag), rand(s, mag), rand(s)
-        out = fa.forward(q, k, v, scale)
         ref32 = F.scaled_dot_product_attention(*(t[:, :, :4].transpose(1, 2).float() for t in (q, k, v))).transpose(1, 2)
-        err32 = (out[:, :, :4].float() - ref32).abs().max().item()
-        errsd = (out.float() - sdpa(q, k, v).float()).abs().max().item()
-        print(f"  S={s:6d} |qk|x{mag}: max err vs fp32 {err32:.2e}, vs SDPA {errsd:.2e}, finite {torch.isfinite(out).all().item()}")
+        refsd = sdpa(q, k, v).float()
+        for qt in (64, 128):
+            out = fa.forward(q, k, v, scale, 0, qt)
+            err32 = (out[:, :, :4].float() - ref32).abs().max().item()
+            errsd = (out.float() - refsd).abs().max().item()
+            print(f"  S={s:6d} |qk|x{mag} q{qt:<3d}: max err vs fp32 {err32:.2e}, vs SDPA {errsd:.2e}, "
+                  f"finite {torch.isfinite(out).all().item()}")
 
 
 def bench(fn, n=3):

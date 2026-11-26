@@ -107,10 +107,12 @@ def _restore_f32(y, s):
     return y, ~torch.isfinite(y).all(dim=-1)
 
 
-def _swiglu(gate, up):
-    # Inductor's SiLU can differ from eager's in the last fp32 bit (1 ulp, a few hundred of 142M fp16 values
-    # after scaling): far below a seed change
-    return F.silu(gate.float()) * up
+def _swiglu(gate, up, s):
+    # gate/up come straight from the fc1 GEMM on the scaled input; fc1's row scale s is put back here in fp32,
+    # so a gate/up value above 65504 can't overflow to inf in an fp16 restore (s is a power of two, so this is
+    # the same arithmetic as restoring in fp16 whenever that didn't overflow). Inductor's SiLU can differ from
+    # eager's in the last fp32 bit (1 ulp, a few hundred of 142M fp16 values after scaling): far below a seed change
+    return F.silu(gate.float() * s) * (up.float() * s)
 
 
 def _fused(fn):
@@ -160,6 +162,8 @@ def _lin(linear, x, out_dtype, tag="linear"):
     with _rf("linear " + tag):
         y = linear(xs)
     del xs
+    if out_dtype == "raw":  # caller restores the scale itself (fc1: inside the fp32 SwiGLU)
+        return y, s
     if out_dtype == F16:
         y = y.mul_(s.to(F16))
         _check(tag, y)
@@ -228,13 +232,15 @@ def _patch_minimax_h3():
         return _lin(self.out_proj, out.squeeze(0), F32, "out_proj")
 
     def mlp_forward(self, x):
-        # fc1 in fp16; SiLU(gate) * up in fp32 (the product overflows fp16); fc2 on the rescaled product
+        # fc1 in fp16 with its row scale left on; SiLU(gate) * up in fp32 with the scale restored there (the
+        # product overflows fp16); fc2 on the rescaled product
         out = torch.empty(x.shape[0], self.fc2.out_features, dtype=F32, device=x.device)
         for i in range(0, x.shape[0], MLP_CHUNK_ROWS):
-            gate, up = _lin(self.fc1, x[i:i + MLP_CHUNK_ROWS], F16, "fc1").chunk(2, dim=-1)
+            y, s = _lin(self.fc1, x[i:i + MLP_CHUNK_ROWS], "raw", "fc1")
+            gate, up = y.chunk(2, dim=-1)
             with _rf("swiglu"):
-                act = swiglu(gate, up)
-            del gate, up
+                act = swiglu(gate, up, s)
+            del y, gate, up, s
             _check("swiglu", act)
             out[i:i + MLP_CHUNK_ROWS] = _lin(self.fc2, act, F32, "fc2")
         return out

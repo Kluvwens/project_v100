@@ -59,6 +59,22 @@ The USB Wi-Fi adapter's firmware can lock up during long uploads (it did on 2026
 | Did it reset anything? | `ssh alara@v100.local "journalctl -u wifi-watchdog --no-pager \| tail"` |
 | Reinstall it (after editing `setup/wifi-watchdog.*`) | `ssh -t alara@v100.local sudo bash /home/alara/install-wifi-watchdog.sh` |
 
+## Shroud fans (ARCTIC fan controller, since 2026-11-25)
+
+The `fancurve` service drives the shroud fans from each card's temperature: ports 1 and 2 are the 32 GB card, 6 and 7 the 16 GB card. Each pair follows the hotter of its card's GPU and HBM: 30 % up to 50 °C, then 40 % at 62, 62 % at 72, 85 % at 78 and 100 % at 81 °C. Fans speed up at once, and slow down only after the temperature has dropped for 30 s. These fans never stop: at 30 % and below (0 % included) they sit at their minimum ~3,900 rpm, so 30 % is the quietest they get. Both cards at full load settle around 69 °C at ~55 % (~11,000 rpm).
+
+Safety: a missing temperature, a stalled fan, an error or stopping the service puts the fans on 100 % (the controller keeps its last speed forever otherwise). `templog.sh` also sets 100 % every minute if the service stops updating. A manual `set` is ignored while a card is above 80 °C. Code and config: `~/fancurve/` (source `setup/fancurve/`); editing `fancurve.json` takes effect within 2 s, no restart.
+
+| What | Command |
+|---|---|
+| Temps, fan speed and rpm now | `ssh alara@v100.local "python3 ~/fancurve/fanctl.py status"` |
+| Fans to 100 % for 60 min (e.g. before a long batch) | `ssh alara@v100.local "python3 ~/fancurve/fanctl.py set 100 60"` |
+| Only one card's fans | `ssh alara@v100.local "python3 ~/fancurve/fanctl.py set 70 30 1,2"` |
+| Back to the curve | `ssh alara@v100.local "python3 ~/fancurve/fanctl.py auto"` |
+| Service log (speed changes, stalls, errors) | `ssh alara@v100.local "journalctl -u fancurve --no-pager \| tail -20"` |
+| Restart after editing `fancurve.py` (no sudo; back in 3 s) | `ssh alara@v100.local "kill -KILL \$(systemctl show -p MainPID --value fancurve)"` |
+| Reinstall (after editing the unit or udev rule) | `ssh -t alara@v100.local "sudo bash ~/fancurve/install-fancurve.sh"` |
+
 ## Quick health check (handy after a reboot)
 
 ```
@@ -131,7 +147,7 @@ In Discord: `/pause` and `/resume` (owner only). `/character_adapter` (owner onl
 
 ## Temperature log
 
-The server logs temperatures every 15 s, around the clock, to `~/templog/YYYY-MM.csv`. Each row has the GPU, its memory (HBM), the CPU, GPU power and load, throttling, and Wi-Fi signal. Since 2026-11-24 it logs both V100s: the original columns are always the 32 GB card, and the `g16_*` columns are the 16 GB card. The daily summary shows them side by side, with ECC as `32 GB / 16 GB`. Case air was the idle Radeon's temperature; the card was removed on 2026-11-10, so that column only shows up for older days. Since 2026-10-30 each row also has the V100's memory health: its lifetime ECC error counts (corrected, uncorrected), retired memory pages, and whether a retirement is pending. The daily summary's **ECC** column says `ok` or what grew that day (`+3c` corrected, `+1u` uncorrected, `+1p` retired pages), and the summary prints a warning if anything uncorrected or retired ever shows up.
+The server logs temperatures every 15 s, around the clock, to `~/templog/YYYY-MM.csv`. Each row has the GPU, its memory (HBM), the CPU, GPU power and load, throttling, and Wi-Fi signal. Since 2026-11-24 it logs both V100s: the original columns are always the 32 GB card, and the `g16_*` columns are the 16 GB card. The daily summary shows them side by side, with ECC as `32 GB / 16 GB`. Case air was the idle Radeon's temperature; the card was removed on 2026-11-10, so that column only shows up for older days. Since 2026-10-30 each row also has the V100's memory health: its lifetime ECC error counts (corrected, uncorrected), retired memory pages, and whether a retirement is pending. The daily summary's **ECC** column says `ok` or what grew that day (`+3c` corrected, `+1u` uncorrected, `+1p` retired pages), and the summary prints a warning if anything uncorrected or retired ever shows up. Since 2026-11-25 the last columns are the shroud fans: `f32_duty`, `f32_rpm_a/b` (32 GB card) and `f16_*` (16 GB card).
 
 | What | Command |
 |---|---|

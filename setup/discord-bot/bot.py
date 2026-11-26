@@ -47,6 +47,7 @@ BLOCKED = re.compile(r"\b(" + "|".join(re.escape(w) for w in BLOCKED_WORDS) + r"
 JOB_LOG = os.path.join(HERE, "jobs.jsonl")
 STATE = os.path.join(HERE, "state.json")      # the queue and the running job, so a restart picks them up again
 PENDING = os.path.join(HERE, "pending")       # /video attachments of saved jobs not yet sent to ComfyUI
+PENDING_GRACE_SECONDS = 10 * 60               # unclaimed pending/ files younger than this may still be in submit()
 NO_PINGS = discord.AllowedMentions.none()
 TIMEOUTS = {"image": 15 * 60, "video": {5: 25 * 60, 10: 45 * 60}}
 # What a Discord call raises when the network is down. discord.py only wraps HTTP replies in HTTPException; a Wi-Fi
@@ -109,10 +110,13 @@ LANE_NAMES = {"big": "32 GB card (video, H3)", "small": "16 GB card (images)"}
 # while the small card's ComfyUI is down and won't start, its jobs go to the big card until this time.monotonic()
 small_down_until = 0.0
 SMALL_DOWN_SECONDS = 10 * 60
+STEAL_WAIT_SECONDS = 5.0
 # lane -> the last job that ran on that card: {"job", "kind", "model", "ended" (time.time())}. Seeded from jobs.jsonl
 # at start (restore), so the first job after a restart still logs what ran before it
 lane_last: dict[str, dict] = {}
 BOT_STARTED = time.time()
+_job_records: list[dict] | None = None
+_job_log_stat: tuple[int, int] | None = None
 
 
 def home_lane(kind, model=None):
@@ -189,13 +193,20 @@ def job_timing(job):
 
 
 def log_job(job, outcome, seconds=None, reason=None):
-    global last_image_model
+    global last_image_model, _job_log_stat
     rec = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "job": job.id, "user_id": job.user.id,
            "user": str(job.user), "channel_id": getattr(job.channel, "id", None), "kind": job.kind,
            "params": job.params, "outcome": outcome, "seconds": round(seconds, 1) if seconds else None,
            "reason": reason, "lane": job.lane, **job_timing(job)}
     with open(JOB_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    if _job_records is not None:
+        _job_records.append(rec)
+        try:
+            st = os.stat(JOB_LOG)
+            _job_log_stat = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            _job_log_stat = None
     if job.kind == "image" and outcome == "done" and job.params["model"] not in graphs.NO_AUTO_MODELS:
         last_image_model = job.params["model"]
 
@@ -225,11 +236,35 @@ def loaded_model():
 
 
 def logged_jobs():
+    global _job_records, _job_log_stat
     try:
-        with open(JOB_LOG, encoding="utf-8") as f:
-            return [json.loads(line) for line in f if line.strip()]
+        st = os.stat(JOB_LOG)
+        sig = (st.st_mtime_ns, st.st_size)
     except FileNotFoundError:
+        _job_records, _job_log_stat = [], None
         return []
+    if _job_records is not None and _job_log_stat == sig:
+        return list(_job_records)
+    with open(JOB_LOG, encoding="utf-8") as f:
+        _job_records = [json.loads(line) for line in f if line.strip()]
+    _job_log_stat = sig
+    return list(_job_records)
+
+
+def persist_uploads(job):
+    """Write any in-memory attachment bytes to pending/ and replace them with file paths so queued jobs don't hold
+    multi-MB media in RAM or write them on the event loop."""
+    if not any(not isinstance(data, str) for _, _, data in job.uploads):
+        return
+    os.makedirs(PENDING, exist_ok=True)
+    for i, (key, name, data) in enumerate(job.uploads):
+        if isinstance(data, str):
+            continue
+        path = os.path.join(PENDING, f"{job.id}-{key}-{name}")
+        if not os.path.exists(path):
+            with open(path, "wb") as f:
+                f.write(data)
+        job.uploads[i] = (key, name, path)
 
 
 def save_state():
@@ -237,25 +272,28 @@ def save_state():
     os.makedirs(PENDING, exist_ok=True)
     jobs, keep = [], set()
     for j in active() + queue:
+        persist_uploads(j)
         rec = {"id": j.id, "user_id": j.user.id, "channel_id": j.channel.id, "kind": j.kind, "params": j.params,
                "filesize_limit": j.filesize_limit, "status_id": j.status.id if j.status else None,
                "prompt_id": j.prompt_id, "client_id": j.client_id, "started": j.started, "created": j.created,
                "lane": j.lane}
-        rec["uploads"] = []
-        for key, name, data in j.uploads:
-            path = os.path.join(PENDING, f"{j.id}-{key}-{name}")
-            if not os.path.exists(path):
-                with open(path, "wb") as f:
-                    f.write(data)
-            rec["uploads"].append({"key": key, "name": name, "path": path})
-            keep.add(os.path.basename(path))
+        rec["uploads"] = [{"key": key, "name": name, "path": path} for key, name, path in j.uploads]
+        keep.update(os.path.basename(path) for _, _, path in j.uploads)
         jobs.append(rec)
     with open(STATE + ".tmp", "w", encoding="utf-8") as f:
         json.dump({"next_id": next_id, "paused": paused, "char_adapter": char_adapter, "jobs": jobs}, f,
                   ensure_ascii=False)
     os.replace(STATE + ".tmp", STATE)
+    # Leave recent files alone: submit() writes a new job's attachments off the event loop before the job is
+    # queued, so a save_state() from another job in that moment would otherwise delete them mid-write.
+    now = time.time()
     for name in set(os.listdir(PENDING)) - keep:
-        os.remove(os.path.join(PENDING, name))
+        path = os.path.join(PENDING, name)
+        try:
+            if now - os.path.getmtime(path) > PENDING_GRACE_SECONDS:
+                os.remove(path)
+        except FileNotFoundError:
+            pass
 
 
 async def restore(client):
@@ -287,8 +325,9 @@ async def restore(client):
                           "path": rec["upload"]}]
             uploads = []
             for u in saved:
-                with open(u["path"], "rb") as f:
-                    uploads.append((u["key"], u["name"], f.read()))
+                if not os.path.exists(u["path"]):
+                    raise FileNotFoundError(u["path"])
+                uploads.append((u["key"], u["name"], u["path"]))
         except (discord.HTTPException, OSError) as e:
             log.warning("dropping saved job #%s: %s", rec["id"], e)
             continue
@@ -431,6 +470,8 @@ async def submit(interaction, kind, params, uploads=(), ack=""):
               guild.filesize_limit if guild else 10 * 1024 * 1024, list(uploads),
               lane=home_lane(kind, params.get("model")))
     next_id += 1
+    if job.uploads:
+        await asyncio.to_thread(persist_uploads, job)
     await answer(interaction, f"Queued as **#{job.id}**. I'll post the result here and ping you.{ack}")
     queue.append(job)
     job.status_text = queue_text(job)
@@ -489,6 +530,8 @@ async def wait_for_gpu(job):
             t = time.monotonic()
             started = await start_comfy(lane)
             job.timing["comfy_start"] = round(time.monotonic() - t, 1)
+            if job.cancelled:
+                return False
             if started:
                 return True
             if lane == "small":
@@ -509,7 +552,10 @@ async def wait_for_gpu(job):
             return False
         await set_status(job, f"⏸️ **#{job.id}** {job.user.mention} · {safe(clip(job.params['prompt'], 120))}\n"
                               f"-# {describe(job)} · waiting: the GPU is busy with something else", force=True)
-        await asyncio.sleep(30)
+        for _ in range(30):
+            if job.cancelled:
+                return False
+            await asyncio.sleep(1)
     return False
 
 
@@ -549,9 +595,13 @@ async def run_job(job):
         job.timing["resumed"] = True  # ComfyUI's timings then only cover the part after the restart
     try:
         t = time.monotonic()
-        for key, name, data in job.uploads:
+        for key, name, payload in job.uploads:
             # job number and slot in the name: Discord files are often all called image.png, names are cut to 60
             # characters, and Again reuses the file
+            if isinstance(payload, str):
+                data = await asyncio.to_thread(lambda p=payload: open(p, "rb").read())
+            else:
+                data = payload
             stored = await comfy.upload(data, f"{job.id}-{key}-{name}")
             m = re.fullmatch(r"(ref|sound)(\d+)", key)
             if m:
@@ -688,6 +738,22 @@ def note_neighbours(job, lane):
     job.timing["other_busy"] = bool(other)
 
 
+def can_steal(job):
+    """True if an idle 32 GB card may run this queued 16 GB-card job: only short fast jobs (<= 2 edit refs) so a
+    newly-arrived video never waits behind a multi-minute hi-res edit."""
+    return (job.kind == "image" and not job.prompt_id and lane_of(job) == "small"
+            and job.params.get("quality") == "fast" and len(job.params.get("refs") or []) <= 2)
+
+
+def steal_candidate(now=None):
+    if paused or "small" not in comfies or not COMFY_CFG.get("steal_small_jobs", True):
+        return None
+    if running.get("big") or not running.get("small") or any(lane_of(j) == "big" for j in queue):
+        return None
+    now = time.time() if now is None else now
+    return next((j for j in queue if can_steal(j) and now - j.created >= STEAL_WAIT_SECONDS), None)
+
+
 def next_job(lane):
     return None if paused else next((j for j in queue if lane_of(j) == lane), None)
 
@@ -700,14 +766,31 @@ async def worker(lane):
         # Both workers wait on the same event; each checks the queue for its own card before waiting again.
         job = None
         try:
-            while next_job(lane) is None:
+            while True:
+                job = next_job(lane)
+                if job is not None:
+                    break
+                if lane == "big":
+                    cand = steal_candidate()
+                    if cand is not None and not await gpu_busy("big") and await comfies["big"].up():
+                        # re-check after the async probes in case a video arrived or the small card finished
+                        job = next_job("big") or steal_candidate()
+                        if job is not None:
+                            if lane_of(job) == "small":
+                                job.timing["stolen"] = True
+                            break
                 wake.clear()
-                # the small card's down-time ends without any event, so look again now and then
+                # wake sooner when a burst of small jobs is ageing toward STEAL_WAIT_SECONDS
+                wait_s = 60
+                if lane == "big" and not paused and "small" in comfies and running.get("small") \
+                        and COMFY_CFG.get("steal_small_jobs", True):
+                    ages = [STEAL_WAIT_SECONDS - (time.time() - j.created) for j in queue if can_steal(j)]
+                    if ages:
+                        wait_s = max(0.5, min(60.0, max(0.0, min(ages)) + 0.1))
                 try:
-                    await asyncio.wait_for(wake.wait(), 60)
+                    await asyncio.wait_for(wake.wait(), wait_s)
                 except asyncio.TimeoutError:
                     pass
-            job = next_job(lane)
             queue.remove(job)
             job.lane = lane  # the card it runs on, also when the big one stands in for the small one
             note_neighbours(job, lane)
@@ -1218,11 +1301,12 @@ async def submit_edit(interaction, prompt, pictures, quality, seed, model=None, 
         return await submit(interaction, "image", params)
     # downloading and shrinking the pictures can take longer than the 3 s Discord gives for an answer
     await interaction.response.defer(ephemeral=True, thinking=True)
+    max_px = graphs.edit_input_pixels(model, quality)
     uploads = []
     for slot, a in enumerate(pictures, 1):
         try:
             _, data = await read_attachment(a, ("image",))
-            png, size = await asyncio.to_thread(media.image, data)
+            png, size = await asyncio.to_thread(media.image, data, max_px)
         except media.MediaError as e:
             return await answer(interaction, f"Picture {slot} {e}")
         uploads.append((f"ref{len(params['refs'])}", file_name(a, ".png"), png))
@@ -1500,11 +1584,33 @@ def model_name(model, kind="image"):
     return graphs.ALL_MODELS[model][0].split(" (")[0] if model in graphs.ALL_MODELS else str(model)
 
 
+def fan_lines():
+    """Per-lane shroud fan summary from ~/fancurve/status.json, or {} when fancurve isn't installed."""
+    path = os.path.expanduser("~/fancurve/status.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if time.time() - st.get("time", 0) > 90:
+        return {"big": "⚠️ fan curve status stale", "small": "⚠️ fan curve status stale"}
+    rpm = st.get("rpm")
+    out = {}
+    for lane, key in (("big", "32GB"), ("small", "16GB")):
+        c = (st.get("cards") or {}).get(key)
+        if not c:
+            continue
+        rpms = "/".join(str(rpm[ch - 1]) for ch in c.get("channels", []) if rpm and ch <= len(rpm))
+        out[lane] = f"fans {c['duty']}%" + (f" ({rpms} rpm)" if rpms else "")
+    return out
+
+
 async def status_text():
     gpus, stats = await gpu_rows(), {}
     for lane, c in comfies.items():
         stats[lane] = await c.stats()
     records = await asyncio.to_thread(logged_jobs)
+    fans = fan_lines()
     out = ["Paused by the owner." if paused else "", ""]
     for lane in ("big", "small"):
         if lane not in comfies and lane not in gpus:
@@ -1512,7 +1618,10 @@ async def status_text():
         name = LANE_NAMES[lane] if lane in comfies else "16 GB card (not used: no small_url)"
         lines = [f"**{name}**"]
         if lane in gpus:
-            lines.append(gpu_line(gpus[lane]))
+            gl = gpu_line(gpus[lane])
+            if lane in fans:
+                gl += f" · {fans[lane]}"
+            lines.append(gl)
         if lane in comfies:
             st = stats.get(lane)
             comfy = f"ComfyUI {st['system'].get('comfyui_version', '')} up".replace("  ", " ") if st \

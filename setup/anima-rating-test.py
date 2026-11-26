@@ -35,7 +35,7 @@ def weighted(g, w=1.5):
 
 def cfg_neg(g, cfg=1.5, neg=NEG):
     g["sampler"]["inputs"]["cfg"] = cfg
-    g["neg"]["inputs"]["text"] = neg
+    g["neg"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": neg}}
     return g
 
 

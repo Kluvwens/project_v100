@@ -124,6 +124,19 @@ def quality_text(p):
     if ALL_MODELS.get(p.get("model"), (None, None))[1] == "h3image":
         return f"{H3IMAGE_MP.get(p['quality'], 2)} MP"
     return p["quality"]
+
+
+def edit_input_pixels(model, quality):
+    """Max pixel area kept when shrinking /edit attachments before upload (1 MP used to crush hi-res and H3 sources)."""
+    _, family, _ = ALL_MODELS[model]
+    hires = quality in ("hires", *OWNER_QUALITIES)
+    if family == "h3image":
+        return min(H3IMAGE_MP.get(quality, 2), 8) * 1024 * 1024
+    if family == "h3img":
+        return mw.H3IMG_HIRES_PIXELS if hires else mw.H3IMG_PIXELS
+    if family == "qwen21" and hires:
+        return 1536 * 1536
+    return 1024 * 1024
 H3IMG_RESHAPE = {  # added to an H3 edit made wider (True) or taller (False) than its first picture
     True: " Show more of the scene to the left and right, keep everything at the same size, don't crop it.",
     False: " Show more of the scene above and below, keep everything at the same size, don't crop it."}
@@ -328,6 +341,10 @@ def image(p, anima_prefix=""):
         if hires and family == "qwen21":  # Qwen 2.1 renders 2K natively, so hi-res is just a bigger canvas
             w, h = round(w * 1.5 / 16) * 16, round(h * 1.5 / 16) * 16
         g["latent"]["inputs"].update(width=w, height=h)
+    if "sampler" in g and g["sampler"].get("inputs", {}).get("cfg") == 1.0 \
+            and g.get("neg", {}).get("class_type") == "CLIPTextEncode":
+        # CFG 1 ignores negative: skip running the text encoder (e.g. 9B MOSS / 4B Krea) a second time after switches
+        g["neg"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["pos", 0]}}
     for n in g.values():
         for key in ("seed", "noise_seed"):
             if key in n["inputs"]:

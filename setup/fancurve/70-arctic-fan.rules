@@ -1,0 +1,2 @@
+# ARCTIC Fan Controller: let plugdev (alara) drive it, stable name /dev/arctic-fan
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3904", ATTRS{idProduct}=="f001", MODE="0660", GROUP="plugdev", SYMLINK+="arctic-fan"

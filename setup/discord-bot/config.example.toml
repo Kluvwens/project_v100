@@ -42,3 +42,5 @@ gpu_busy_urls = ["http://127.0.0.1:8080/health"]  # if one answers (the LLM is u
 small_url = "http://127.0.0.1:8189"
 small_start_script = "~/start-comfy16.sh"
 small_gpu_busy_urls = []
+# When the 16 GB card is busy and a fast image waits >= 5 s, let an already-running idle 32 GB ComfyUI run it
+steal_small_jobs = true

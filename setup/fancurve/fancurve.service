@@ -1,0 +1,17 @@
+[Unit]
+Description=V100 shroud fan curve (ARCTIC fan controller)
+After=nvidia-persistenced.service nvidia-power-limit.service
+RequiresMountsFor=/home/alara
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=alara
+ExecStart=/usr/bin/python3 -u /home/alara/fancurve/fancurve.py
+Restart=always
+RestartSec=3
+WatchdogSec=30
+
+[Install]
+WantedBy=multi-user.target

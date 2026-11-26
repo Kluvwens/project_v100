@@ -430,6 +430,54 @@ async def main():
     bot.comfies.clear()
     bot.comfies.update(real_comfies)
 
+    # 14. /edit resolution budgets, CFG=1 ConditioningZeroOut, pending/ path-backed uploads, and 32 GB work-stealing
+    ok("edit_input_pixels keeps full detail for hi-res and H3 / H3-Image edits",
+       G.edit_input_pixels("qwen21base", "fast") == 1024 * 1024
+       and G.edit_input_pixels("qwen21base", "hires") == 1536 * 1536
+       and G.edit_input_pixels("h3", "fast") == 2 * 1024 * 1024
+       and G.edit_input_pixels("h3", "hires") == 3 * 1024 * 1024
+       and G.edit_input_pixels("h3image", "hires") == 4 * 1024 * 1024
+       and G.edit_input_pixels("h3image", "16mp") == 8 * 1024 * 1024)
+    g_fast, _ = G.image({"model": "moss", "prompt": "hi", "shape": "square", "quality": "fast", "negative": "",
+                         "seed": 1})
+    g_full, _ = G.image({"model": "animaika", "prompt": "1girl", "shape": "square", "quality": "full",
+                         "negative": "blurry", "rating": "safe", "seed": 1})
+    ok("CFG=1 graphs skip negative CLIPTextEncode via ConditioningZeroOut; CFG>1 keeps CLIPTextEncode",
+       g_fast["neg"]["class_type"] == "ConditioningZeroOut" and g_full["neg"]["class_type"] == "CLIPTextEncode")
+    up_job = make_job(50)
+    up_job.uploads = [("character", "oc.png", b"pngbytes")]
+    bot.persist_uploads(up_job)
+    ok("persist_uploads writes bytes to pending/ and replaces in-RAM bytes with a file path",
+       isinstance(up_job.uploads[0][2], str) and os.path.exists(up_job.uploads[0][2]))
+    fresh_path = up_job.uploads[0][2]
+    bot.save_state()  # up_job isn't queued yet (submit() still writing it): a fresh file must survive
+    ok("save_state keeps a just-written pending file of a job that isn't queued yet", os.path.exists(fresh_path))
+    old = bot.time.time() - bot.PENDING_GRACE_SECONDS - 60
+    os.utime(fresh_path, (old, old))
+    bot.save_state()
+    ok("save_state removes an unclaimed pending file once it is older than the grace time",
+       not os.path.exists(fresh_path))
+
+    bot.queue.clear()
+    bot.running.clear()
+    busy_small = make_job(51)
+    waiting_fast = make_job(52)
+    waiting_fast.lane = "small"
+    waiting_fast.created = bot.time.time() - 10
+    waiting_hires = make_job(53, quality="hires")
+    waiting_hires.lane = "small"
+    waiting_hires.created = bot.time.time() - 10
+    bot.comfies.clear()
+    bot.comfies.update(big=FakeComfy(), small=FakeComfy())
+    bot.queue.extend([waiting_hires, waiting_fast])
+    ok("idle small card -> big card does not steal", bot.steal_candidate() is None)
+    bot.running["small"] = busy_small
+    ok("busy small card -> big card steals aged fast job, skipping hi-res", bot.steal_candidate() is waiting_fast)
+    bot.running.clear()
+    bot.queue.clear()
+    bot.comfies.clear()
+    bot.comfies.update(real_comfies)
+
     print(f"\nall {len(passed)} checks passed")
 
 

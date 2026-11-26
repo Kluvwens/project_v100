@@ -96,9 +96,10 @@ async def main():
                  "quality": os.environ.get("QUALITY", "fast"),
                  "shape": os.environ.get("SHAPE"), "negative": "", "seed": int(os.environ.get("SEED", 42)), "refs": [],
                  "lora": os.environ.get("LORA")}
+            max_px = graphs.edit_input_pixels(p["model"], p["quality"])
             for i, path in enumerate(sys.argv[3:]):
                 with open(path, "rb") as f:
-                    png, size = media.image(f.read())
+                    png, size = media.image(f.read(), max_px)
                 p["refs"].append({"kind": "image", "file": await c.upload(png, f"test-edit-{i}.png"),
                                   "size": list(size)})
             graph, note = graphs.image(p)

@@ -25,9 +25,13 @@ import threading
 import time
 import urllib.request
 
-import torch
+GPU_UUIDS = {
+    "32": "GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3",
+    "16": "GPU-17b166e3-ccc3-8371-2f2b-2e9185a98bee",
+}
 
 ap = argparse.ArgumentParser()
+ap.add_argument("--gpu", default="32", help="32 (default, H3 card), 16, a GPU-... UUID, or an NVML index")
 ap.add_argument("--limits", default="220,250,160,200,140,180,220", help="watts, in run order")
 ap.add_argument("--secs", type=float, default=20, help="measured seconds per workload per limit")
 ap.add_argument("--only", default="attn,gemm,mem")
@@ -42,11 +46,52 @@ outdir = os.path.join(home, "plbench")
 os.makedirs(outdir, exist_ok=True)
 stamp = time.strftime("%Y%m%d-%H%M%S")
 
-# ---- NVML through ctypes (pynvml isn't in the venv) ----
+# ---- NVML through ctypes (before importing torch so CUDA_VISIBLE_DEVICES locks both to the same physical card) ----
 nv = C.CDLL("libnvidia-ml.so.1")
 nv.nvmlInit_v2()
-dev = C.c_void_p()
-nv.nvmlDeviceGetHandleByIndex_v2(0, C.byref(dev))
+
+
+class _MemInfo(C.Structure):
+    _fields_ = [("total", C.c_ulonglong), ("free", C.c_ulonglong), ("used", C.c_ulonglong)]
+
+
+def _pick_gpu(spec):
+    h = C.c_void_p()
+    target = GPU_UUIDS.get(spec, spec)
+    if target.startswith("GPU-") and nv.nvmlDeviceGetHandleByUUID(target.encode(), C.byref(h)) == 0:
+        return h
+    if spec.isdigit() and spec not in GPU_UUIDS:
+        if nv.nvmlDeviceGetHandleByIndex_v2(int(spec), C.byref(h)) == 0:
+            return h
+        raise SystemExit(f"NVML GPU index {spec} not found")
+    if spec not in GPU_UUIDS:
+        raise SystemExit(f"GPU {spec!r} not found")
+    # Fallback if UUIDs changed: pick largest VRAM for "32", smallest for "16"
+    cnt = C.c_uint()
+    nv.nvmlDeviceGetCount_v2(C.byref(cnt))
+    cards = []
+    for idx in range(cnt.value):
+        hi = C.c_void_p()
+        mi = _MemInfo()
+        if nv.nvmlDeviceGetHandleByIndex_v2(idx, C.byref(hi)) == 0 and nv.nvmlDeviceGetMemoryInfo(hi, C.byref(mi)) == 0:
+            cards.append((mi.total, hi))
+    if not cards:
+        raise SystemExit("no NVIDIA GPUs found")
+    cards.sort(key=lambda x: x[0])
+    return cards[-1][1] if spec == "32" else cards[0][1]
+
+
+dev = _pick_gpu(args.gpu)
+_uuid_buf, _name_buf, _mem_info = C.create_string_buffer(96), C.create_string_buffer(96), _MemInfo()
+nv.nvmlDeviceGetUUID(dev, _uuid_buf, 96)
+nv.nvmlDeviceGetName(dev, _name_buf, 96)
+nv.nvmlDeviceGetMemoryInfo(dev, C.byref(_mem_info))
+GPU_UUID = _uuid_buf.value.decode()
+GPU_DESC = f"{_name_buf.value.decode()} ({_mem_info.total / 2**30:.0f} GiB, {GPU_UUID})"
+os.environ["CUDA_VISIBLE_DEVICES"] = GPU_UUID
+print(f"benchmarking {GPU_DESC}", flush=True)
+
+import torch  # noqa: E402
 
 
 def _u(fn, *a):
@@ -104,22 +149,30 @@ def sampler():
         time.sleep(0.1)
 
 
-# ---- safety: nothing else may use the GPU ----
+# ---- safety: nothing else may use either GPU ----
+COMFY_PORTS = (8188, 8189)
+
+
 def comfy_busy():
-    try:
-        q = json.load(urllib.request.urlopen("http://127.0.0.1:8188/queue", timeout=3))
-        return bool(q["queue_running"] or q["queue_pending"])
-    except Exception:
-        return False  # ComfyUI not running
+    for port in COMFY_PORTS:
+        try:
+            q = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/queue", timeout=3))
+            if q["queue_running"] or q["queue_pending"]:
+                return True
+        except Exception:
+            pass  # ComfyUI on this port not running
+    return False
 
 
 def comfy_free():
-    try:
-        req = urllib.request.Request("http://127.0.0.1:8188/free", data=b'{"unload_models":true,"free_memory":true}',
-                                     headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=10)
-    except Exception:
-        pass
+    for port in COMFY_PORTS:
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/free",
+                                         data=b'{"unload_models":true,"free_memory":true}',
+                                         headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10)
+        except Exception:
+            pass
 
 
 if comfy_busy():
@@ -149,7 +202,8 @@ def make(name):
             raise SystemExit("h3attn build not found; drop attn with --only gemm,mem")
         S, H, D = 15300, 56, 128
         q, k, v = (torch.randn(1, S, H, D, device="cuda", dtype=torch.float16) for _ in range(3))
-        return (lambda: fa.forward(q, k, v, D ** -0.5)), 4 * S * S * D * H / 1e12, 1, "TFLOPS"
+        # query_tile=128 matches v100_fp16's production call
+        return (lambda: fa.forward(q, k, v, D ** -0.5, 0, 128)), 4 * S * S * D * H / 1e12, 1, "TFLOPS"
     if name == "gemm":
         n = 8192
         a, b = (torch.randn(n, n, device="cuda", dtype=torch.float16) for _ in range(2))
@@ -216,7 +270,7 @@ finally:
     print(f"limit restored to {limit_w():.0f} W")
 
     # ---- report ----
-    lines = [f"power-limit sweep {stamp}, {args.secs:.0f} s per point, order {LIMITS}, "
+    lines = [f"power-limit sweep {stamp} on {GPU_DESC}, {args.secs:.0f} s per point, order {LIMITS}, "
              f"total {time.time() - t_start:.0f} s, restored {orig:.0f} W", ""]
     for w in WORK:
         rows = [r for r in results if r[2] == w]

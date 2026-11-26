@@ -57,6 +57,10 @@ _adapters: dict[str, "_Adapter"] = {}
 def _drop_reference_caches() -> None:
     for ad in _adapters.values():
         ad.cache.clear()
+        for streams in ad.lora.values():
+            for w in streams.values():
+                if w[0].is_cuda:
+                    w[0], w[1] = w[0].cpu(), w[1].cpu()
 
 
 def _hook_memory_release() -> None:
