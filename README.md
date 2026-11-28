@@ -9,11 +9,11 @@
   - **Tesla V100 PCIe 32 GB** (`sm_70`, GPU 1, UUID `GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3`): video + H3 models, and LLM when ComfyUI on :8188 is stopped
   - **Tesla V100 PCIe 16 GB** (`sm_70`, GPU 0, UUID `GPU-17b166e3-ccc3-8371-2f2b-2e9185a98bee`, added 2026-11-24): all other image models
   - Shroud fans on an **ARCTIC USB fan controller**, driven per card from `max(GPU, HBM)` by `fancurve.service` (`setup/fancurve/`, since 2026-11-25)
-  - ASRock X99 Extreme4, **64 GB RAM** (upgraded 2026-11-24)
+  - **Intel Xeon E5-2680 v4** (14 cores / 28 threads, 40 PCIe 3.0 lanes — both V100s run at full PCIe Gen3 x16), ASRock X99 Extreme4, **64 GB RAM** (upgraded 2026-11-24)
 - **OS and drivers:** Ubuntu Server 24.04.5. NVIDIA 580-server driver, the last branch that supports Volta. CUDA 12.9 toolkit at `/usr/local/cuda`.
 - **Hard limits for these cards:** no CUDA 13, no `-open` driver, no cu128+ PyTorch (all dropped `sm_70`). PyTorch must come from the **cu126** index (2.14.1).
-- **Disks and swap:** boot SATA SSD (`/`), NVMe at `/home` (models, ComfyUI, bot since 2026-11-10), 1 TB WD HDD at `/mnt/hdd` (`~/ComfyUI/output`, `~/ComfyUI/input`, and test folders symlinked there since 2026-11-11; mounted `nofail`), `/swap.img` at 48 GB (unused under normal load with 64 GB RAM).
-- **Other software:** Docker with the NVIDIA toolkit, installed. Ollama was removed 2026-11-09 (unused; the LLM runs on the llama.cpp fork below).
+- **Disks and swap:** boot SATA SSD (`/` and `/srv/comfyui-input`, symlinked from `~/ComfyUI/input` since 2026-11-25 to avoid HDD spin-up on uploads), NVMe at `/home` (models, ComfyUI, bot since 2026-11-10), 1 TB WD HDD at `/mnt/hdd` (`~/ComfyUI/output` and old test folders symlinked there since 2026-11-11; mounted `nofail`), `/swap.img` at 48 GB (unused under normal load with 64 GB RAM).
+- **Other software:** Ollama was removed 2026-11-09 (unused; the LLM runs on the llama.cpp fork below); unused Docker/containerd can be disabled with `setup/host-polish.sh`.
 - **Upgrades:** automatic upgrades are off since 2026-11-09 (`/etc/apt/apt.conf.d/99-v100-no-auto-upgrades`); upgrade by hand and reboot (see `COMMANDS.md`). pip in the ComfyUI venv is pinned to the cu126 torch builds (`setup/v100-constraints.txt`).
 
 ## ComfyUI
@@ -159,7 +159,7 @@ To recheck correctness and speed against SDPA:
 - **Start:** `bash ~/start-llm.sh [model.gguf]` runs it in tmux session `llm` on :8080 (LAN-visible).
   - It uses the fork's tested V100 32 GB preset: 131k context, batch/ubatch 4096, flash-attn, q8_0 KV cache.
   - Log: `~/llm/server.log`.
-- **API:** OpenAI-compatible at `http://192.168.0.81:8080/v1`, with model name `qwen`.
+- **API:** OpenAI-compatible at `http://v100.local:8080/v1`, with model name `qwen`.
 
 **Measured with `setup/llm-test.py`:**
 
@@ -231,6 +231,8 @@ To recheck correctness and speed against SDPA:
 | `get-h3.sh`, `verify-h3.sh`, `dump-template.py` | H3 model download, verification, template dump |
 | `v100-setup.sh`, `wifi-setup.sh`, `gpu-check.py` | initial server setup |
 | `headless.sh` | run once with sudo: Wi-Fi power saving off, 200 W GPU limit with persistence mode, avahi (`v100.local`) |
+| `host-polish.sh` | run once with sudo: disable unused Docker/containerd, sudoers rule for clean `v100-bot` restarts, fallback DNS (`1.1.1.1`, `9.9.9.9`) |
+| `input-to-ssd.sh` | moved `~/ComfyUI/input` from `/mnt/hdd` to `/srv/comfyui-input` (boot SSD) so uploads don't wait for HDD spin-up |
 | `templog.sh`, `templog-report.py [days]` | temperature/power/Wi-Fi log every 15 s from cron (`* * * * * bash $HOME/templog.sh`), daily summary |
 
 ## Open items

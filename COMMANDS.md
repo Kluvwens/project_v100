@@ -166,8 +166,7 @@ What to watch for: GPU over 80C when busy, or any "throttled" minutes. The V100 
 | GPU now | `ssh alara@v100.local "nvidia-smi"` |
 | GPU every 2 s | `ssh -t alara@v100.local "watch -n 2 nvidia-smi"` |
 | Disk space (boot SSD, NVMe = /home, WD HDD) | `ssh alara@v100.local "df -h / /home /mnt/hdd"` |
-| Bot outputs size | `ssh alara@v100.local "du -sh ~/ComfyUI/output/discord"` |
+| Bot outputs size (32 GB + 16 GB) | `ssh alara@v100.local "du -sh ~/ComfyUI/output/discord ~/ComfyUI/output/card16/discord"` |
 | Move new test folders to the HDD (edit the list in the script first) | `ssh alara@v100.local "bash ~/move-to-hdd.sh"` |
-| Free the boot SSD's old home copy (221 GB, left by the 2026-11-10 NVMe move) | `ssh -t alara@v100.local "sudo rm -rf /home.ssd-old"` |
 
-**Where things live (since 2026-11-11):** models, tools and the bot on the NVMe (`/home`); outputs and test pictures on the WD 1 TB HDD (`/mnt/hdd`): `~/ComfyUI/output` → `/mnt/hdd/comfyui-output`, `~/ComfyUI/input` → `/mnt/hdd/comfyui-input`, and the old test/result folders (`~/h3img`, `~/matrix-out`, `~/qi21-*`, the comparison pages…) → `/mnt/hdd/tests/`, each with a symlink at its old path (`setup/move-to-hdd.sh`). The HDD is mounted `nofail`: if it ever doesn't mount, ComfyUI can't save and bot jobs fail, so check `df -h /mnt/hdd` first.
+**Where things live (since 2026-11-11):** models, tools and the bot on the NVMe (`/home`); ComfyUI's input folder (bot uploads, test pictures) on the boot SSD since 2026-11-25: `~/ComfyUI/input` → `/srv/comfyui-input` (`setup/input-to-ssd.sh`; the HDD's spin-up delayed the first upload after idle); outputs and old tests on the WD 1 TB HDD (`/mnt/hdd`): `~/ComfyUI/output` → `/mnt/hdd/comfyui-output`, and the old test/result folders (`~/h3img`, `~/matrix-out`, `~/qi21-*`, the comparison pages…) → `/mnt/hdd/tests/`, each with a symlink at its old path (`setup/move-to-hdd.sh`). The HDD is mounted `nofail`: if it ever doesn't mount, ComfyUI can't save and bot jobs fail, so check `df -h /mnt/hdd` first.

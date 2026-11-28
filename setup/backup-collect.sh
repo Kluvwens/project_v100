@@ -31,6 +31,7 @@ find ~/models -type f -size +1M -printf '%P\t%s\t%TY-%Tm-%Td\n' 2>/dev/null | so
 crontab -l > "$T/system/crontab.txt" 2>/dev/null || true
 cp /etc/systemd/system/{v100-bot,wifi-watchdog,wifi-powersave-off,nvidia-power-limit,fancurve}.service "$T/system/" 2>/dev/null || true
 cp /etc/udev/rules.d/70-arctic-fan.rules "$T/system/" 2>/dev/null || true
+cp /etc/systemd/resolved.conf.d/99-v100-dns.conf "$T/system/" 2>/dev/null || true
 cp /usr/local/sbin/wifi-watchdog.sh "$T/system/" 2>/dev/null || true
 cp ~/ComfyUI/venv/pip.conf ~/ComfyUI/venv/v100-constraints.txt "$T/system/" 2>/dev/null || true
 

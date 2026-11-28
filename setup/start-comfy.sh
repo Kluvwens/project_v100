@@ -15,6 +15,11 @@ if [[ -L ~/ComfyUI/output && $(readlink ~/ComfyUI/output) == /mnt/hdd/* ]] && ! 
     echo "ComfyUI ($CARD): /mnt/hdd is not mounted (~/ComfyUI/output points there)"
     exit 1
 fi
+# input/ lives on the boot SSD since 2026-11-25 (setup/input-to-ssd.sh); a dangling link would break every upload
+if [[ -L ~/ComfyUI/input && ! -d ~/ComfyUI/input/ ]]; then
+    echo "ComfyUI ($CARD): ~/ComfyUI/input points to $(readlink ~/ComfyUI/input), which doesn't exist"
+    exit 1
+fi
 if [[ ${CARD:-32} == 16 ]]; then
     GPU=${GPU:-GPU-17b166e3-ccc3-8371-2f2b-2e9185a98bee}
     PORT=${PORT:-8189}

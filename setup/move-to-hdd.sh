@@ -23,7 +23,8 @@ move() {  # move <path> <target on the HDD>
 }
 
 move ~/ComfyUI/output $HDD/comfyui-output
-move ~/ComfyUI/input $HDD/comfyui-input
+# ~/ComfyUI/input was moved here too on 2026-11-11, then to the boot SSD on 2026-11-25 (input-to-ssd.sh: the HDD's
+# spin-up delayed the first upload after idle). Don't move it back.
 move ~/discord-bot/test-out $HDD/tests/bot-test-out
 for d in baseline-post045 baseline-pre045 baseline-pre045b fizgig-look fizgig-page h3image-page h3img h3img-pad \
          h3-labeled h3sheets h3sheets2 h3sheets3 h3sheets4 h3sheets5 h3sheets6 krea-hr-kroma krea-hr-wulver kroma-hr \

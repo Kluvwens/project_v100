@@ -1530,7 +1530,8 @@ def host_lines():
     except (OSError, KeyError, ValueError):
         pass
     disks = []
-    for label, path in (("models", HERE), ("outputs", os.path.expanduser("~/ComfyUI/output"))):
+    for label, path in (("models", HERE), ("input", os.path.expanduser("~/ComfyUI/input")),
+                        ("outputs", os.path.expanduser("~/ComfyUI/output"))):
         try:
             disks.append(f"{label} {shutil.disk_usage(os.path.realpath(path)).free / 1e9:.0f} GB free")
         except OSError:
