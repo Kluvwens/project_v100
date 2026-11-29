@@ -182,6 +182,30 @@ def anima(turbo=False, hires=False):
                        hires=(18, 0.35) if hires else None)
 
 
+def anima_snapref(mode="style", adapter="snapref_v2s_pre1.safetensors", ref="v100_ref_fox.png", turbo=False):
+    """Anima + SnapRef v2s sidebar workflow: mode 'style' copies only art style (write character + scene in prompt);
+    mode 'char' copies only character (write scene + style tags in prompt); 'cs' copies both."""
+    prompt = ("masterpiece, best quality, score_7, safe, 1girl, solo, silver hair, red eyes, school uniform, "
+              "sitting by a classroom window, golden sunset, holding a book, gentle smile"
+              if mode == "style" else
+              "masterpiece, best quality, score_7, safe, 1girl, solo, sitting in a cafe, holding cup, smile, "
+              "watercolor painting, soft brushwork" if mode == "char" else ANIMA_PROMPT)
+    g = anima(turbo=turbo)
+    g["pos"]["inputs"]["text"] = prompt
+    g["latent"]["inputs"].update(width=832, height=1216)
+    g["refimg"] = {"class_type": "LoadImage", "inputs": {"image": ref},
+                   "title": "Style reference" if mode == "style" else "Character reference"}
+    g["snapref"] = {"class_type": "SnapRef", "inputs": {
+        "model": g["sampler"]["inputs"]["model"], "clip": ["clip", 0], "vae": ["vae", 0],
+        "image": ["refimg", 0], "adapter": adapter, "mode": mode, "ref_in_uncond": False,
+        "ref_megapixels": 1.0, "strength": 0.0, "ref_caption": "", "ref_guidance_on": False,
+        "ref_guidance": 4.5, "correction": "apg", "ref_end": 1.0},
+        "title": f"SnapRef ({mode})"}
+    g["sampler"]["inputs"]["model"] = ["snapref", 0]
+    g["save"]["inputs"]["filename_prefix"] = f"v100_snapref_{mode}"
+    return g
+
+
 def h3():
     """Base H3 text/frames-to-video graph without a LoRA (20 steps res_multistep, the official base-template
     sampling). The sidebar workflows are pika() and h3_r2v() built on it."""
@@ -360,10 +384,15 @@ H3IMAGE_T2I_PROMPT = ("A cozy bookshop on a rainy evening, warm lamplight spilli
                       "letters. A tabby cat sleeps on a stack of books in the window.")
 
 
-def h3image(edit=0, prompt=None, width=1440, height=1440, ref_mp=2.0):
+H3IMAGE_SIGMA_SHIFT = 1.75
+
+
+def h3image(edit=0, prompt=None, width=1440, height=1440, ref_mp=2.0, sigma_shift=H3IMAGE_SIGMA_SHIFT):
     """MiniMax-H3-Image: text to image (edit=0) or an edit of edit=N pictures (img1..imgN = <Picture 1>..). The
     official templates' sampling: euler/simple 6 steps (the model maps them onto its PDD sigma grid), CFG 1, no
-    negative. width/height: the canvas (h3img_size() of the shape, or of <Picture 1> for edits). As in the official
+    negative. For pure T2I (edit=0), H3ImageSigmaFix (Alex240z/H3-ImageSigmaFix, shift=1.75, lock_pdd_heads=True) is
+    applied by default since 2026-11-29 to remove late-step high-frequency crustiness (pass sigma_shift=None for stock).
+    width/height: the canvas (h3img_size() of the shape, or of <Picture 1> for edits). As in the official
     edit template, <Picture 1> is first scaled to ref_mp megapixels (lanczos, 32 px grid; the model "doesn't work well
     in low resolution": 1 MP sources gave weak edits). No prompt enhancer (the edit template's Qwen3.5-9B one)."""
     g = {
@@ -388,6 +417,12 @@ def h3image(edit=0, prompt=None, width=1440, height=1440, ref_mp=2.0):
         "save": {"class_type": "SaveImage", "inputs": {"images": ["decode", 0],
                                                         "filename_prefix": "v100_h3image_edit" if edit else "v100_h3image"}},
     }
+    if not edit and sigma_shift is not None:
+        g["sigmafix"] = {"class_type": "H3ImageSigmaFix", "inputs": {
+            "model": ["unet", 0], "shift": float(sigma_shift), "lock_pdd_heads": True},
+            "title": "H3-Image Sigma Fix (T2I de-crusting, shift 1.75)"}
+        g["sched"]["inputs"]["model"] = ["sigmafix", 0]
+        g["guider"]["inputs"]["model"] = ["sigmafix", 0]
     for i in range(1, edit + 1):
         g[f"img{i}"] = {"class_type": "LoadImage", "inputs": {"image": "v100_ref_bookshop.png"},
                         "title": f"<Picture {i}>"}
@@ -566,6 +601,8 @@ WORKFLOWS = {
     "Anima - 30 steps + hires 1.5x": anima(hires=True),
     "Anima - turbo 0.6 14 steps": anima(turbo=True),
     "Anima - turbo 0.6 14 steps + hires 1.5x": anima(turbo=True, hires=True),
+    "Anima - SnapRef v2s style (30 steps)": anima_snapref("style"),
+    "Anima - SnapRef v2s character only (30 steps)": anima_snapref("char", ref="v100_ref_oc.png"),
     "Qwen 2.1 redqw21 - turbo 8 steps": qwen21(fast="turbo"),
     "Qwen 2.1 redqw21 - 25 steps": qwen21(turbo=False),
     "Qwen 2.1 redqw21 - edit 2 images turbo 8 steps": qwen21(
@@ -588,6 +625,7 @@ WORKFLOWS = {
     "H3 image edit - Pika + chroma": h3img(chroma=1.0),
     "H3-Image (official) - text to image 2 MP": h3image(),
     "H3-Image (official) - edit 2 MP": h3image(edit=1),
+    "archive/H3-Image (official) - text to image 2 MP (stock, no sigma fix)": h3image(sigma_shift=None),
 }
 
 def run(name, seed):
@@ -634,6 +672,7 @@ if __name__ == "__main__":
         ui = to_ui(api, info)  # before opening: a conversion error mustn't leave an empty file
         for d in out_dirs:
             path = os.path.join(d, name + ".json")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as f:
                 json.dump(ui, f, indent=1)
             print("wrote", path)

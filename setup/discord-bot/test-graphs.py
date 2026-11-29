@@ -5,7 +5,8 @@
 #   [REF_PIXELS=n SEED=n TAG=x] venv/bin/python test-graphs.py ref FILE...  one 5 s Pika reference clip (pictures, videos, sounds
 #                                               by extension, shrunk with media.py like the bot does)
 #   (imagine and edit also take LORA=a graphs.IMAGE_LORAS key, e.g. LORA=furry)
-#   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref|snapref2|refadapter)
+#   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref|snapref2|snapref2s|refadapter,
+#    CHAR_MODE=cs|char; or STYLE=picture.png for SnapRef v2s style mode)
 #   [QUALITY=fast|full|hires SEED=n NEGATIVE=…] venv/bin/python test-graphs.py imagine MODEL "PROMPT" [shape]   one /imagine
 #   [QUALITY=fast|full|hires|8mp|16mp MODEL=h3|h3full|h3chroma|h3image|qwen21base|qwen21 SHAPE=wide…] venv/bin/python test-graphs.py edit "PROMPT" PICTURE [PICTURE2…]
 #                                               one /edit
@@ -85,12 +86,17 @@ async def main():
                 with open(os.environ["CHARACTER"], "rb") as f:
                     png, _ = media.image(f.read())
                 p["character"] = await c.upload(png, "test-character.png")
-                p["char_adapter"] = os.environ.get("CHAR_ADAPTER")  # snapref (default), snapref2 (v2a) or refadapter
+                p["char_adapter"] = os.environ.get("CHAR_ADAPTER")  # snapref (default), snapref2 (v2a), snapref2s, refadapter
+                p["char_mode"] = os.environ.get("CHAR_MODE", "cs")  # cs or char
+            if os.environ.get("STYLE"):  # a style picture for SnapRef v2s (Anima models)
+                with open(os.environ["STYLE"], "rb") as f:
+                    png, _ = media.image(f.read())
+                p["style"] = await c.upload(png, "test-style.png")
             graph, note = graphs.image(p, "masterpiece, best quality, score_8, ")
             if note:
                 print("note:", note, flush=True)
-            await run(c, f"imagine-{p['model']}-{p['quality']}-{p['shape']}{'-char' if p.get('character') else ''}",
-                      graph, 900)
+            tag = "-char" if p.get("character") else "-style" if p.get("style") else ""
+            await run(c, f"imagine-{p['model']}-{p['quality']}-{p['shape']}{tag}", graph, 900)
         elif sys.argv[1:2] == ["edit"]:
             p = {"prompt": sys.argv[2], "model": os.environ.get("MODEL", graphs.EDIT_MODEL),
                  "quality": os.environ.get("QUALITY", "fast"),

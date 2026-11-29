@@ -166,9 +166,17 @@ def describe(job):
         rating = f" · {p['rating']}" if family == "anima" and p.get("rating") else ""
         char = " · with character picture" if family == "anima" and (
             p.get("character") or any(k == "character" for k, _, _ in job.uploads)) else ""
-        if char and p.get("char_adapter") == "snapref2":
-            char += " (strict)"
-        return f"{label}{lora} · {graphs.quality_text(p)} · {p['shape']}{rating}{char} · seed {p['seed']}"
+        if char:
+            tags = []
+            if p.get("char_adapter") in ("snapref2", "snapref2s"):
+                tags.append("strict")
+            if p.get("char_mode") == "char":
+                tags.append("char only")
+            if tags:
+                char += f" ({', '.join(tags)})"
+        style = " · with style picture" if family == "anima" and not char and (
+            p.get("style") or any(k == "style" for k, _, _ in job.uploads)) else ""
+        return f"{label}{lora} · {graphs.quality_text(p)} · {p['shape']}{rating}{char}{style} · seed {p['seed']}"
     has = {k for k, _, _ in job.uploads} | {k for k in ("first_frame", "last_frame") if p.get(k)}
     frames = " and ".join(n for k, n in (("first_frame", "start"), ("last_frame", "end")) if k in has)
     extra = f" · from {frames} image" if frames else ""
@@ -1030,11 +1038,14 @@ IMAGE_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs
 EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.EDIT_LORAS.items()]
 
 
-@bot.tree.command(description="Make an image. Optional: model, shape, quality, negative, rating, character, lora, seed")
+@bot.tree.command(description="Make an image. Optional: model, shape, quality, negative, rating, character, style, lora, seed")
 @app_commands.describe(prompt="What to draw. Anima models like danbooru tags; Krea 2 and MOSS like plain sentences.",
                        character="Anima only: a character to draw (looks + outfit). Prompt = just the scene. Fast "
                                  "~10 s",
-                       character_fit="With a character picture: scene (default) or strict (keeps the outfit exactly)",
+                       character_fit="With character: scene/strict (char+style) or character-only (prompt/model sets "
+                                     "art style)",
+                       style="Anima only: copy only this picture's art style. Write character + scene in prompt. "
+                             "Fast ~9 s",
                        model="Empty = the loaded one (no wait). Anima: anime/furry. Krea 2, Qwen 2.1: realistic. "
                              "MOSS: text",
                        shape="Image shape (default square)",
@@ -1051,8 +1062,11 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
                   model: str | None = None, shape: str = "square", quality: str = "fast",
                   negative: app_commands.Range[str, 0, 500] = "", rating: str | None = None,
                   character: discord.Attachment | None = None, character_fit: str | None = None,
-                  lora: str | None = None,
+                  style: discord.Attachment | None = None, lora: str | None = None,
                   seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+    if character and style:
+        return await answer(interaction, "SnapRef can't combine a `character` picture and a `style` picture in the "
+                                         "same image yet — pick one or the other.")
     # model is optional and defaults to whatever is loaded, so people who don't care don't trigger a reload
     # (switching models costs 15-35 s of disk reads, and 45% of jobs used to switch)
     ack = ""
@@ -1074,18 +1088,18 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
         loaded = model in models  # a DM-only model loaded by a DM job isn't offered in the server
         if not loaded:
             model = DEFAULTS.get("model", "animaika")
-        if character and not is_anima(model):
-            # a character picture needs an Anima model: the default one if it is Anima, else animaika
+        if (character or style) and not is_anima(model):
+            # a character or style picture needs an Anima model: the default one if it is Anima, else animaika
             default = DEFAULTS.get("model", "animaika")
             model, loaded = (default if is_anima(default) else "animaika"), False
         # Discord hides optional options under "+N optional", so say what there is
         which = ", the one that's loaded" if loaded else ""
-        if character and not loaded and is_anima(model):
-            which = " (a character picture needs an Anima model)"
+        if (character or style) and not loaded and is_anima(model):
+            which = f" (a {'character' if character else 'style'} picture needs an Anima model)"
         hint = f" ({graphs.IMAGINE_HINTS[model]})" if model in graphs.IMAGINE_HINTS else ""
         ack = (f"\nModel: **{models[model][0]}**{which}{hint}.\n-# Optional: `model`, `shape` "
                "(portrait, landscape, tall, wide), `quality` (full, hi-res), `negative`, `rating`, `character` "
-               "(+ `character_fit`), "
+               "(+ `character_fit`), `style`, "
                "`lora`, `seed`. The menus under the result switch model or shape too.")
     elif model not in models:
         # the list is autocomplete, so Discord lets people type anything: accept a model's name as well as its key
@@ -1109,8 +1123,24 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
             except media.MediaError as e:
                 return await answer(interaction, f"The character picture {e}")
             uploads.append(("character", file_name(character, ".png"), png))
-            # an explicit character_fit picks the SnapRef version; empty = the owner's /character_adapter default
-            params["char_adapter"] = graphs.CHARACTER_FITS[character_fit][1] if character_fit else char_adapter
+            # an explicit character_fit picks the SnapRef version + mode; empty = owner's /character_adapter default
+            if character_fit:
+                params["char_adapter"] = graphs.CHARACTER_FITS[character_fit][1]
+                params["char_mode"] = graphs.CHARACTER_FITS[character_fit][2]
+            else:
+                params["char_adapter"] = char_adapter
+                params["char_mode"] = "cs"
+    elif style:
+        if not is_anima(model):
+            ack += f"\n-# {graphs.STYLE_SKIPPED[0].upper()}{graphs.STYLE_SKIPPED[1:]}."
+        elif not refusal(interaction, "image", prompt):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                _, data = await read_attachment(style, ("image",))
+                png, _ = await asyncio.to_thread(media.image, data)
+            except media.MediaError as e:
+                return await answer(interaction, f"The style picture {e}")
+            uploads.append(("style", file_name(style, ".png"), png))
     if character_fit and not character:
         ack += "\n-# `character_fit` only matters with a `character` picture, so it was ignored."
     await submit(interaction, "image", params, uploads, ack=ack)
@@ -1715,7 +1745,12 @@ async def show_help(interaction: discord.Interaction):
         "your scene; no name or outfit tags needed. fast ~10 s, full ~30 s. Pose words like \"looking up\" are "
         "weaker. `character_fit`: **scene** (default) lets the outfit and props change to suit the scene "
         "(sometimes too much), **strict** keeps the outfit exactly, even a raincoat at the beach, and may also "
-        "copy things the character holds in the picture.\n\n"
+        "copy things the character holds in the picture; **character only (scene/strict)** keeps the character but "
+        "drops the reference's art style so your prompt or the model sets the style.\n\n"
+        "**Style picture** (Anima models): add a picture as `style` to copy *only* its art style (linework, palette, "
+        "lighting, shading) while writing any character and scene in your prompt. Fast ~9 s, full ~33 s (full "
+        "transfers brushwork stronger; name colors in your prompt if they matter). Can't be combined with `character` "
+        "in the same image yet.\n\n"
         "**/edit** changes a picture with words: relight it, swap clothes or backgrounds, remove or add "
         "things, fix or rewrite text, restyle it. Say what to change *and* what to keep. Add up to 5 more pictures "
         "to combine (\"put the cat from the second image on the sofa in the first image\"; H3 also takes "

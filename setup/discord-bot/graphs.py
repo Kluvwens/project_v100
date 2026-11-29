@@ -153,14 +153,26 @@ ANIMA_REF_ADAPTER = "anima_ref_adapter_v2_r64.safetensors"
 # Since 2026-11-10 SnapRef v2a is a per-job choice (/imagine character_fit: strict, user's call after
 # outputs/snapref-v2a-2026-11-10/index.html): same node and speed, keeps the reference outfit far more reliably but
 # also copies held props and adapts less to the scene. v1a stays the default ("scene").
-SNAPREF_ADAPTERS = {"snapref": "snapref_v1a.safetensors", "snapref2": "snapref_v2a.safetensors"}
+# Since 2026-11-29 SnapRef v2s PRE1 (0ppxnhximxr/snapref-v2s) adds Style mode (mode="style", extracts art style
+# only while leaving the character out) alongside bit-identical v2a weights for cs/char modes. All three files stay
+# installed: v1a ("scene"), v2a ("strict"), and v2s_pre1 ("style", plus optional strict choice in /character_adapter).
+SNAPREF_ADAPTERS = {"snapref": "snapref_v1a.safetensors", "snapref2": "snapref_v2a.safetensors",
+                    "snapref2s": "snapref_v2s_pre1.safetensors"}
+SNAPREF_STYLE_ADAPTER = "snapref_v2s_pre1.safetensors"
 CHARACTER_ADAPTERS = {"snapref": "SnapRef v1a (default, faster)", "snapref2": "SnapRef v2a (strict: keeps the outfit)",
+                      "snapref2s": "SnapRef v2s PRE1 (strict, bit-identical to v2a)",
                       "refadapter": "Anima Ref Adapter v2 (the old one)"}
-# /imagine character_fit choices -> adapter key; the choice names carry the tip (user prefers tips up front)
-CHARACTER_FITS = {"scene": ("scene: outfit and props can change to suit the scene", "snapref"),
-                  "strict": ("strict: keeps the outfit exactly, may also copy props from the picture", "snapref2")}
+# /imagine character_fit choices -> (choice label <= 100 chars, adapter key, snapref mode)
+CHARACTER_FITS = {
+    "scene": ("scene: character + style, outfit/props adapt to scene (default)", "snapref", "cs"),
+    "strict": ("strict: character + style, keeps exact outfit (may copy props)", "snapref2", "cs"),
+    "scene_restyle": ("character only (scene): prompt/model sets the art style", "snapref", "char"),
+    "strict_restyle": ("character only (strict): exact outfit, prompt/model sets art style", "snapref2", "char"),
+}
 CHARACTER_ADAPTER = "snapref"
 CHARACTER_SKIPPED = "the character picture only works with the Anima models, so it was skipped"
+STYLE_SKIPPED = "the style picture only works with the Anima models, so it was skipped"
+CHAR_AND_STYLE_CONFLICT = "SnapRef can't combine a character picture and a style picture in one image yet, so the style picture was skipped"
 VIDEO_SHAPES ={"landscape": (864, 480), "portrait": (480, 864)}
 VIDEO_FRAMES = {5: 124, 10: 243}
 # /video and /video_ref `lora` option (user's call 2026-11-01; the user's own three H3 LoRAs added 2026-11-07, video
@@ -215,6 +227,8 @@ def image(p, anima_prefix=""):
     notes = []
     if p.get("character") and family != "anima":  # e.g. the model menu under a result switched away from Anima
         notes.append(CHARACTER_SKIPPED)
+    if p.get("style") and family != "anima":
+        notes.append(STYLE_SKIPPED)
     lora = IMAGE_LORAS.get(p.get("lora"))
     if lora and family != lora[3]:
         notes.append(lora_skipped(lora))
@@ -304,14 +318,17 @@ def image(p, anima_prefix=""):
                                lora=("anima-turbo-lora-v0.2.safetensors", 0.6), hires=(18, 0.35) if hires else None)
         if p.get("character"):
             # the adapter wraps the model (after the turbo LoRA) for every sampler, the hi-res pass included
+            if p.get("style"):
+                notes.append(CHAR_AND_STYLE_CONFLICT)
             g["charimg"] = {"class_type": "LoadImage", "inputs": {"image": p["character"]}}
             adapter = p.get("char_adapter") or CHARACTER_ADAPTER
+            char_mode = p.get("char_mode") or "cs"
             if adapter in SNAPREF_ADAPTERS:
                 g["charref"] = {"class_type": "SnapRef", "inputs": {
                     "model": g["sampler"]["inputs"]["model"], "clip": ["clip", 0], "vae": ["vae", 0],
-                    "image": ["charimg", 0], "adapter": SNAPREF_ADAPTERS[adapter], "mode": "cs", "ref_in_uncond": False,
-                    "ref_megapixels": 1.0, "strength": 0.0, "ref_caption": "", "ref_guidance_on": False,
-                    "ref_guidance": 4.5, "correction": "apg", "ref_end": 1.0}}
+                    "image": ["charimg", 0], "adapter": SNAPREF_ADAPTERS[adapter], "mode": char_mode,
+                    "ref_in_uncond": False, "ref_megapixels": 1.0, "strength": 0.0, "ref_caption": "",
+                    "ref_guidance_on": False, "ref_guidance": 4.5, "correction": "apg", "ref_end": 1.0}}
             else:
                 g["charref"] = {"class_type": "AnimaRefAdapter", "inputs": {
                     "model": g["sampler"]["inputs"]["model"], "vae": ["vae", 0], "image": ["charimg", 0],
@@ -320,6 +337,16 @@ def image(p, anima_prefix=""):
             for k in ("sampler", "sampler_hr"):
                 if k in g:
                     g[k]["inputs"]["model"] = ["charref", 0]
+        elif p.get("style"):
+            g["styleimg"] = {"class_type": "LoadImage", "inputs": {"image": p["style"]}}
+            g["styleref"] = {"class_type": "SnapRef", "inputs": {
+                "model": g["sampler"]["inputs"]["model"], "clip": ["clip", 0], "vae": ["vae", 0],
+                "image": ["styleimg", 0], "adapter": SNAPREF_STYLE_ADAPTER, "mode": "style",
+                "ref_in_uncond": False, "ref_megapixels": 1.0, "strength": 0.0, "ref_caption": "",
+                "ref_guidance_on": False, "ref_guidance": 4.5, "correction": "apg", "ref_end": 1.0}}
+            for k in ("sampler", "sampler_hr"):
+                if k in g:
+                    g[k]["inputs"]["model"] = ["styleref", 0]
     elif family == "krea":
         g = mw.image_graph(unet, *KREA, prompt, "", 8, 1.0, "er_sde", hires=(8, 0.3, "pixel") if hires else None)
     elif family == "moss":

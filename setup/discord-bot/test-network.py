@@ -478,6 +478,44 @@ async def main():
     bot.comfies.clear()
     bot.comfies.update(real_comfies)
 
+    # 15. H3-ImageSigmaFix default (T2I only, shift 1.75) and SnapRef v2s (char + style modes)
+    g_h3t2i, _ = G.image({"model": "h3image", "prompt": "portrait", "shape": "portrait", "quality": "fast",
+                          "negative": "", "seed": 1})
+    g_h3edit, _ = G.image({"model": "h3image", "prompt": "snow", "shape": None, "quality": "fast", "negative": "",
+                           "seed": 1, "refs": [{"file": "pic.png", "size": (1024, 1024)}]})
+    ok("H3-Image T2I applies H3ImageSigmaFix shift=1.75 by default; edits keep native schedule",
+       "sigmafix" in g_h3t2i and g_h3t2i["sigmafix"]["class_type"] == "H3ImageSigmaFix"
+       and g_h3t2i["sigmafix"]["inputs"]["shift"] == 1.75 and g_h3t2i["sigmafix"]["inputs"]["lock_pdd_heads"] is True
+       and g_h3t2i["guider"]["inputs"]["model"] == ["sigmafix", 0]
+       and "sigmafix" not in g_h3edit)
+    ok("all CHARACTER_FITS choice labels fit Discord's 100-char limit",
+       all(len(v[0]) <= 100 for v in G.CHARACTER_FITS.values()))
+    g_char, _ = G.image({"model": "animaika", "prompt": "cafe, watercolor", "shape": "portrait", "quality": "full",
+                         "negative": "", "rating": "safe", "seed": 1, "character": "oc.png",
+                         "char_adapter": "snapref2", "char_mode": "char"})
+    ok("character_fit char mode wires SnapRef with mode='char' and v2a",
+       g_char["charref"]["class_type"] == "SnapRef" and g_char["charref"]["inputs"]["mode"] == "char"
+       and g_char["charref"]["inputs"]["adapter"] == "snapref_v2a.safetensors")
+    g_style, n_style = G.image({"model": "animaika", "prompt": "1girl, cafe", "shape": "portrait", "quality": "hires",
+                                "negative": "", "rating": "safe", "seed": 1, "style": "fox.png"})
+    ok("style picture wires SnapRef v2s mode='style' onto both base and hi-res samplers",
+       n_style is None and g_style["styleref"]["inputs"]["adapter"] == "snapref_v2s_pre1.safetensors"
+       and g_style["styleref"]["inputs"]["mode"] == "style"
+       and g_style["sampler"]["inputs"]["model"] == ["styleref", 0]
+       and g_style["sampler_hr"]["inputs"]["model"] == ["styleref", 0])
+    _, n_skip = G.image({"model": "wulver", "prompt": "fox", "shape": "square", "quality": "fast",
+                         "negative": "", "seed": 1, "style": "fox.png"})
+    ok("style picture on non-Anima model is skipped with a note", n_skip and G.STYLE_SKIPPED in n_skip)
+    _, n_both = G.image({"model": "animaika", "prompt": "1girl", "shape": "square", "quality": "fast",
+                         "negative": "", "rating": "safe", "seed": 1, "character": "oc.png", "style": "fox.png"})
+    ok("character + style together skips style with a note", n_both and G.CHAR_AND_STYLE_CONFLICT in n_both)
+    j_style = make_job(60)
+    j_style.params["style"] = "fox.png"
+    j_char = make_job(61)
+    j_char.params.update(character="oc.png", char_adapter="snapref2", char_mode="char")
+    ok("describe() shows style picture and (strict, char only) labels",
+       "with style picture" in bot.describe(j_style) and "(strict, char only)" in bot.describe(j_char))
+
     print(f"\nall {len(passed)} checks passed")
 
 
