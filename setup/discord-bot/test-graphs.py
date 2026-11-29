@@ -6,7 +6,8 @@
 #                                               by extension, shrunk with media.py like the bot does)
 #   (imagine and edit also take LORA=a graphs.IMAGE_LORAS key, e.g. LORA=furry)
 #   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref|snapref2|snapref2s|refadapter,
-#    CHAR_MODE=cs|char; or STYLE=picture.png for SnapRef v2s style mode)
+#    CHAR_MODE=cs|char; or STYLE=picture.png [STYLE_FIT=strong] for SnapRef v2s style mode; PICTURE_2= / PICTURE_3= more pictures of
+#    the same character or style)
 #   [QUALITY=fast|full|hires SEED=n NEGATIVE=…] venv/bin/python test-graphs.py imagine MODEL "PROMPT" [shape]   one /imagine
 #   [QUALITY=fast|full|hires|8mp|16mp MODEL=h3|h3full|h3chroma|h3image|qwen21base|qwen21 SHAPE=wide…] venv/bin/python test-graphs.py edit "PROMPT" PICTURE [PICTURE2…]
 #                                               one /edit
@@ -92,6 +93,12 @@ async def main():
                 with open(os.environ["STYLE"], "rb") as f:
                     png, _ = media.image(f.read())
                 p["style"] = await c.upload(png, "test-style.png")
+                p["style_fit"] = os.environ.get("STYLE_FIT")  # strong = reference guidance (graphs.STYLE_GUIDANCE)
+            for key in graphs.EXTRA_PICTURES:  # PICTURE_2 / PICTURE_3: more of the same character or style
+                if os.environ.get(key.upper()):
+                    with open(os.environ[key.upper()], "rb") as f:
+                        png, _ = media.image(f.read())
+                    p[key] = await c.upload(png, f"test-{key}.png")
             graph, note = graphs.image(p, "masterpiece, best quality, score_8, ")
             if note:
                 print("note:", note, flush=True)

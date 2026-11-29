@@ -494,15 +494,15 @@ async def main():
                          "negative": "", "rating": "safe", "seed": 1, "character": "oc.png",
                          "char_adapter": "snapref2", "char_mode": "char"})
     ok("character_fit char mode wires SnapRef with mode='char' and v2a",
-       g_char["charref"]["class_type"] == "SnapRef" and g_char["charref"]["inputs"]["mode"] == "char"
-       and g_char["charref"]["inputs"]["adapter"] == "snapref_v2a.safetensors")
+       g_char["snapref"]["class_type"] == "SnapRef" and g_char["snapref"]["inputs"]["mode"] == "char"
+       and g_char["snapref"]["inputs"]["adapter"] == "snapref_v2a.safetensors")
     g_style, n_style = G.image({"model": "animaika", "prompt": "1girl, cafe", "shape": "portrait", "quality": "hires",
                                 "negative": "", "rating": "safe", "seed": 1, "style": "fox.png"})
     ok("style picture wires SnapRef v2s mode='style' onto both base and hi-res samplers",
-       n_style is None and g_style["styleref"]["inputs"]["adapter"] == "snapref_v2s_pre1.safetensors"
-       and g_style["styleref"]["inputs"]["mode"] == "style"
-       and g_style["sampler"]["inputs"]["model"] == ["styleref", 0]
-       and g_style["sampler_hr"]["inputs"]["model"] == ["styleref", 0])
+       n_style is None and g_style["snapref"]["inputs"]["adapter"] == "snapref_v2s_pre1.safetensors"
+       and g_style["snapref"]["inputs"]["mode"] == "style"
+       and g_style["sampler"]["inputs"]["model"] == ["snapref", 0]
+       and g_style["sampler_hr"]["inputs"]["model"] == ["snapref", 0])
     _, n_skip = G.image({"model": "wulver", "prompt": "fox", "shape": "square", "quality": "fast",
                          "negative": "", "seed": 1, "style": "fox.png"})
     ok("style picture on non-Anima model is skipped with a note", n_skip and G.STYLE_SKIPPED in n_skip)
@@ -513,8 +513,60 @@ async def main():
     j_style.params["style"] = "fox.png"
     j_char = make_job(61)
     j_char.params.update(character="oc.png", char_adapter="snapref2", char_mode="char")
-    ok("describe() shows style picture and (strict, char only) labels",
-       "with style picture" in bot.describe(j_style) and "(strict, char only)" in bot.describe(j_char))
+    ok("describe() shows style picture and (strict, style from prompt) labels",
+       "style from picture" in bot.describe(j_style)
+       and "character from picture (strict, style from prompt)" in bot.describe(j_char))
+
+    # 16. picture_2 / picture_3: more pictures of the same character or style (SnapRef image_2 / image_3)
+    g_multi, n_multi = G.image({"model": "animaika", "prompt": "cafe", "shape": "portrait", "quality": "hires",
+                                "negative": "", "rating": "safe", "seed": 1, "character": "a.png",
+                                "picture_2": "b.png", "picture_3": "c.png"})
+    si = g_multi["snapref"]["inputs"]
+    ok("picture_2 / picture_3 become SnapRef image_2 / image_3 (separate layout)",
+       n_multi is None and si["image"] == ["refimg", 0] and si["image_2"] == ["refimg2", 0]
+       and si["image_3"] == ["refimg3", 0] and g_multi["refimg3"]["inputs"]["image"] == "c.png"
+       and si["multi_layout"] == "separate" and g_multi["sampler_hr"]["inputs"]["model"] == ["snapref", 0])
+    g_one, _ = G.image({"model": "animaika", "prompt": "cafe", "shape": "portrait", "quality": "fast",
+                        "negative": "", "rating": "safe", "seed": 1, "style": "s.png", "picture_3": "c.png"})
+    ok("a lone picture_3 still becomes image_2; style keeps the v2s adapter",
+       g_one["snapref"]["inputs"]["image_2"] == ["refimg2", 0] and "image_3" not in g_one["snapref"]["inputs"]
+       and g_one["snapref"]["inputs"]["adapter"] == G.SNAPREF_STYLE_ADAPTER)
+    _, n_old = G.image({"model": "animaika", "prompt": "cafe", "shape": "portrait", "quality": "fast",
+                        "negative": "", "rating": "safe", "seed": 1, "character": "a.png", "picture_2": "b.png",
+                        "char_adapter": "refadapter"})
+    ok("the old Ref Adapter skips extra pictures with a note", n_old and "extra pictures" in n_old)
+    j_multi = make_job(62)
+    j_multi.params.update(character="a.png", picture_2="b.png", picture_3="c.png")
+    j_up = make_job(63)
+    j_up.uploads = [("style", "s.png", b""), ("picture_2", "b.png", b"")]
+    ok("describe() counts the pictures, before and after upload",
+       "character from 3 pictures" in bot.describe(j_multi) and "style from 2 pictures" in bot.describe(j_up))
+    g_two, _ = G.image({"model": "animaika", "prompt": "2girls", "shape": "portrait", "quality": "fast",
+                        "negative": "", "rating": "safe", "seed": 1, "character": "a.png", "picture_2": "b.png",
+                        "ref_layout": G.PICTURE_LAYOUTS["group"][1]})
+    j_two = make_job(64)
+    j_two.params.update(character="a.png", picture_2="b.png", ref_layout="stitch")
+    ok("pictures: different characters stitches them; describe() says 2 characters",
+       g_two["snapref"]["inputs"]["multi_layout"] == "stitch" and "2 characters from pictures" in bot.describe(j_two))
+    ok("/imagine choice names fit Discord's 100-char limit",
+       all(len(v[0]) <= 100 for d in (G.PICTURE_LAYOUTS, G.STYLE_FITS) for v in d.values()))
+    sp = {"model": "animaika", "prompt": "1girl", "shape": "portrait", "negative": "", "rating": "safe", "seed": 1,
+          "style": "s.png", "style_fit": "strong"}
+    g_sf, _ = G.image({**sp, "quality": "fast"})
+    g_sfull, _ = G.image({**sp, "quality": "full"})
+    g_sub, _ = G.image({**sp, "quality": "full", "style_fit": None})
+    g_chs, _ = G.image({**sp, "quality": "full", "style": None, "character": "c.png"})
+    ok("style_fit strong turns on reference guidance per quality; subtle and characters don't",
+       g_sf["snapref"]["inputs"]["ref_guidance_on"] is True
+       and g_sf["snapref"]["inputs"]["ref_guidance"] == G.STYLE_GUIDANCE["fast"]
+       and g_sfull["snapref"]["inputs"]["ref_guidance"] == G.STYLE_GUIDANCE["full"]
+       and g_sub["snapref"]["inputs"]["ref_guidance_on"] is False
+       and g_chs["snapref"]["inputs"]["ref_guidance_on"] is False)
+    j_sf = make_job(65)
+    j_sf.params.update(style="s.png", style_fit="strong")
+    ok("describe() marks a stronger style", "style from picture (stronger)" in bot.describe(j_sf))
+    ok("/imagine option descriptions fit Discord's 100-char limit",
+       all(len(str(o.description)) <= 100 for o in bot.imagine.parameters))
 
     print(f"\nall {len(passed)} checks passed")
 
