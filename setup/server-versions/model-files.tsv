@@ -35,6 +35,7 @@ loras/rdbt_v0.2_moss_base_lora_ema_ta500.safetensors	49156792	2026-11-08
 loras/snapref_v1a.safetensors	381822008	2026-11-08
 loras/snapref_v2a.safetensors	381821960	2026-11-11
 loras/snapref_v2s_pre1.safetensors	543395968	2026-11-29
+loras/Style_transfer_merge_latetame2.safetensors	193871296	2026-12-05
 text_encoders/qwen_3_06b_base_fp16.safetensors	1192134784	2026-10-28
 text_encoders/qwen3.5_9b_fp8_gptq.safetensors	9867057624	2026-10-28
 text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors	15687142551	2026-10-28

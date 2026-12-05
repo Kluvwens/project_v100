@@ -60,7 +60,8 @@ RETRY_DELAYS = (5, 15, 30, 60, 90, 120)
 
 # node id in the graphs -> what the status message says while it runs
 PHASES = {"unet": "loading model", "clip": "loading text encoder", "vae": "loading VAE", "avae": "loading VAE",
-          "lora": "loading LoRA", "pos": "reading prompt", "neg": "reading prompt", "cond": "reading prompt",
+          "lora": "loading LoRA", "lora_style": "loading LoRA", "pos": "reading prompt", "neg": "reading prompt",
+          "cond": "reading prompt",
           "first": "reading start image", "first_fit": "reading start image", "last": "reading end image",
           "last_fit": "reading end image", **{f"img{i}": "reading pictures" for i in range(1, 7)},
           "sampler": "drawing", "snapref": "reading reference pictures",
@@ -178,16 +179,25 @@ def describe(job):
                 ref = f" · {n} characters from pictures{' (' + ', '.join(tags) + ')' if tags else ''}"
         elif family == "anima" and "style" in have:
             ref = f" · style from {pics}{' (stronger)' if p.get('style_fit') == 'strong' else ''}"
+        elif p["model"] in graphs.H3_STYLE_MODELS and "style" in have:
+            steps = "12 steps" if (p["quality"] == "full" or p["model"] == "h3full"
+                                   or p.get("style_fit") == "strong") else "6 steps"
+            ref = f" · style transfer ({steps})"
         return f"{label}{lora} · {graphs.quality_text(p)} · {p['shape']}{rating}{ref} · seed {p['seed']}"
     has = {k for k, _, _ in job.uploads} | {k for k in ("first_frame", "last_frame") if p.get(k)}
     frames = " and ".join(n for k, n in (("first_frame", "start"), ("last_frame", "end")) if k in has)
     extra = f" · from {frames} image" if frames else ""
     if p.get("refs"):
-        kinds = [r["kind"] for r in p["refs"]]
-        extra = " · refs: " + ", ".join(f"{kinds.count(k)} {k}{'s' if kinds.count(k) > 1 else ''}"
-                                         for k in ("image", "video", "audio") if k in kinds)
+        if p.get("style") and len(p["refs"]) == 1:
+            extra = f" · style from {p['refs'][0]['kind']}"
+        else:
+            kinds = [r["kind"] for r in p["refs"]]
+            extra = " · refs: " + ", ".join(f"{kinds.count(k)} {k}{'s' if kinds.count(k) > 1 else ''}"
+                                             for k in ("image", "video", "audio") if k in kinds)
+    style = " + Style Transfer" if p.get("style") else ""
+    q = " · high (12 steps)" if p.get("quality") == "high" else ""
     lora = f" + {graphs.VIDEO_LORAS[p['lora']][0].split(' (')[0]}" if p.get("lora") in graphs.VIDEO_LORAS else ""
-    return f"Pika H3 Flex{lora} video · {p['seconds']} s · {p['shape']}{extra} · seed {p['seed']}"
+    return f"Pika H3 Flex{style}{lora} video · {p['seconds']} s · {p['shape']}{q}{extra} · seed {p['seed']}"
 
 
 def job_timing(job):
@@ -1045,9 +1055,8 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
                        character="Anima only: a character to draw (looks + outfit). Prompt = just the scene. Fast "
                                  "~10 s",
                        character_fit="How closely to follow the character picture (default scene)",
-                       style="Anima only: copy just this picture's art style. Prompt = character + scene. Not with "
-                             "character",
-                       style_fit="With a style picture: subtle (default) or stronger (slower, about 1.5x)",
+                       style="Anima or H3 (Pika/20-step): copy this picture's art style. Prompt = subject + scene",
+                       style_fit="With style: subtle/normal (default) or stronger (Anima ~1.5x; H3 uses 12 steps)",
                        picture_2="More of the same character (other angle, close-up) or the same style. Needs "
                                  "character/style",
                        picture_3="A third picture of the same character or style",
@@ -1107,7 +1116,8 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
         # Discord hides optional options under "+N optional", so say what there is
         which = ", the one that's loaded" if loaded else ""
         if (character or style) and not loaded and is_anima(model):
-            which = f" (a {'character' if character else 'style'} picture needs an Anima model)"
+            which = (" (a character picture needs an Anima model)" if character
+                     else " (fast default for style; pick H3 · Pika for full style transfer)")
         hint = f" ({graphs.IMAGINE_HINTS[model]})" if model in graphs.IMAGINE_HINTS else ""
         ack = (f"\nModel: **{models[model][0]}**{which}{hint}.\n-# Optional: `model`, `shape` "
                "(portrait, landscape, tall, wide), `quality` (full, hi-res), `negative`, `rating`, `character` "
@@ -1127,11 +1137,16 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
     extras = [a for a in (picture_2, picture_3) if a]
     if character or style:
         skipped = graphs.CHARACTER_SKIPPED if character else graphs.STYLE_SKIPPED
-        if not is_anima(model):
+        ok_model = is_anima(model) if character else graphs.supports_style(model)
+        if not ok_model:
             ack += f"\n-# {skipped[0].upper()}{skipped[1:]}."
         elif not refusal(interaction, "image", prompt):
             # reading and shrinking the pictures can take longer than the 3 s Discord gives for an answer
             await interaction.response.defer(ephemeral=True, thinking=True)
+            h3_style = bool(style and model in graphs.H3_STYLE_MODELS)
+            if h3_style and extras:
+                ack += "\n-# H3 style transfer uses one style picture, so `picture_2` / `picture_3` were skipped."
+                extras = []
             # extras fill picture_2 first, whichever of the two options they came in
             for key, a in ((main, character or style), *zip(graphs.EXTRA_PICTURES, extras)):
                 try:
@@ -1208,6 +1223,8 @@ async def imagine_quality_autocomplete(interaction: discord.Interaction, current
 
 SECONDS_CHOICES = [app_commands.Choice(name="5 seconds", value=5), app_commands.Choice(name="10 seconds", value=10)]
 VIDEO_SHAPE_CHOICES = [app_commands.Choice(name=f"{k} ({w}x{h})", value=k) for k, (w, h) in graphs.VIDEO_SHAPES.items()]
+VIDEO_QUALITY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs.VIDEO_QUALITIES.items()]
+VIDEO_QUALITY_HELP = "normal (Pika 6 steps, ~2-3 min) or high (Pika 12 steps, ~4 min; sharper style transfer)"
 VIDEO_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.VIDEO_LORAS.items()]
 VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none): Mystic XXX, NSFW Anime, HMNSFW Realism, Furry"
 MAX_MB = {"image": 20, "video": 100, "audio": 50}
@@ -1232,22 +1249,48 @@ def file_name(a, ext):
     return re.sub(r"[^\w.-]", "_", os.path.splitext(a.filename)[0])[:60] + ext
 
 
-@bot.tree.command(description="Make a video with sound (a few min). Optional: seconds, shape, start/end image, lora, seed")
+@bot.tree.command(description="Make a video with sound (a few min). Optional: seconds, shape, start/end, style, quality, lora")
 @app_commands.describe(prompt="Describe the scene, the motion and the sound (\"Audio: waves, seagulls\")",
                        seconds="Length (5 s takes ~3 min, 10 s ~7 min)",
-                       shape="landscape or portrait (default: landscape, or the start/end image's orientation)",
+                       shape="landscape or portrait (default: landscape, or the start/end/style orientation)",
                        start_image="Optional image to use as the first frame",
                        end_image="Optional image to use as the last frame",
+                       style="Style reference picture or short video (copies art style; not with start/end image)",
+                       quality=VIDEO_QUALITY_HELP,
                        lora=VIDEO_LORA_HELP,
                        seed="Reuse a seed to get the same video again")
-@app_commands.choices(seconds=SECONDS_CHOICES, shape=VIDEO_SHAPE_CHOICES, lora=VIDEO_LORA_CHOICES)
+@app_commands.choices(seconds=SECONDS_CHOICES, shape=VIDEO_SHAPE_CHOICES, quality=VIDEO_QUALITY_CHOICES,
+                      lora=VIDEO_LORA_CHOICES)
 async def video(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000], seconds: int = 5,
                 shape: str | None = None, start_image: discord.Attachment | None = None,
-                end_image: discord.Attachment | None = None, lora: str | None = None,
+                end_image: discord.Attachment | None = None, style: discord.Attachment | None = None,
+                quality: str = "normal", lora: str | None = None,
                 seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
-    params = {"prompt": prompt, "seconds": seconds, "shape": shape, "lora": lora, "seed": seed}
-    uploads, orientation = [], None
-    if (start_image or end_image) and not refusal(interaction, "video", prompt):
+    if style and (start_image or end_image):
+        return await answer(interaction, "A `style` reference uses Reference-to-Video mode and can't be combined "
+                                         "with `start_image` / `end_image` — pick one.")
+    params = {"prompt": prompt, "seconds": seconds, "shape": shape, "quality": quality, "lora": lora, "seed": seed}
+    uploads, orientation, ack = [], None, ""
+    if style and not refusal(interaction, "video", prompt):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            kind, data = await read_attachment(style, ("image", "video"))
+            if kind == "image":
+                png, (w, h) = await asyncio.to_thread(media.image, data)
+                uploads.append(("ref0", file_name(style, ".png"), png))
+            else:
+                mp4, _, secs, (w, h) = await asyncio.to_thread(
+                    media.video, data, graphs.VIDEO_FRAMES[seconds], media.VIDEO_PIXELS)
+                if secs > REF_SECONDS + 0.1:
+                    return await answer(interaction, f"The style video is {secs:.0f} s; the limit is {REF_SECONDS} s.")
+                uploads.append(("ref0", file_name(style, ".mp4"), mp4))
+                ack = "\nWith a reference video this takes about 9 min for 5 s (more at high quality)."
+        except media.MediaError as e:
+            return await answer(interaction, f"The style reference {e}")
+        orientation = "portrait" if h > w else "landscape"
+        params["refs"] = [{"kind": kind, "slot": 0}]
+        params["style"] = True
+    elif (start_image or end_image) and not refusal(interaction, "video", prompt):
         # reading and shrinking the images can take longer than the 3 s Discord gives for an answer
         await interaction.response.defer(ephemeral=True, thinking=True)
         for key, what, a in (("first_frame", "start", start_image), ("last_frame", "end", end_image)):
@@ -1261,10 +1304,10 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
             orientation = orientation or ("portrait" if h > w else "landscape")
             uploads.append((key, file_name(a, ".png"), png))
     params["shape"] = shape or orientation or "landscape"
-    await submit(interaction, "video", params, uploads)
+    await submit(interaction, "video", params, uploads, ack)
 
 
-@bot.tree.command(name="video_ref", description="Make a video from reference pictures, videos or sounds")
+@bot.tree.command(name="video_ref", description="Make a video from reference pictures, videos or sounds (plus optional style transfer)")
 # the naming rules and the reference-video catch live in the option descriptions, which Discord shows while typing
 @app_commands.describe(prompt="Use the tags, numbered per type in order: <Picture 1>, <Picture 2>…, <Video 1>, <Audio 1>…",
                        ref1="Picture, video or sound. Pictures are <Picture 1>, <Picture 2>… even if a sound comes first",
@@ -1273,28 +1316,36 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
                        ref3="Another reference. A video's own sound is an <Audio> too, numbered before your sound files",
                        ref4="Another reference. With a video, say what to take from it: \"runs like the dog in <Video 1>\"",
                        ref5="Another reference (up to 1 video and 3 sounds; at most 15 s of video and of sound)",
+                       style="Optional style reference picture/video (becomes <Picture 1> or <Video 1>; copies art style)",
                        seconds="Length (references make it slower than /video)",
                        shape="landscape or portrait (default: the first picture or video's orientation)",
+                       quality=VIDEO_QUALITY_HELP,
                        lora=VIDEO_LORA_HELP,
                        seed="Reuse a seed to get the same video again")
-@app_commands.choices(seconds=SECONDS_CHOICES, shape=VIDEO_SHAPE_CHOICES, lora=VIDEO_LORA_CHOICES)
+@app_commands.choices(seconds=SECONDS_CHOICES, shape=VIDEO_SHAPE_CHOICES, quality=VIDEO_QUALITY_CHOICES,
+                      lora=VIDEO_LORA_CHOICES)
 async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000],
                     ref1: discord.Attachment, ref2: discord.Attachment | None = None,
                     ref3: discord.Attachment | None = None, ref4: discord.Attachment | None = None,
-                    ref5: discord.Attachment | None = None, seconds: int = 5, shape: str | None = None,
+                    ref5: discord.Attachment | None = None, style: discord.Attachment | None = None,
+                    seconds: int = 5, shape: str | None = None, quality: str = "normal",
                     lora: str | None = None, seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
-    params = {"prompt": prompt, "seconds": seconds, "shape": shape, "lora": lora, "seed": seed, "refs": []}
+    params = {"prompt": prompt, "seconds": seconds, "shape": shape, "quality": quality, "lora": lora, "seed": seed,
+              "refs": []}
     if refusal(interaction, "video", prompt):
         return await submit(interaction, "video", params)
     await interaction.response.defer(ephemeral=True, thinking=True)
     refs, uploads, orientation, total = params["refs"], [], None, {"video": 0.0, "audio": 0.0}
     max_videos = LIMITS.get("max_ref_videos", 1)
-    for slot, a in enumerate((ref1, ref2, ref3, ref4, ref5), 1):
+    slots = ([(0, style)] if style else []) + list(enumerate((ref1, ref2, ref3, ref4, ref5), 1))
+    for slot, a in slots:
         if not a:
             continue
         i = len(refs)
+        is_style = slot == 0
         try:
-            kind, data = await read_attachment(a, ("image", "video", "audio"))
+            kind, data = await read_attachment(a, ("image", "video") if is_style else ("image", "video", "audio"))
+            sound = None
             if kind == "image":
                 png, (w, h) = await asyncio.to_thread(media.image, data)
                 uploads.append((f"ref{i}", file_name(a, ".png"), png))
@@ -1305,15 +1356,18 @@ async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range
                 mp4, sound, secs, (w, h) = await asyncio.to_thread(
                     media.video, data, graphs.VIDEO_FRAMES[seconds], media.VIDEO_PIXELS)
                 uploads.append((f"ref{i}", file_name(a, ".mp4"), mp4))
-                if sound:
+                if sound and not is_style:
                     uploads.append((f"sound{i}", file_name(a, ".wav"), sound[0]))
+                else:
+                    sound = None
             else:
                 if sum(r["kind"] == "audio" for r in refs) >= 3:
                     raise media.MediaError("is one sound too many: up to 3 per request.")
                 wav, secs = await asyncio.to_thread(media.audio, data, REF_SECONDS)
                 uploads.append((f"ref{i}", file_name(a, ".wav"), wav))
         except media.MediaError as e:
-            return await answer(interaction, f"**ref{slot}** {e}")
+            label = "**style**" if is_style else f"**ref{slot}**"
+            return await answer(interaction, f"{label} {e}")
         if kind in total:
             total[kind] += secs
             if total[kind] > REF_SECONDS + 0.1:
@@ -1323,8 +1377,11 @@ async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range
         if kind != "audio":
             orientation = orientation or ("portrait" if h > w else "landscape")
         refs.append({"kind": kind, "slot": slot, **({"sound": True} if kind == "video" and sound else {})})
+    if style:
+        params["style"] = True
     params["shape"] = shape or orientation or "landscape"
-    names = ", ".join(f"ref{r['slot']} = {label}" for r, label in zip(refs, graphs.ref_labels(refs)))
+    names = ", ".join(("style" if r["slot"] == 0 else f"ref{r['slot']}") + f" = {label}"
+                      for r, label in zip(refs, graphs.ref_labels(refs)))
     ack = f"\nNames: {names}."
     if any(r["kind"] == "video" for r in refs):
         # tested 2026-10-29: ~63 s/step instead of ~18 (the "say what to take from it" advice is in ref2/ref4's text)
@@ -1769,12 +1826,11 @@ async def show_help(interaction: discord.Interaction):
         "a detail), ~2-4 s each. For **two or three different characters** in one image, put one per picture, set "
         "`pictures` to *different characters*, and say who is where (`2girls, the girl with the red scarf on the "
         "left, …`).\n\n"
-        "**Style picture** (Anima models): add a picture as `style` to nudge the image toward its art style "
-        "(linework, shading, palette) while writing the character and scene in your prompt. It's subtle: style or "
-        "artist tags, or a style LoRA, change the look far more. `style_fit: stronger` pushes harder (an ink "
-        "sketch turns the background into manga hatching) but takes ~1.5x as long (fast ~15 s, full ~50 s) and can "
-        "borrow bits of the picture's character. `picture_2` / `picture_3` take more pictures in the same style. "
-        "Can't be combined with `character`.\n\n"
+        "**Style picture** (Anima or H3 · Pika / 20 steps): add a picture as `style` to copy its art style "
+        "(linework, shading, palette) while writing the subject and scene in your prompt. On **Anima** (fast default, "
+        "~10 s) it's subtle — `style_fit: stronger` pushes harder (~1.5x time) and `picture_2`/`picture_3` add more "
+        "examples. Pick **H3 · Pika** (~35 s, 6 steps) or set `quality: full` / `style_fit: stronger` / **H3 · 20 "
+        "steps** (~45 s, 12 steps) for full style transfer (1 picture). Can't be combined with `character`.\n\n"
         "**/edit** changes a picture with words: relight it, swap clothes or backgrounds, remove or add "
         "things, fix or rewrite text, restyle it. Say what to change *and* what to keep. Add up to 5 more pictures "
         "to combine (\"put the cat from the second image on the sofa in the first image\"; H3 also takes "
@@ -1786,11 +1842,16 @@ async def show_help(interaction: discord.Interaction):
         "uses Qwen (redqw21), which makes real transparency. **✏️ Edit this** under any image result edits that "
         "image, so you can keep going step by step.\n\n"
         "**/video** makes a 5 or 10 s clip with sound. Describe the motion and add \"Audio: …\" for sounds. "
-        "You can give a start image, an end image, or both. Videos take a few minutes, and there's a daily limit. "
-        "`lora` adds an extra LoRA on top of Pika (Mystic XXX, NSFW Anime, HMNSFW Realism, Furry), in /video_ref "
-        "too. On /imagine and /edit, `lora` adds the Furry Enhancer to the Qwen 2.1 models.\n"
+        "You can give a start image, an end image, or both — or attach a `style` picture/video to render your "
+        "scene in that art style (not with start/end images). `quality: high` runs 12 steps (~4 min for 5 s) "
+        "for sharper style transfer and detail instead of the default 6 steps (~2-3 min). Videos take a few "
+        "minutes, and there's a daily limit. `lora` adds an extra LoRA on top of Pika (Mystic XXX, NSFW Anime, "
+        "HMNSFW Realism, Furry), in /video_ref too. On /imagine and /edit, `lora` adds the Furry Enhancer to the "
+        "Qwen 2.1 models.\n"
         "**/video_ref** makes a clip from up to 5 references: pictures (characters, places, objects), "
-        f"{LIMITS.get('max_ref_videos', 1)} video and up to 3 sounds (voice, music). They get names in order: "
+        f"{LIMITS.get('max_ref_videos', 1)} video and up to 3 sounds (voice, music), plus an optional `style` "
+        "picture/video (assigned `<Picture 1>` or `<Video 1>`) and `quality: high` (12 steps). They get names in "
+        "order: "
         "all pictures are <Picture 1>, <Picture 2>…, then videos <Video 1>, then sounds <Audio 1>… "
         "(a video's own sound counts as an <Audio> too). The bot tells you the names when it queues the job; "
         "use them in the prompt, like \"<Picture 1> walks through <Picture 2> while <Audio 1> plays\". "

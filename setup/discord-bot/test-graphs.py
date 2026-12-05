@@ -71,12 +71,22 @@ async def main():
             args = sys.argv[2:]
             p = {"prompt": "The camera slowly pushes in as the fox adventurer turns and walks along the cliff "
                            "path, cloak blowing in the wind. Audio: wind, footsteps on gravel, distant birds.",
-                 "seconds": 5, "shape": "portrait", "seed": 42, "lora": os.environ.get("LORA")}
+                 "seconds": 5, "shape": "portrait", "quality": os.environ.get("QUALITY", "normal"),
+                 "seed": int(os.environ.get("SEED", 42)), "lora": os.environ.get("LORA")}
+            if os.environ.get("STYLE"):
+                with open(os.environ["STYLE"], "rb") as f:
+                    png, _ = media.image(f.read())
+                p["refs"] = [{"kind": "image", "slot": 0, "file": await c.upload(png, "test-style.png")}]
+                p["style"] = True
+                p["shape"] = os.environ.get("SHAPE", "landscape")
+                p["prompt"] = os.environ.get("PROMPT", "A wide shot captures a horse galloping across a grassy field. Audio: hooves on grass, wind.")
             for key, path in zip(("first_frame", "last_frame"), args):
                 with open(path, "rb") as f:
                     png, _ = media.image(f.read())
                 p[key] = await c.upload(png, "test-" + os.path.basename(path) + ".png")
-            name = "pika-portrait" + "".join(f"-{k[:-6]}" for k in ("first_frame", "last_frame") if k in p) + \
+            name = "pika-" + p["shape"] + ("-style" if p.get("style") else "") + \
+                (f"-{p['quality']}" if p["quality"] != "normal" else "") + \
+                "".join(f"-{k[:-6]}" for k in ("first_frame", "last_frame") if k in p) + \
                 (f"-{p['lora']}" if p["lora"] else "")
             await run(c, name, graphs.video(p), 1800)
         elif sys.argv[1:2] == ["imagine"]:

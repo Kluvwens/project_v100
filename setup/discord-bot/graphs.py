@@ -172,7 +172,14 @@ CHARACTER_FITS = {
 }
 CHARACTER_ADAPTER = "snapref"
 CHARACTER_SKIPPED = "the character picture only works with the Anima models, so it was skipped"
-STYLE_SKIPPED = "the style picture only works with the Anima models, so it was skipped"
+# H3 · Pika and H3 · 20 steps also support /imagine style: (1-frame Ref2VA + Ashmotv Style Transfer latetame2 LoRA,
+# tested 2026-12-04, outputs/h3-style-2026-12-04/index.html: Pika 6-step ~33 s, Pika 12-step ~45 s)
+H3_STYLE_MODELS = {"h3", "h3full"}
+STYLE_SKIPPED = "the style picture only works with Anima models and H3 · Pika / 20 steps, so it was skipped"
+
+
+def supports_style(model):
+    return model in ALL_MODELS and (ALL_MODELS[model][1] == "anima" or model in H3_STYLE_MODELS)
 # /imagine picture_2 / picture_3: more pictures for the SnapRef node's image_2 / image_3 (the same character from
 # other angles, or more pictures in the same style); stored as params["picture_2"] / ["picture_3"]
 EXTRA_PICTURES = ("picture_2", "picture_3")
@@ -196,6 +203,10 @@ STYLE_GUIDANCE = {"fast": 9.0, "hires": 9.0, "full": 12.0}
 CHAR_AND_STYLE_CONFLICT ="SnapRef can't combine a character picture and a style picture in one image yet, so the style picture was skipped"
 VIDEO_SHAPES ={"landscape": (864, 480), "portrait": (480, 864)}
 VIDEO_FRAMES = {5: 124, 10: 243}
+VIDEO_QUALITIES = {
+    "normal": "normal (Pika 6 steps, ~2-3 min; default)",
+    "high": "high (Pika 12 steps, ~4 min; sharper style & detail)",
+}
 # /video and /video_ref `lora` option (user's call 2026-11-01; the user's own three H3 LoRAs added 2026-11-07, video
 # only): key -> (choice name shown in Discord, make-workflows H3_EXTRA_LORAS key, strength), stacked on Pika;
 # mw.pika() picks the fl2va or ref2va file to match the command. Keys are stored in the job log, so keep old ones.
@@ -248,7 +259,7 @@ def image(p, anima_prefix=""):
     notes = []
     if p.get("character") and family != "anima":  # e.g. the model menu under a result switched away from Anima
         notes.append(CHARACTER_SKIPPED)
-    if p.get("style") and family != "anima":
+    if p.get("style") and not supports_style(p["model"]):
         notes.append(STYLE_SKIPPED)
     lora = IMAGE_LORAS.get(p.get("lora"))
     if lora and family != lora[3]:
@@ -278,6 +289,22 @@ def image(p, anima_prefix=""):
         g["save"]["inputs"]["filename_prefix"] = "discord/img"
         return _api(g), "; ".join(notes) or None
     if family == "h3img":
+        # H3 1-frame Ref2VA style transfer (/imagine style: on h3 / h3full): Pika 6-step normal (~33 s),
+        # Pika 12-step (res_multistep/beta, ~45 s) for full quality, h3full, or style_fit=strong (no Base 28-step on bot)
+        if p.get("style") and p["model"] in H3_STYLE_MODELS and not refs:
+            if any(p.get(k) for k in EXTRA_PICTURES):
+                notes.append("H3 style transfer uses one style picture, so the extra pictures were skipped")
+            mode = "pika12" if (quality == "full" or p["model"] == "h3full" or p.get("style_fit") == "strong") else "pika6"
+            w, h = mw.h3img_size(*SHAPES[p["shape"]], mw.H3IMG_PIXELS) if hires else SHAPES[p["shape"]]
+            g = mw.h3_style(mode=mode, still=True, prompt=mw.h3_style_prompt(prompt), width=w, height=h)
+            g["img1"]["inputs"]["image"] = p["style"]
+            if mw.QI21_RGBA_ASK.search(prompt):
+                notes.append("H3 can't make transparent backgrounds; pick a Qwen 2.1 model for that")
+            if negative:
+                notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+            g["noise"]["inputs"]["noise_seed"] = p["seed"]
+            g["save"]["inputs"]["filename_prefix"] = "discord/img"
+            return _api(g), "; ".join(notes) or None
         # h3: fast and hi-res = Pika 6-step, full = 20 steps; h3full: always 20 steps; h3chroma: always Pika 6-step
         # + chroma. ~2 MP (hi-res 3 MP) in the
         # first picture's aspect (edits) or the shape's (text to image; it was tested fine at 1 MP too)
@@ -430,16 +457,26 @@ def h3_prompt(p):
 
 
 def video(p):
-    """p: prompt, seconds, shape, seed, lora (a VIDEO_LORAS key or None), and either first_frame / last_frame
-    (ComfyUI input names or None) or refs
+    """p: prompt, seconds, shape, seed, lora (a VIDEO_LORAS key or None), quality ('normal' = 6 steps or
+    'high' = 12 steps res_multistep/beta), style (True if refs[0] is a style reference for Ashmotv H3 Style
+    Transfer LoRA), and either first_frame / last_frame (ComfyUI input names or None) or refs
     ([{kind: image|video|audio, file, sound}], sound = WAV of a reference video's soundtrack) -> API graph
     (Pika H3 Flex; jobs logged with the old H3 8-step get Pika too, the 8-step LoRA is gone)."""
     refs = p.get("refs")
-    g = mw.pika(ref=bool(refs), extra=VIDEO_LORAS[p["lora"]][1:] if p.get("lora") in VIDEO_LORAS else None)
-    if refs:
-        del g["img1"], g["cond"]["inputs"]["ref_images.ref_image_0"]
+    high = p.get("quality") == "high"
+    extra = VIDEO_LORAS[p["lora"]][1:] if p.get("lora") in VIDEO_LORAS else None
     w, h = VIDEO_SHAPES[p["shape"]]
-    g["cond"]["inputs"].update(prompt=h3_prompt(p), width=w, height=h, length=VIDEO_FRAMES[p["seconds"]])
+    if p.get("style"):
+        mode = "pika12" if high else "pika6"
+        style_tag = "<Video 1>" if (refs and refs[0]["kind"] == "video") else "<Picture 1>"
+        g = mw.h3_style(mode=mode, still=False, prompt=mw.h3_style_prompt(p["prompt"], tag=style_tag),
+                        width=w, height=h, length=VIDEO_FRAMES[p["seconds"]], extra=extra)
+        del g["img1"], g["cond"]["inputs"]["ref_images.ref_image_0"]
+    else:
+        g = mw.pika(ref=bool(refs), extra=extra, high=high)
+        if refs:
+            del g["img1"], g["cond"]["inputs"]["ref_images.ref_image_0"]
+        g["cond"]["inputs"].update(prompt=h3_prompt(p), width=w, height=h, length=VIDEO_FRAMES[p["seconds"]])
     g["noise"]["inputs"]["noise_seed"] = p["seed"]
     g["save"]["inputs"]["filename_prefix"] = "discord/video"
     for key in ("first", "last"):

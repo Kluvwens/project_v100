@@ -568,6 +568,54 @@ async def main():
     ok("/imagine option descriptions fit Discord's 100-char limit",
        all(len(str(o.description)) <= 100 for o in bot.imagine.parameters))
 
+    # 17. H3 Style Transfer (Ashmotv latetame2): /video, /video_ref, and 1-frame /imagine style on h3 / h3full
+    g_vs6 = G.video({"prompt": "A horse gallops.", "seconds": 5, "shape": "landscape", "quality": "normal",
+                     "seed": 42, "style": True, "refs": [{"kind": "image", "file": "ink.png", "slot": 0}]})
+    g_vs12 = G.video({"prompt": "A horse gallops.", "seconds": 5, "shape": "landscape", "quality": "high",
+                      "seed": 42, "style": True, "refs": [{"kind": "image", "file": "ink.png", "slot": 0}]})
+    g_vv12 = G.video({"prompt": "A horse gallops.", "seconds": 5, "shape": "landscape", "quality": "high",
+                      "seed": 42, "style": True, "refs": [{"kind": "video", "file": "clip.mp4", "slot": 0}]})
+    ok("video style transfer uses ref2va + latetame2 + trigger; normal=6-step lcm, high=12-step res_multistep/beta",
+       g_vs6["unet"]["inputs"]["unet_name"] == "minimax_h3_ref2va_pruned_fp8_scaled.safetensors"
+       and g_vs6["lora_style"]["inputs"]["lora_name"] == G.mw.H3_STYLE_LORA
+       and g_vs6["sel"]["inputs"]["sampler_name"] == "lcm"
+       and g_vs6["sched"]["class_type"] == "ManualSigmas"
+       and "Styl3_transf3r, Use <Picture 1>" in g_vs6["cond"]["inputs"]["prompt"]
+       and g_vs12["sel"]["inputs"]["sampler_name"] == "res_multistep"
+       and g_vs12["sched"]["inputs"]["steps"] == 12 and g_vs12["sched"]["inputs"]["scheduler"] == "beta"
+       and "Styl3_transf3r, Use <Video 1>" in g_vv12["cond"]["inputs"]["prompt"])
+    g_vh = G.video({"prompt": "A dog runs.", "seconds": 5, "shape": "landscape", "quality": "high", "seed": 42})
+    ok("plain video quality='high' runs 12-step res_multistep/beta on Pika",
+       "lora_style" not in g_vh and g_vh["sel"]["inputs"]["sampler_name"] == "res_multistep"
+       and g_vh["sched"]["inputs"]["steps"] == 12)
+    g_is6, n_is6 = G.image({"model": "h3", "prompt": "A horse gallops.", "shape": "landscape", "quality": "fast",
+                            "negative": "", "seed": 42, "style": "ink.png"})
+    g_is12, n_is12 = G.image({"model": "h3", "prompt": "A horse gallops.", "shape": "landscape", "quality": "full",
+                              "negative": "", "seed": 42, "style": "ink.png"})
+    g_is12f, _ = G.image({"model": "h3full", "prompt": "A horse gallops.", "shape": "landscape", "quality": "fast",
+                          "negative": "", "seed": 42, "style": "ink.png"})
+    g_is12s, n_is12s = G.image({"model": "h3", "prompt": "A horse gallops.", "shape": "landscape", "quality": "fast",
+                                "negative": "", "seed": 42, "style": "ink.png", "style_fit": "strong",
+                                "picture_2": "extra.png"})
+    ok("/imagine style on h3/h3full builds 1-frame ref2va style transfer (fast=6 steps, full/h3full/strong=12 steps, never 28)",
+       n_is6 is None and n_is12 is None and g_is6["len"]["inputs"]["value"] == 1
+       and g_is6["lora_style"]["inputs"]["lora_name"] == G.mw.H3_STYLE_LORA
+       and g_is6["sel"]["inputs"]["sampler_name"] == "lcm"
+       and g_is12["sched"]["inputs"]["steps"] == 12 and g_is12f["sched"]["inputs"]["steps"] == 12
+       and g_is12s["sched"]["inputs"]["steps"] == 12 and n_is12s and "one style picture" in n_is12s)
+    j_vs = make_job(70, "video", seconds=5, shape="landscape", model=None)
+    j_vs.params.update(style=True, quality="high", refs=[{"kind": "image", "file": "ink.png", "slot": 0}])
+    j_is = make_job(71, "image", model="h3", quality="fast")
+    j_is.params["style"] = "ink.png"
+    ok("describe() labels H3 style transfer on video and /imagine",
+       "Style Transfer" in bot.describe(j_vs) and "high (12 steps)" in bot.describe(j_vs)
+       and "style from image" in bot.describe(j_vs)
+       and "style transfer (6 steps)" in bot.describe(j_is))
+    ok("/video and /video_ref descriptions and choices fit Discord's 100-char limit",
+       len(bot.video.description) <= 100 and len(bot.video_ref.description) <= 100
+       and all(len(str(o.description)) <= 100 for o in (*bot.video.parameters, *bot.video_ref.parameters))
+       and all(len(v) <= 100 for v in G.VIDEO_QUALITIES.values()))
+
     print(f"\nall {len(passed)} checks passed")
 
 

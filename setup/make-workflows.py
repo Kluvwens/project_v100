@@ -275,26 +275,105 @@ H3_EXTRA_LORAS = {
 }
 
 
-def pika(ref=False, mystic=0.0, extra=None):
-    """Pika H3 Flex LoRA (strength 1.0) on our fp8 H3 base, official template sampling: lcm + ManualSigmas
-    (6 steps), CFG 1. Don't stack turbo LoRAs on it. mystic: strength of the Mystic XXX LoRA chained after Pika
-    (the file matching ref). extra: (H3_EXTRA_LORAS key, strength), the general form of mystic."""
+def pika(ref=False, mystic=0.0, extra=None, high=False):
+    """Pika H3 Flex LoRA (strength 1.0) on our fp8 H3 base. Default (high=False): official template sampling
+    lcm + ManualSigmas (6 steps), CFG 1. high=True: res_multistep/beta 12 steps (sharper detail & style).
+    Don't stack turbo LoRAs on it. mystic: strength of the Mystic XXX LoRA chained after Pika (the file matching
+    ref). extra: (H3_EXTRA_LORAS key, strength), the general form of mystic."""
     if mystic:
         extra = ("mystic", mystic)
     g = h3_r2v() if ref else h3()
     task = "ref2va" if ref else "fl2va"
     g["lora"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
         "model": ["unet", 0], "lora_name": f"pika_h3_flex_{task}_comfy_bf16.safetensors", "strength_model": 1.0}}
-    g["sel"]["inputs"]["sampler_name"] = "lcm"
-    g["sched"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": PIKA_SIGMAS}}
-    g["guider"]["inputs"]["model"] = ["lora", 0]
+    model = ["lora", 0]
     if extra and extra[1]:
         title, files = H3_EXTRA_LORAS[extra[0]]
         g["mystic"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
-            "model": ["lora", 0], "lora_name": files[task], "strength_model": extra[1]},
+            "model": model, "lora_name": files[task], "strength_model": extra[1]},
             "title": f"{title} LoRA (on top of Pika)"}
-        g["guider"]["inputs"]["model"] = ["mystic", 0]
+        model = ["mystic", 0]
+    if high:
+        g["sel"]["inputs"]["sampler_name"] = "res_multistep"
+        g["sched"] = {"class_type": "BasicScheduler", "inputs": {
+            "model": model, "scheduler": "beta", "steps": 12, "denoise": 1.0}}
+    else:
+        g["sel"]["inputs"]["sampler_name"] = "lcm"
+        g["sched"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": PIKA_SIGMAS}}
+    g["guider"]["inputs"]["model"] = model
     g["save"]["inputs"]["filename_prefix"] = f"video/v100_pika_{task}"
+    return g
+
+
+# Ashmotv/H3-Style-Transfer-LoRA (tested 2026-12-04, outputs/h3-style-2026-12-04/index.html):
+# Style_transfer_merge_latetame2.safetensors (single-file rank-20 lossless merge of DS-1080 + v1.1-1600,
+# DS 1.0/v1.1 0.5 in blocks 0-16, DS 0.6/v1.1 0.9 in blocks 17-49). Trained on H3 Ref2VA only.
+# 0 skipped keys, 0 NaNs under v100_fp16. On V100 32 GB (5 s 864x480): Pika 6-step ~2m12s, Pika 12-step
+# (res_multistep/beta) ~4m03s, Base 28-step (res_multistep/beta, sidebar only) ~8m54s. 1-frame stills (1152x768):
+# Pika 6-step ~33 s, Pika 12-step ~45 s, Base 28-step ~81 s.
+H3_STYLE_LORA = "Style_transfer_merge_latetame2.safetensors"
+H3_STYLE_DEFAULT_PROMPT = (
+    "A medium wide shot captures a red lighthouse on a rocky coast at dusk, ocean waves crashing against "
+    "the cliff below and warm light beaming from the lantern room. Seagulls circle in the sky. The camera "
+    "slowly orbits the lighthouse. Audio: crashing ocean waves, coastal wind, distant seagulls."
+)
+
+
+def h3_style_prompt(prompt, tag="<Picture 1>"):
+    """Wrap a plain content prompt in the H3 Style Transfer LoRA trigger & shot caption format unless the
+    user already included the trigger word."""
+    if "Styl3_transf3r" in prompt:
+        return prompt
+    return (f"Styl3_transf3r, Use {tag} as the exact style reference.\n"
+            f"integrated_multimodal_description: [Shot 1] {prompt.strip()}")
+
+
+def h3_style(mode="pika6", still=False, prompt=None, width=864, height=480, length=124, extra=None):
+    """MiniMax H3 Ref2VA + Ashmotv Style Transfer LoRA (latetame2 merge @ 1.0).
+    mode: 'pika6' (Pika Ref2VA + lcm/PIKA_SIGMAS, 6 steps), 'pika12' (Pika Ref2VA + res_multistep/beta, 12 steps),
+    or 'base28' (no Pika, res_multistep/beta, 28 steps — ComfyUI sidebar only).
+    still=True renders 1 frame via h3_single_frame (PrimitiveInt(1) -> length)."""
+    g = h3_r2v()
+    g["img1"]["title"] = "Style reference <Picture 1>"
+    g["cond"]["inputs"].update(
+        prompt=prompt or h3_style_prompt(H3_STYLE_DEFAULT_PROMPT),
+        width=width, height=height,
+    )
+    model = ["unet", 0]
+    if mode in ("pika6", "pika12"):
+        g["lora"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": model, "lora_name": "pika_h3_flex_ref2va_comfy_bf16.safetensors", "strength_model": 1.0}}
+        model = ["lora", 0]
+    g["lora_style"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+        "model": model, "lora_name": H3_STYLE_LORA, "strength_model": 1.0},
+        "title": "H3 Style Transfer LoRA (latetame2)"}
+    model = ["lora_style", 0]
+    if extra and extra[1]:
+        title, files = H3_EXTRA_LORAS[extra[0]]
+        g["mystic"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": model, "lora_name": files["ref2va"], "strength_model": extra[1]},
+            "title": f"{title} LoRA (on top of Style Transfer)"}
+        model = ["mystic", 0]
+    if mode == "pika6":
+        g["sel"]["inputs"]["sampler_name"] = "lcm"
+        g["sched"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": PIKA_SIGMAS}}
+    else:
+        steps = 12 if mode == "pika12" else 28
+        g["sel"]["inputs"]["sampler_name"] = "res_multistep"
+        g["sched"] = {"class_type": "BasicScheduler", "inputs": {
+            "model": model, "scheduler": "beta", "steps": steps, "denoise": 1.0}}
+    g["guider"]["inputs"]["model"] = model
+    if still:
+        for k in ("adecode", "video", "save"):
+            del g[k]
+        g["len"] = {"class_type": "PrimitiveInt", "inputs": {"value": 1}, "title": "length = 1 frame (keep at 1)"}
+        g["cond"]["inputs"]["length"] = ["len", 0]
+        g["frame"] = {"class_type": "ImageFromBatch", "inputs": {"image": ["decode", 0], "batch_index": 0, "length": 1}}
+        g["save"] = {"class_type": "SaveImage", "inputs": {
+            "images": ["frame", 0], "filename_prefix": f"v100_h3_style_{mode}"}}
+    else:
+        g["cond"]["inputs"]["length"] = length
+        g["save"]["inputs"]["filename_prefix"] = f"video/v100_h3_style_{mode}"
     return g
 
 
@@ -620,6 +699,10 @@ WORKFLOWS = {
     "H3 Pika Flex - reference to video 6-step": pika(ref=True),
     "H3 Pika Flex + Mystic XXX - text to video": pika(mystic=1.0),
     "H3 Pika Flex + Mystic XXX - reference to video": pika(ref=True, mystic=1.0),
+    "H3 Style Transfer - video Pika 6-step": h3_style(mode="pika6"),
+    "H3 Style Transfer - video Pika 12-step": h3_style(mode="pika12"),
+    "H3 Style Transfer - video 28 steps": h3_style(mode="base28"),
+    "H3 Style Transfer - image Pika 12-step": h3_style(mode="pika12", still=True, width=1152, height=768),
     "H3 image edit - Pika 6-step": h3img(),
     "H3 image edit - 20 steps": h3img(fast=False),
     "H3 image edit - Pika + chroma": h3img(chroma=1.0),
