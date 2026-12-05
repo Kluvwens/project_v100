@@ -275,11 +275,11 @@ H3_EXTRA_LORAS = {
 }
 
 
-def pika(ref=False, mystic=0.0, extra=None, high=False):
-    """Pika H3 Flex LoRA (strength 1.0) on our fp8 H3 base. Default (high=False): official template sampling
-    lcm + ManualSigmas (6 steps), CFG 1. high=True: res_multistep/beta 12 steps (sharper detail & style).
-    Don't stack turbo LoRAs on it. mystic: strength of the Mystic XXX LoRA chained after Pika (the file matching
-    ref). extra: (H3_EXTRA_LORAS key, strength), the general form of mystic."""
+def pika(ref=False, mystic=0.0, extra=None):
+    """Pika H3 Flex LoRA (strength 1.0) on our fp8 H3 base, official template sampling: lcm + ManualSigmas
+    (6 steps), CFG 1. Don't stack turbo LoRAs on it. mystic: strength of the Mystic XXX LoRA chained after Pika
+    (the file matching ref). extra: (H3_EXTRA_LORAS key, strength), the general form of mystic. (12-step
+    res_multistep/beta is a style-transfer option only: h3_style(mode="pika12").)"""
     if mystic:
         extra = ("mystic", mystic)
     g = h3_r2v() if ref else h3()
@@ -293,13 +293,8 @@ def pika(ref=False, mystic=0.0, extra=None, high=False):
             "model": model, "lora_name": files[task], "strength_model": extra[1]},
             "title": f"{title} LoRA (on top of Pika)"}
         model = ["mystic", 0]
-    if high:
-        g["sel"]["inputs"]["sampler_name"] = "res_multistep"
-        g["sched"] = {"class_type": "BasicScheduler", "inputs": {
-            "model": model, "scheduler": "beta", "steps": 12, "denoise": 1.0}}
-    else:
-        g["sel"]["inputs"]["sampler_name"] = "lcm"
-        g["sched"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": PIKA_SIGMAS}}
+    g["sel"]["inputs"]["sampler_name"] = "lcm"
+    g["sched"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": PIKA_SIGMAS}}
     g["guider"]["inputs"]["model"] = model
     g["save"]["inputs"]["filename_prefix"] = f"video/v100_pika_{task}"
     return g

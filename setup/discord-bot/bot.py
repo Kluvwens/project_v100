@@ -180,9 +180,7 @@ def describe(job):
         elif family == "anima" and "style" in have:
             ref = f" · style from {pics}{' (stronger)' if p.get('style_fit') == 'strong' else ''}"
         elif p["model"] in graphs.H3_STYLE_MODELS and "style" in have:
-            steps = "12 steps" if (p["quality"] == "full" or p["model"] == "h3full"
-                                   or p.get("style_fit") == "strong") else "6 steps"
-            ref = f" · style transfer ({steps})"
+            ref = f" · style transfer ({graphs.h3_style_steps(p)} steps)"
         return f"{label}{lora} · {graphs.quality_text(p)} · {p['shape']}{rating}{ref} · seed {p['seed']}"
     has = {k for k, _, _ in job.uploads} | {k for k in ("first_frame", "last_frame") if p.get(k)}
     frames = " and ".join(n for k, n in (("first_frame", "start"), ("last_frame", "end")) if k in has)
@@ -195,7 +193,7 @@ def describe(job):
             extra = " · refs: " + ", ".join(f"{kinds.count(k)} {k}{'s' if kinds.count(k) > 1 else ''}"
                                              for k in ("image", "video", "audio") if k in kinds)
     style = " + Style Transfer" if p.get("style") else ""
-    q = " · high (12 steps)" if p.get("quality") == "high" else ""
+    q = " · high (12 steps)" if p.get("quality") == "high" and p.get("style") else ""
     lora = f" + {graphs.VIDEO_LORAS[p['lora']][0].split(' (')[0]}" if p.get("lora") in graphs.VIDEO_LORAS else ""
     return f"Pika H3 Flex{style}{lora} video · {p['seconds']} s · {p['shape']}{q}{extra} · seed {p['seed']}"
 
@@ -1224,7 +1222,8 @@ async def imagine_quality_autocomplete(interaction: discord.Interaction, current
 SECONDS_CHOICES = [app_commands.Choice(name="5 seconds", value=5), app_commands.Choice(name="10 seconds", value=10)]
 VIDEO_SHAPE_CHOICES = [app_commands.Choice(name=f"{k} ({w}x{h})", value=k) for k, (w, h) in graphs.VIDEO_SHAPES.items()]
 VIDEO_QUALITY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs.VIDEO_QUALITIES.items()]
-VIDEO_QUALITY_HELP = "normal (Pika 6 steps, ~2-3 min) or high (Pika 12 steps, ~4 min; sharper style transfer)"
+VIDEO_QUALITY_HELP = "With `style` only: normal (6 steps, ~2-3 min) or high (12 steps, ~4 min, keeps brushwork)"
+HIGH_NEEDS_STYLE = "\n-# `quality: high` only applies to `style` transfer, so this ran at the normal 6 steps."
 VIDEO_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.VIDEO_LORAS.items()]
 VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none): Mystic XXX, NSFW Anime, HMNSFW Realism, Furry"
 MAX_MB = {"image": 20, "video": 100, "audio": 50}
@@ -1303,6 +1302,8 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
                 return await answer(interaction, f"The {what} image {e}")
             orientation = orientation or ("portrait" if h > w else "landscape")
             uploads.append((key, file_name(a, ".png"), png))
+    if quality == "high" and not params.get("style"):
+        params["quality"], ack = "normal", ack + HIGH_NEEDS_STYLE
     params["shape"] = shape or orientation or "landscape"
     await submit(interaction, "video", params, uploads, ack)
 
@@ -1383,9 +1384,13 @@ async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range
     names = ", ".join(("style" if r["slot"] == 0 else f"ref{r['slot']}") + f" = {label}"
                       for r, label in zip(refs, graphs.ref_labels(refs)))
     ack = f"\nNames: {names}."
+    if quality == "high" and not style:
+        params["quality"] = "normal"  # the note goes last, after the reference-video line
     if any(r["kind"] == "video" for r in refs):
         # tested 2026-10-29: ~63 s/step instead of ~18 (the "say what to take from it" advice is in ref2/ref4's text)
         ack += " With a reference video this takes about 9 min for 5 s, 20+ min for 10 s."
+    if quality == "high" and not style:
+        ack += HIGH_NEEDS_STYLE
     await submit(interaction, "video", params, uploads, ack)
 
 
@@ -1829,8 +1834,9 @@ async def show_help(interaction: discord.Interaction):
         "**Style picture** (Anima or H3 · Pika / 20 steps): add a picture as `style` to copy its art style "
         "(linework, shading, palette) while writing the subject and scene in your prompt. On **Anima** (fast default, "
         "~10 s) it's subtle — `style_fit: stronger` pushes harder (~1.5x time) and `picture_2`/`picture_3` add more "
-        "examples. Pick **H3 · Pika** (~35 s, 6 steps) or set `quality: full` / `style_fit: stronger` / **H3 · 20 "
-        "steps** (~45 s, 12 steps) for full style transfer (1 picture). Can't be combined with `character`.\n\n"
+        "examples. Pick **H3 · Pika** (~25 s, 6 steps) or set `quality: full` / `hi-res` / `style_fit: stronger` / "
+        "**H3 · 20 steps** (~45 s, 12 steps) for full style transfer at about 2 MP (1 picture; the H3 card may be "
+        "busy with videos). Can't be combined with `character`.\n\n"
         "**/edit** changes a picture with words: relight it, swap clothes or backgrounds, remove or add "
         "things, fix or rewrite text, restyle it. Say what to change *and* what to keep. Add up to 5 more pictures "
         "to combine (\"put the cat from the second image on the sofa in the first image\"; H3 also takes "
@@ -1843,14 +1849,14 @@ async def show_help(interaction: discord.Interaction):
         "image, so you can keep going step by step.\n\n"
         "**/video** makes a 5 or 10 s clip with sound. Describe the motion and add \"Audio: …\" for sounds. "
         "You can give a start image, an end image, or both — or attach a `style` picture/video to render your "
-        "scene in that art style (not with start/end images). `quality: high` runs 12 steps (~4 min for 5 s) "
-        "for sharper style transfer and detail instead of the default 6 steps (~2-3 min). Videos take a few "
+        "scene in that art style (not with start/end images). With `style`, `quality: high` runs 12 steps (~4 min "
+        "for 5 s) instead of 6 (~2-3 min), which keeps painterly brushwork better. Videos take a few "
         "minutes, and there's a daily limit. `lora` adds an extra LoRA on top of Pika (Mystic XXX, NSFW Anime, "
         "HMNSFW Realism, Furry), in /video_ref too. On /imagine and /edit, `lora` adds the Furry Enhancer to the "
         "Qwen 2.1 models.\n"
         "**/video_ref** makes a clip from up to 5 references: pictures (characters, places, objects), "
         f"{LIMITS.get('max_ref_videos', 1)} video and up to 3 sounds (voice, music), plus an optional `style` "
-        "picture/video (assigned `<Picture 1>` or `<Video 1>`) and `quality: high` (12 steps). They get names in "
+        "picture/video (assigned `<Picture 1>` or `<Video 1>`) with `quality: high` (12 steps). They get names in "
         "order: "
         "all pictures are <Picture 1>, <Picture 2>…, then videos <Video 1>, then sounds <Audio 1>… "
         "(a video's own sound counts as an <Audio> too). The bot tells you the names when it queues the job; "

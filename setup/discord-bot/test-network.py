@@ -585,9 +585,11 @@ async def main():
        and g_vs12["sched"]["inputs"]["steps"] == 12 and g_vs12["sched"]["inputs"]["scheduler"] == "beta"
        and "Styl3_transf3r, Use <Video 1>" in g_vv12["cond"]["inputs"]["prompt"])
     g_vh = G.video({"prompt": "A dog runs.", "seconds": 5, "shape": "landscape", "quality": "high", "seed": 42})
-    ok("plain video quality='high' runs 12-step res_multistep/beta on Pika",
-       "lora_style" not in g_vh and g_vh["sel"]["inputs"]["sampler_name"] == "res_multistep"
-       and g_vh["sched"]["inputs"]["steps"] == 12)
+    j_vh = make_job(72, "video", seconds=5, shape="landscape", model=None)
+    j_vh.params["quality"] = "high"
+    ok("plain video ignores quality='high' (12 steps is style-only): Pika 6-step lcm, no 'high' label",
+       "lora_style" not in g_vh and g_vh["sel"]["inputs"]["sampler_name"] == "lcm"
+       and g_vh["sched"]["class_type"] == "ManualSigmas" and "high" not in bot.describe(j_vh))
     g_is6, n_is6 = G.image({"model": "h3", "prompt": "A horse gallops.", "shape": "landscape", "quality": "fast",
                             "negative": "", "seed": 42, "style": "ink.png"})
     g_is12, n_is12 = G.image({"model": "h3", "prompt": "A horse gallops.", "shape": "landscape", "quality": "full",
@@ -597,12 +599,19 @@ async def main():
     g_is12s, n_is12s = G.image({"model": "h3", "prompt": "A horse gallops.", "shape": "landscape", "quality": "fast",
                                 "negative": "", "seed": 42, "style": "ink.png", "style_fit": "strong",
                                 "picture_2": "extra.png"})
-    ok("/imagine style on h3/h3full builds 1-frame ref2va style transfer (fast=6 steps, full/h3full/strong=12 steps, never 28)",
+    g_ish, _ = G.image({"model": "h3", "prompt": "A horse gallops.", "shape": "landscape", "quality": "hires",
+                        "negative": "", "seed": 42, "style": "ink.png"})
+    size = G.mw.h3img_size(*G.SHAPES["landscape"], G.mw.H3IMG_PIXELS)
+    ok("/imagine style on h3/h3full builds 1-frame ref2va style transfer at ~2 MP (fast=6 steps, "
+       "full/hi-res/h3full/strong=12 steps, never 28)",
        n_is6 is None and n_is12 is None and g_is6["len"]["inputs"]["value"] == 1
        and g_is6["lora_style"]["inputs"]["lora_name"] == G.mw.H3_STYLE_LORA
        and g_is6["sel"]["inputs"]["sampler_name"] == "lcm"
        and g_is12["sched"]["inputs"]["steps"] == 12 and g_is12f["sched"]["inputs"]["steps"] == 12
-       and g_is12s["sched"]["inputs"]["steps"] == 12 and n_is12s and "one style picture" in n_is12s)
+       and g_ish["sched"]["inputs"]["steps"] == 12
+       and g_is12s["sched"]["inputs"]["steps"] == 12 and n_is12s and "one style picture" in n_is12s
+       and all((g["cond"]["inputs"]["width"], g["cond"]["inputs"]["height"]) == tuple(size)
+               for g in (g_is6, g_is12, g_ish, g_is12f)) and size[0] * size[1] > 1.9e6)
     j_vs = make_job(70, "video", seconds=5, shape="landscape", model=None)
     j_vs.params.update(style=True, quality="high", refs=[{"kind": "image", "file": "ink.png", "slot": 0}])
     j_is = make_job(71, "image", model="h3", quality="fast")

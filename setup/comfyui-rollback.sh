@@ -18,7 +18,10 @@ TEMPLATES=${3:-0.11.100}
 DOCS=${4:-0.5.15}
 KITCHEN=${5:-0.2.40}
 cd ~/ComfyUI
-git status --short --untracked-files=no | grep -q . && { echo "ComfyUI has local edits to tracked files; not touching it"; exit 1; }
+# input/ and output/ are symlinks to /srv/comfyui-input and /mnt/hdd/comfyui-output (since 2026-11-11 / 11-26), so
+# their tracked placeholders (input/example.png, output/_output_images_will_be_put_here) always show as deleted
+git status --short --untracked-files=no -- . ':(exclude)input' ':(exclude)output' | grep -q . &&
+    { echo "ComfyUI has local edits to tracked files; not touching it"; exit 1; }
 git checkout -q "$COMMIT"
 venv/bin/pip install -q "comfyui-frontend-package==$FRONTEND" "comfyui-workflow-templates==$TEMPLATES" \
     "comfyui-embedded-docs==$DOCS" "comfy-kitchen==$KITCHEN"
