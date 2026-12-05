@@ -34,6 +34,9 @@ MODELS = {
     # NoctQ Uncensored Realism v4.0 (tested 2026-11-02, outputs/noctq-2026-11-02): turbo LoRA fits; full = the
     # author's 25 steps CFG 3 + negative (more texture, ~2x time)
     "noctq": ("Qwen 2.1 · NoctQ (uncensored realism)", "qwen21", mw.QI21_NOCTQ),
+    # ChatR Labs Omni step 90k + its own Turbo 8 (user's call 2026-12-05, outputs/loras-2026-12-05): same speed as
+    # base (~13 s, edits ~21 s), draws "a dragon" without the upsampler; always 8 steps (no full mode)
+    "omni": ("Qwen 2.1 · Omni (ChatR, uncensored)", "qwen21", mw.QI21_OMNI),
     # MiniMax H3 renders one frame of its video model (tested 2026-10-31, OPTIMIZATIONS.md) at ~2 MP. "h3" = Pika
     # 6-step (quality full on it = 20 steps, as in /edit); "h3full" is always 20 steps, listed so people find it
     "h3": ("H3 · Pika 6-step (~1 min)", "h3img", H3IMG_UNET),
@@ -83,6 +86,7 @@ EDIT_RGBA_MODEL = "qwen21"
 EDIT_MODELS = {"qwen21base": "base Qwen 2.1 (default, ~19 s; best with 1-2 pictures; weaker at relights, restyles)",
                "qwen21": "redqw21 (unlocked, up to ~4 pictures; nudges the picture left each edit)",
                "noctq": "NoctQ (uncensored realism, ~19 s; full = 25 steps CFG 3, ~1 min)",
+               "omni": "Omni (ChatR, uncensored, ~21 s; always 8 steps, no full mode)",
                "h3": "H3 · Pika 6-step (best, ~1 min, +25 s per extra picture; 2+ pictures can zoom in)",
                "h3full": "H3 · 20 steps (most careful, ~2.5 min, a lot slower with many pictures)",
                "h3chroma": "H3 · Pika + chroma (~1 min; more illustrated, pushes restyles further)",
@@ -90,6 +94,7 @@ EDIT_MODELS = {"qwen21base": "base Qwen 2.1 (default, ~19 s; best with 1-2 pictu
 # the same for the /imagine model list, after the model's name
 IMAGINE_HINTS = {"qwen21base": "photo look unless you name a style", "qwen21": "photo look unless you name a style",
                  "noctq": "photo look; full = CFG 3, negative works",
+                 "omni": "photo look; uncensored; no full mode",
                  "h3": "plain sentences", "h3full": "plain sentences",
                  "h3chroma": "sentences or tags, illustrated, good anthro",
                  "h3image": "photos, paintings, text; weak anthro"}
@@ -227,7 +232,11 @@ VIDEO_LORAS = {"mystic": ("Mystic XXX V5 (NSFW anatomy)", "mystic", 1.0),
                "hmrealism": ("HMNSFW Extreme Realism (realistic NSFW)", "hmrealism", 1.0),
                "hmrealism-light": ("HMNSFW Realism light (0.6, closer to Pika)", "hmrealism", 0.6),
                "furry": ("Furry epoch 31 (3D furry-art look)", "furry", 1.0),
-               "furry-light": ("Furry light (0.6, closer to Pika)", "furry", 0.6)}
+               "furry-light": ("Furry light (0.6, closer to Pika)", "furry", 0.6),
+               # user's file, tested 2026-12-05 (outputs/loras-2026-12-05/frieren): all keys load, no time cost;
+               # Frieren anime TV-series look (flat cel shading, her outfit details), doesn't turn other characters
+               # into Frieren; 0.6 looked close to 1.0, so no light variant (user's call: keep the list short)
+               "frieren": ("Frieren H3 V1 (Frieren anime look)", "frieren", 1.0)}
 # /imagine and /edit `lora` option for the Qwen 2.1 models (user's call 2026-11-07): key -> (choice name, make-workflows
 # QI21_EXTRA_LORAS key, strength), chained after the few-step LoRAs (or on the 25-step graph at full quality)
 # Tested 2026-11-07 (outputs/furrylora-2026-11-07): works on base, redqw21 (split copy) and NoctQ, no time cost; pushes
@@ -346,8 +355,11 @@ def image(p, anima_prefix=""):
         # text-to-image prompts, plus transparency wording when asked for; full = 25 steps without a LoRA
         prompt, fast, route_notes = mw.qwen21_route(prompt, edit=bool(refs))
         notes += route_notes  # keep the LoRA / character skip notes from above
-        if quality == "full":
+        own_turbo = unet in mw.QI21_OWN_TURBO  # Omni: always its ChatR turbo 8-step (mw.qwen21), no upsampler
+        if quality == "full" or own_turbo:
             notes = [n for n in notes if not n.startswith("short prompt")]
+        if quality == "full" and own_turbo:
+            notes.append("Qwen 2.1 · Omni runs its own 8-step turbo only, so full quality ran the usual 8 steps")
         # NoctQ full = its author's CFG 3 + negative (then the user's negative works too)
         cfg3 = unet == mw.QI21_NOCTQ and quality == "full"
         g = mw.qwen21(unet, edit=len(refs), turbo=quality != "full", prompt=prompt, fast=fast,
@@ -360,6 +372,8 @@ def image(p, anima_prefix=""):
             g[f"img{i}"]["inputs"]["image"] = r["file"]
         if refs and hires:
             g["cond"]["inputs"]["resolution"] = 1536  # edits take their size from the first picture at this area
+            if own_turbo:  # ChatR's schedule depends on the output's area (text-to-image: set with the latent below)
+                g["sigmas"]["inputs"]["sigmas"] = mw.qi21_chatr_sigmas(1536, 1536)
     elif family == "anima":
         # without a rating tag the finetunes drift NSFW even on harmless prompts, so always send one
         if p.get("rating") and not re.search(r"\b(safe|general|sensitive|questionable|nsfw|explicit)\b", prompt, re.I):
@@ -433,6 +447,8 @@ def image(p, anima_prefix=""):
         if hires and family == "qwen21":  # Qwen 2.1 renders 2K natively, so hi-res is just a bigger canvas
             w, h = round(w * 1.5 / 16) * 16, round(h * 1.5 / 16) * 16
         g["latent"]["inputs"].update(width=w, height=h)
+        if family == "qwen21" and unet in mw.QI21_OWN_TURBO:
+            g["sigmas"]["inputs"]["sigmas"] = mw.qi21_chatr_sigmas(w, h)
     if "sampler" in g and g["sampler"].get("inputs", {}).get("cfg") == 1.0 \
             and g.get("neg", {}).get("class_type") == "CLIPTextEncode":
         # CFG 1 ignores negative: skip running the text encoder (e.g. 9B MOSS / 4B Krea) a second time after switches

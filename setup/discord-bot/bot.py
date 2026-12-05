@@ -1225,7 +1225,7 @@ VIDEO_QUALITY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs
 VIDEO_QUALITY_HELP = "With `style` only: normal (6 steps, ~2-3 min) or high (12 steps, ~4 min, keeps brushwork)"
 HIGH_NEEDS_STYLE = "\n-# `quality: high` only applies to `style` transfer, so this ran at the normal 6 steps."
 VIDEO_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.VIDEO_LORAS.items()]
-VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none): Mystic XXX, NSFW Anime, HMNSFW Realism, Furry"
+VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none): Mystic XXX, NSFW Anime, HMNSFW Realism, Furry, Frieren"
 MAX_MB = {"image": 20, "video": 100, "audio": 50}
 REF_SECONDS = 15        # Pika's limit for all reference videos together, and for all reference audio together
 
@@ -1806,7 +1806,7 @@ async def show_help(interaction: discord.Interaction):
         "Leave `model` empty to use the one that's already loaded: switching models adds 15-35 s of loading. "
         "The `model` list marks it as \"loaded, no wait\".\n"
         "Quality: **fast** is the default. **full** gives Anima models their real finetune style and makes the "
-        "negative prompt work (Qwen 2.1: 25 steps instead of 8; NoctQ: CFG 3, negative works too). **hi-res** "
+        "negative prompt work (Qwen 2.1: 25 steps instead of 8; NoctQ: CFG 3, negative works too; Omni: always 8). **hi-res** "
         "renders at 1.5x size (Anima, Krea 2 and Qwen 2.1; H3 · Image: 4 MP instead of 2).\n"
         f"{graphs.REALISM_WARNING}\n"
         f"Qwen 2.1 also auto-enhances short prompts ({graphs.mw.QI21_SHORT_WORDS} words or less, no quotes) for a richer "
@@ -1852,7 +1852,7 @@ async def show_help(interaction: discord.Interaction):
         "scene in that art style (not with start/end images). With `style`, `quality: high` runs 12 steps (~4 min "
         "for 5 s) instead of 6 (~2-3 min), which keeps painterly brushwork better. Videos take a few "
         "minutes, and there's a daily limit. `lora` adds an extra LoRA on top of Pika (Mystic XXX, NSFW Anime, "
-        "HMNSFW Realism, Furry), in /video_ref too. On /imagine and /edit, `lora` adds the Furry Enhancer to the "
+        "HMNSFW Realism, Furry, Frieren), in /video_ref too. On /imagine and /edit, `lora` adds the Furry Enhancer to the "
         "Qwen 2.1 models.\n"
         "**/video_ref** makes a clip from up to 5 references: pictures (characters, places, objects), "
         f"{LIMITS.get('max_ref_videos', 1)} video and up to 3 sounds (voice, music), plus an optional `style` "

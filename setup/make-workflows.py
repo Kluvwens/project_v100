@@ -4,6 +4,7 @@
 #   python3 make-workflows.py          (ComfyUI must be running on :8188)
 #   python3 make-workflows.py --run "<workflow name>" [seed]    (queue one graph directly, for testing)
 import json
+import math
 import os
 import re
 import urllib.request
@@ -272,6 +273,10 @@ H3_EXTRA_LORAS = {
     "nsfwanime": ("NSFW Anime H3 V16", dict.fromkeys(("fl2va", "ref2va"), "NSFW_ANIME_H3_V16-step00002250.safetensors")),
     "hmrealism": ("HMNSFW Extreme Realism", dict.fromkeys(("fl2va", "ref2va"), "HMNSFW-Extreme-Realism.safetensors")),
     "furry": ("Furry epoch 31", dict.fromkeys(("fl2va", "ref2va"), "furry_lora_epoch31.safetensors")),
+    # user's file, live in the bot 2026-12-05 (graphs.VIDEO_LORAS "frieren"): Frieren character/anime-style LoRA,
+    # rank 16, trained on fl2va (int8 pruned)
+    # with images + video + audio (musubi-tuner, 4,200 steps)
+    "frieren": ("Frieren H3 V1", dict.fromkeys(("fl2va", "ref2va"), "FRIEREN_H3_V1-step00004200.safetensors")),
 }
 
 
@@ -523,6 +528,24 @@ QI21_NOCTQ_NEG = ("artifacts, gpt-image, washed-out colors, low quality, low res
 QI21_TURBO_LORA = {QI21_UNET: "qwen_image_2.1_turbo_lora_split_bf16.safetensors",
                    QI21_BASE: "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors",
                    QI21_NOCTQ: "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors"}
+# ChatR Labs Omni (user's call 2026-12-05, tested in setup/qi21-omni-test.py, outputs/loras-2026-12-05): their merged
+# step-90,000 model (huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized, FP8-comfy = per-tensor scaled
+# fp8 like QI21_BASE, fused gate_up) with their own 8-step Turbo LoRA (Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1,
+# rank 64, DMD on the Omni merge). The official turbo breaks on it ("a dragon" became a person), so qwen21() always
+# uses the ChatR turbo on ChatR's schedule there, with no upsampler and no 25-step mode. The step-32,000 Omni LoRA
+# (chatrlabs-omni-lora-v0.1-bf16) is kept on the server but not used by the bot.
+QI21_OMNI = "qwen-image-2.1-step90000-FP8-comfy.safetensors"
+QI21_OWN_TURBO = {QI21_OMNI: "chatrlabs-omni-turbo-8step-fp32.safetensors"}
+
+
+def qi21_chatr_sigmas(w=1024, h=1024, steps=8):
+    """ChatR's turbo schedule: diffusers QwenImage21Pipeline's default (@80c7ed26: linspace(1, 1/N, N), mu from the
+    output's latent token count W/16 * H/16, Qwen/Qwen-Image-2.1 scheduler config: base/max_image_seq_len 256/8192,
+    base/max_shift 0.5/0.9, exponential time shift) with shift_terminal=None, then 0. 1 MP: 1.0, 0.933, 0.857, ..."""
+    seq = (w // 16) * (h // 16)
+    mu = 0.5 + (0.9 - 0.5) * (seq - 256) / (8192 - 256)
+    ts = [1.0 - i * (1.0 - 1.0 / steps) / (steps - 1) for i in range(steps)]
+    return ", ".join(f"{math.exp(mu) / (math.exp(mu) + (1 / t - 1)):.6f}" for t in ts) + ", 0.0"
 # Extra style LoRAs chained after the few-step LoRAs (key -> (title, file per unet)); fused-MLP files need the split
 # copy on redqw21, like the turbo LoRA. Furry Enhancer Qwen2.1 V1.5: the user's file (2026-11-07), a merge of
 # anime2real + FurryEnhancerQwen2.1V1 + anime2rV3 (rank 272 fp16, fused gate_up).
@@ -602,7 +625,11 @@ def qwen21(unet=QI21_UNET, edit=0, turbo=True, prompt=None, fast=QI21_DEFAULT_FA
     (KSampler euler/simple). CFG 1 either way, so the negative prompt does nothing (cfg/negative only change the
     25-step graph: NoctQ's author runs it at CFG 3 with QI21_NOCTQ_NEG). edit=N wires N reference
     images (img1..imgN, "the first image", "the second image"... in the prompt); the output takes the first
-    reference's aspect at ~1 MP, from TextEncodeQwenImage21's latent."""
+    reference's aspect at ~1 MP, from TextEncodeQwenImage21's latent. Models in QI21_OWN_TURBO (ChatR Omni) always
+    take their own turbo LoRA on qi21_chatr_sigmas() for 1 MP, whatever fast/turbo say (callers that render another
+    size reset g["sigmas"] with qi21_chatr_sigmas(w, h))."""
+    if unet in QI21_OWN_TURBO:
+        turbo, fast = True, "turbo"
     g = {
         "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
         "clip": {"class_type": "CLIPLoader", "inputs": {
@@ -617,6 +644,8 @@ def qwen21(unet=QI21_UNET, edit=0, turbo=True, prompt=None, fast=QI21_DEFAULT_FA
     up = float(fast[len("turbo+up"):]) if fast.startswith("turbo+up") else 0
     lora, sigmas = (QI21_TURBO_LORA.get(unet, QI21_TURBO_LORA[QI21_UNET]), QI21_SIGMAS) \
         if fast == "turbo" or up else QI21_FAST[fast]
+    if unet in QI21_OWN_TURBO:
+        lora, sigmas = QI21_OWN_TURBO[unet], qi21_chatr_sigmas()
     if turbo:
         g["lora"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
             "model": model, "lora_name": lora, "strength_model": 1.0}}
@@ -689,6 +718,8 @@ WORKFLOWS = {
     "Qwen 2.1 NoctQ - turbo 8 steps": qwen21(QI21_NOCTQ, fast="turbo"),
     "Qwen 2.1 NoctQ - 25 steps CFG 3": qwen21(QI21_NOCTQ, turbo=False, cfg=3.0, negative=QI21_NOCTQ_NEG),
     "Qwen 2.1 NoctQ - edit turbo 8 steps": qwen21(QI21_NOCTQ, edit=1, fast="turbo"),
+    "Qwen 2.1 Omni (ChatR step 90k) - ChatR turbo 8 steps": qwen21(QI21_OMNI),
+    "Qwen 2.1 Omni (ChatR step 90k) - edit ChatR turbo 8 steps": qwen21(QI21_OMNI, edit=1),
     "H3 - reference to video 20 steps": h3_r2v(),
     "H3 Pika Flex - text to video+audio 6-step": pika(),
     "H3 Pika Flex - reference to video 6-step": pika(ref=True),
