@@ -36,6 +36,22 @@
 
 #pragma once
 
+// V100 project tuning on top of 1Cat's kernel (2026-11-10; measurements and
+// reasoning in ../tune/NOTES.md). On by default; build with -DH3_STOCK_KERNEL
+// for the kernel exactly as imported (see UPSTREAM.md), e.g. for an A/B.
+//   H3_PERSIST_Q     the query tile is copied to shared memory once per block
+//                    instead of streamed from global memory for every key tile
+//   H3_LAZY_SOFTMAX  rows keep their softmax reference until a logit exceeds
+//                    it by 2^H3_LAZY_SLACK; row sums stay in registers
+//   H3_FOLD_SCALE    the logit scale is folded into the exp argument
+//   H3_FEWER_SYNCS   two barriers the lazy softmax makes redundant are dropped
+#ifndef H3_STOCK_KERNEL
+#define H3_PERSIST_Q
+#define H3_LAZY_SOFTMAX
+#define H3_FOLD_SCALE
+#define H3_FEWER_SYNCS
+#endif
+
 #include "cutlass/cutlass.h"
 #include "cutlass/fast_math.h"
 #include "cutlass/gemm/gemm.h"
@@ -471,6 +487,12 @@ struct H3FMHAKernel {
     int keys;
     int heads;
     float scale;
+    int64_t q_stride = 0;
+    int64_t k_stride = 0;
+    int64_t v_stride = 0;
+    int64_t q_batch_stride = 0;
+    int64_t k_batch_stride = 0;
+    int64_t v_batch_stride = 0;
     const int* block_indices = nullptr;
     const int* block_counts = nullptr;
     const int* block_sizes = nullptr;
@@ -491,13 +513,26 @@ struct H3FMHAKernel {
     {
       const int32_t threadblock_idx = blockIdx.x;
       const int group = blockIdx.y;
-      const int64_t stride = int64_t(params.heads) * 128;
+      const int batch_idx = group / params.heads;
+      const int head_idx = group % params.heads;
+      const int64_t o_stride = int64_t(params.heads) * 128;
+      const int64_t q_stride = params.q_stride ? params.q_stride : o_stride;
+      const int64_t k_stride = params.k_stride ? params.k_stride : o_stride;
+      const int64_t v_stride = params.v_stride ? params.v_stride : o_stride;
       const int64_t q_offset =
-          int64_t(group / params.heads) * params.queries * stride +
-          (group % params.heads) * 128;
-      const int64_t kv_offset =
-          int64_t(group / params.heads) * params.keys * stride +
-          (group % params.heads) * 128;
+          int64_t(batch_idx) * (params.q_batch_stride ? params.q_batch_stride
+                                                      : params.queries * q_stride) +
+          head_idx * 128;
+      const int64_t k_offset =
+          int64_t(batch_idx) * (params.k_batch_stride ? params.k_batch_stride
+                                                      : params.keys * k_stride) +
+          head_idx * 128;
+      const int64_t v_offset =
+          int64_t(batch_idx) * (params.v_batch_stride ? params.v_batch_stride
+                                                      : params.keys * v_stride) +
+          head_idx * 128;
+      const int64_t o_offset =
+          int64_t(batch_idx) * params.queries * o_stride + head_idx * 128;
       const GemmCoord problem_size0(params.queries, params.keys, 128);
       const GemmCoord problem_size1(params.queries, 128, params.keys);
 
@@ -513,8 +548,8 @@ struct H3FMHAKernel {
             -cutlass::platform::numeric_limits<ElementAccumulator>::infinity();
       }
 
-      ElementO* ptr_O = (params.output + q_offset) +
-                        TileParams::query_start(threadblock_idx) * stride;
+      ElementO* ptr_O = (params.output + o_offset) +
+                        int64_t(TileParams::query_start(threadblock_idx)) * o_stride;
       static_assert(kKeepOutputInRF);
       ElementOAccum* ptr_O_accum = nullptr;
       const int num_queries =
@@ -524,7 +559,7 @@ struct H3FMHAKernel {
       auto createOutputIter = [&](int col) -> typename MM1::OutputTileIterator {
         using OutputTileIterator = typename MM1::OutputTileIterator;
         return OutputTileIterator(
-            typename OutputTileIterator::Params{(int32_t)stride}, ptr_O,
+            typename OutputTileIterator::Params{(int32_t)o_stride}, ptr_O,
             typename OutputTileIterator::TensorCoord{num_queries,
                                                      problem_size1.n()},
             thread_id(), {0, col});
@@ -534,7 +569,7 @@ struct H3FMHAKernel {
           [&](int col) -> typename MM1::OutputTileIteratorAccum {
         using OutputTileIteratorAccum = typename MM1::OutputTileIteratorAccum;
         return OutputTileIteratorAccum(
-            typename OutputTileIteratorAccum::Params{(int32_t)stride},
+            typename OutputTileIteratorAccum::Params{(int32_t)o_stride},
             ptr_O_accum,
             typename OutputTileIteratorAccum::TensorCoord{num_queries,
                                                           problem_size1.n()},
@@ -557,7 +592,7 @@ struct H3FMHAKernel {
         auto q_ref = shared_storage.q.accum_ref();
         const ElementQ* q_tile =
             (params.q + q_offset) +
-            TileParams::query_start(threadblock_idx) * stride;
+            int64_t(TileParams::query_start(threadblock_idx)) * q_stride;
         constexpr int kLoads = kQueriesPerBlock * 128 / 8;
         CUTLASS_PRAGMA_UNROLL
         for (int i = thread_id(); i < kLoads; i += kThreadCount) {
@@ -566,7 +601,7 @@ struct H3FMHAKernel {
           uint64_t lo = 0, hi = 0;
           if (r < num_queries) {
             const uint64_t* src = reinterpret_cast<const uint64_t*>(
-                q_tile + int64_t(r) * stride + c);
+                q_tile + int64_t(r) * q_stride + c);
             lo = src[0];
             hi = src[1];
           }
@@ -603,8 +638,8 @@ struct H3FMHAKernel {
 
         auto prologueV = [&](int blockN) {
           typename MM1::Mma::IteratorB iterator_V(
-              typename MM1::IteratorB::Params{typename MM1::LayoutB(stride)},
-              (params.v + kv_offset) + iter_key_start * stride,
+              typename MM1::IteratorB::Params{typename MM1::LayoutB(v_stride)},
+              (params.v + v_offset) + int64_t(iter_key_start) * v_stride,
               {problem_size_1_k, problem_size_1_n}, thread_id(),
               cutlass::MatrixCoord{0, blockN * MM1::Mma::Shape::kN});
 
@@ -629,8 +664,8 @@ struct H3FMHAKernel {
         // Q is already in shared memory: stream K only.
         typename MM0::IteratorBQ iterator_B(
             typename MM0::IteratorBQ::Params{
-                typename MM0::MmaCore::LayoutB(stride)},
-            (params.k + kv_offset) + iter_key_start * stride,
+                typename MM0::MmaCore::LayoutB(k_stride)},
+            (params.k + k_offset) + int64_t(iter_key_start) * k_stride,
             {problem_size_0_k, problem_size_0_n}, thread_id(), {0, 0});
 
         typename MM0::MmaQ mma(shared_storage.q.accum_ref(),
@@ -645,29 +680,21 @@ struct H3FMHAKernel {
         auto gemm_k_iterations =
             (problem_size_0_k + MM0::Mma::Shape::kK - 1) / MM0::Mma::Shape::kK;
 
-#ifndef H3_ABL_NOMM0
         mma(gemm_k_iterations, accum, iterator_B, accum);
 #else
-        // measurement only: values the compiler can't fold, so the softmax
-        // after it still does its full work
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < int(accum.size()); ++i)
-          accum[i] = params.scale * float((i * 7 + thread_id() + key_tile) & 63);
-#endif
-#else
         ElementQ* ptr_Q = (params.q + q_offset) +
-                          TileParams::query_start(threadblock_idx) * stride;
+                          int64_t(TileParams::query_start(threadblock_idx)) * q_stride;
 
         // Construct iterators to A and B operands
         typename MM0::IteratorA iterator_A(
             typename MM0::IteratorA::Params(
-                typename MM0::MmaCore::LayoutA(stride)),
+                typename MM0::MmaCore::LayoutA(q_stride)),
             ptr_Q, {problem_size_0_m, problem_size_0_k}, thread_id(), {0, 0});
 
         typename MM0::IteratorB iterator_B(
             typename MM0::IteratorB::Params(
-                typename MM0::MmaCore::LayoutB(stride)),
-            (params.k + kv_offset) + iter_key_start * stride,
+                typename MM0::MmaCore::LayoutB(k_stride)),
+            (params.k + k_offset) + int64_t(iter_key_start) * k_stride,
             {problem_size_0_k, problem_size_0_n}, thread_id(), {0, 0});
 
         // Construct thread-scoped matrix multiply
@@ -682,9 +709,7 @@ struct H3FMHAKernel {
             (problem_size_0_k + MM0::Mma::Shape::kK - 1) / MM0::Mma::Shape::kK;
 
         // Compute threadblock-scoped matrix multiply-add
-#ifndef H3_ABL_NOMM0
         mma(gemm_k_iterations, accum, iterator_A, iterator_B, accum);
-#endif
 #endif  // H3_PERSIST_Q
 #if !(defined(H3_LAZY_SOFTMAX) && defined(H3_FEWER_SYNCS))
         // With the lazy softmax its own first barrier already separates MM0's
@@ -749,8 +774,8 @@ struct H3FMHAKernel {
         typename MM1::Mma::FragmentB prefetched_v;
         {
           typename MM1::IteratorB early_v(
-              typename MM1::IteratorB::Params{typename MM1::LayoutB(stride)},
-              params.v + kv_offset + iter_key_start * stride,
+              typename MM1::IteratorB::Params{typename MM1::LayoutB(v_stride)},
+              params.v + v_offset + int64_t(iter_key_start) * v_stride,
               {problem_size_1_k, problem_size_1_n}, thread_id(), {0, 0});
           early_v.set_residual_tile(problem_size_1_k <= MM1::Mma::Shape::kK);
           prefetched_v.clear();
@@ -758,7 +783,7 @@ struct H3FMHAKernel {
         }
         // Update `mi` from accum stored in registers
         // Also does accum[i] <- exp(accum[i] - mi)
-#if defined(H3_LAZY_SOFTMAX) && !defined(H3_ABL_NOSOFTMAX)
+#ifdef H3_LAZY_SOFTMAX
         if (keys_remaining >= kKeysPerBlock) {
           lazy_softmax<typename MM0::Mma::Operator::IteratorC, true>(
               accum_o, accum, mi, m_prime, out_rescale,
@@ -770,7 +795,7 @@ struct H3FMHAKernel {
               shared_storage.slow_tile, row_sums, lane_id(), warp_id(),
               keys_remaining, key_tile, iteratorC_tile_offset, params.scale);
         }
-#elif !defined(H3_ABL_NOSOFTMAX)
+#else
         if (keys_remaining >= kKeysPerBlock) {
           iterative_softmax<typename MM0::Mma::Operator::IteratorC, true>(
               accum_o, accum, mi, m_prime, s_prime, out_rescale,
@@ -784,7 +809,7 @@ struct H3FMHAKernel {
               warp_id(), keys_remaining, key_tile == 0, iteratorC_tile_offset,
               kSupportsBias ? 1.0f : params.scale);
         }
-#endif  // H3_ABL_NOSOFTMAX
+#endif  // H3_LAZY_SOFTMAX
 
         // Output results to shared-memory
         int warp_idx_mn_0 = warp_id() % (MM0::Mma::Base::WarpCount::kM *
@@ -793,10 +818,8 @@ struct H3FMHAKernel {
             cutlass::MatrixCoord{warp_idx_mn_0 % MM0::Mma::Base::WarpCount::kM,
                                  warp_idx_mn_0 / MM0::Mma::Base::WarpCount::kM};
 
-#ifndef H3_ABL_NOP2SMEM
         MM0::B2bGemm::accumToSmem(shared_storage.after_mm0.si, accum, lane_id(),
                                   output_tile_coords);
-#endif
 
         __syncthreads();
 
@@ -824,8 +847,8 @@ struct H3FMHAKernel {
           }
 
           typename MM1::Mma::IteratorB iterator_V(
-              typename MM1::IteratorB::Params{typename MM1::LayoutB(stride)},
-              (params.v + kv_offset) + iter_key_start * stride,
+              typename MM1::IteratorB::Params{typename MM1::LayoutB(v_stride)},
+              (params.v + v_offset) + int64_t(iter_key_start) * v_stride,
               {problem_size_1_k, problem_size_1_n}, thread_id(),
               cutlass::MatrixCoord{0, blockN * MM1::Mma::Shape::kN});
 
@@ -842,10 +865,8 @@ struct H3FMHAKernel {
             accum_o.clear();
           }
 
-#ifndef H3_ABL_NOMM1
           mma_pv(gemm_k_iterations, accum_o, iterator_V, accum_o,
                  &prefetched_v);
-#endif
           __syncthreads();
 
           if (kPreloadV && !kKeepOutputInRF && blockN + 1 < nBlockN) {
@@ -1001,26 +1022,6 @@ struct H3FMHAKernel {
   }
 
 #ifdef H3_LAZY_SOFTMAX
-#ifdef H3_FAST_EXP2
-  // 2^x by range reduction and a degree-5 polynomial: relative error about
-  // 2e-6, far below the FP16 rounding the result gets next. x below -126 is
-  // clamped; FP16 turns anything that small into 0 anyway.
-  CUTLASS_DEVICE static float fast_exp2(float x) {
-    x = fmaxf(x, -126.0f);
-    const float n = rintf(x);
-    const float f = (x - n) * 0.6931471805599453f;  // |f| <= 0.347
-    float p = 8.3333333333e-3f;
-    p = p * f + 4.1666666667e-2f;
-    p = p * f + 1.6666666667e-1f;
-    p = p * f + 0.5f;
-    p = p * f + 1.0f;
-    p = p * f + 1.0f;
-    return p * __int_as_float((int(n) + 127) << 23);
-  }
-#define H3_EXP2 fast_exp2
-#else
-#define H3_EXP2 exp2f
-#endif
   /* Online softmax with a lazy reference.
 
   The stock version re-derives every row's exact running maximum on every key
@@ -1052,10 +1053,12 @@ struct H3FMHAKernel {
         typename DefaultMmaAccumLambdaIterator<WarpIteratorC, accum_t,
                                                kThreadsPerWarp>::Iterator;
     constexpr float kLog2e = 1.4426950408889634074;
+    // log2 units. 4, 7, 10 and 13 ran at the same speed on real H3 tensors
+    // (the slow path is rare either way), so take the tightest: P <= 16.
 #ifndef H3_LAZY_SLACK
-#define H3_LAZY_SLACK 10.0f
+#define H3_LAZY_SLACK 4.0f
 #endif
-    constexpr accum_t kSlack = H3_LAZY_SLACK;  // log2 units
+    constexpr accum_t kSlack = H3_LAZY_SLACK;
     static_assert(kQueriesPerBlock % kNumWarpsPerBlock == 0, "");
     static constexpr int kLinesPerWarp = kQueriesPerBlock / kNumWarpsPerBlock;
     const accum_t kNegInf =
@@ -1154,7 +1157,7 @@ struct H3FMHAKernel {
           },
           [&](int accum_m, int accum_n, int idx) {
             frag[idx] = (FullKeys || accum_n < max_col)
-                            ? H3_EXP2(frag[idx] * c - ref)
+                            ? exp2f(frag[idx] * c - ref)
                             : accum_t(0.0);
             total += frag[idx];
           },
@@ -1272,11 +1275,7 @@ struct H3FMHAKernel {
           lane_offset, [&](int accum_m) { mi_row = mi[accum_m]; },
           [&](int accum_m, int accum_n, int idx) {
             frag[idx] = (FullKeys || accum_n < max_col)
-#ifdef H3_ABL_NOEXP
-                            ? (frag[idx] - mi_row)
-#else
                             ? exp2f(frag[idx] - mi_row)
-#endif
                             : accum_t(0.0);
           },
           [&](int accum_m) {});

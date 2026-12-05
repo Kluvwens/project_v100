@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
+#include <atomic>
 #include <cmath>
 #include <limits>
 
@@ -59,13 +60,13 @@ void launch_attention(at::Tensor const& q, at::Tensor const& k,
       batch_stride(q),
       batch_stride(k),
       batch_stride(v)};
-  static uint32_t configured = 0;
+  static std::atomic<uint32_t> configured{0};
   int dev = q.device().index();
   uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
-  if (!bit || !(configured & bit)) {
-    if constexpr (Keys == 128) {
-      // The 64-query tile uses 34,304 bytes/block. Prefer full shared-memory
-      // capacity for both query geometries without extra global storage.
+  if (!bit || !(configured.load(std::memory_order_acquire) & bit)) {
+    if constexpr (Keys == 128 || sizeof(typename Kernel::SharedStorage) > 48 * 1024) {
+      // The 64-query tile uses 34,304 bytes/block (and persisted-Q <128,64> uses ~69 KB).
+      // Prefer full shared-memory capacity without extra global storage.
       C10_CUDA_CHECK(cudaFuncSetAttribute(
           h3_flash_v100_d128<Queries, Keys>,
           cudaFuncAttributePreferredSharedMemoryCarveout, 100));
@@ -76,7 +77,7 @@ void launch_attention(at::Tensor const& q, at::Tensor const& k,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                sizeof(typename Kernel::SharedStorage)));
     }
-    configured |= bit;
+    configured.fetch_or(bit, std::memory_order_release);
   }
   h3_flash_v100_d128<Queries, Keys>
       <<<dim3((q.size(1) + Queries - 1) / Queries, q.size(0) * q.size(2)),
@@ -102,8 +103,9 @@ at::Tensor aligned_bsnd(const at::Tensor& tensor) {
                     (tensor.stride(1) >= tensor.size(2) * kHeadDim &&
                      tensor.stride(1) <= INT_MAX &&
                      tensor.stride(1) % 8 == 0);
+  // fmha.h treats batch_stride == 0 as "unset", so broadcast tensors (stride(0) == 0, B > 1) must materialize.
   const bool b_ok = tensor.size(0) == 1 ||
-                    (tensor.stride(0) >= 0 && tensor.stride(0) % 8 == 0);
+                    (tensor.stride(0) > 0 && tensor.stride(0) % 8 == 0);
   if (tensor.stride(3) == 1 && tensor.stride(2) == kHeadDim && s_ok && b_ok &&
       reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0) {
     return tensor;

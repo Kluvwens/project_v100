@@ -41,8 +41,37 @@ for s in (63, 777, 1024, 4099, 12345):
             out = fa.forward(q, k, v, scale, 0, qt)
             err32 = (out[:, :, :4].float() - ref32).abs().max().item()
             errsd = (out.float() - refsd).abs().max().item()
-            print(f"  S={s:6d} |qk|x{mag} q{qt:<3d}: max err vs fp32 {err32:.2e}, vs SDPA {errsd:.2e}, "
-                  f"finite {torch.isfinite(out).all().item()}")
+            ok = torch.isfinite(out).all().item() and err32 < 2e-2
+            print(f"  S={s:6d} |qk|x{mag} q{qt:<3d}: max err vs fp32 {err32:.2e}, vs SDPA {errsd:.2e}, finite {ok}")
+            assert ok, f"failed correctness for S={s} mag={mag} q{qt}: err32={err32}"
+
+# Strided QKV views (production layout from qkv_proj.split) and B>1 (contiguous + broadcast stride(0)==0)
+print("layout & batch checks (strided QKV views, B=2 contiguous, B=2 broadcast stride(0)==0)")
+for s in (777, 4099):
+    packed = torch.randn(1, s, 3 * H * D, device="cuda", dtype=torch.float16)
+    qs, ks, vs = (t.view(1, s, H, D) for t in packed.split(H * D, dim=-1))
+    assert qs.stride(1) == 3 * H * D and not qs.is_contiguous()
+    ref = sdpa(qs, ks, vs).float()
+    for qt in (64, 128):
+        out = fa.forward(qs, ks, vs, scale, 0, qt)
+        err = (out.float() - ref).abs().max().item()
+        print(f"  strided S={s:4d} q{qt:<3d}: max err vs SDPA {err:.2e}")
+        assert torch.isfinite(out).all() and err < 2e-2
+for label, make_b in (
+    ("B=2 contiguous", lambda: (torch.randn(2, 513, 8, D, device="cuda", dtype=torch.float16),
+                                torch.randn(2, 513, 8, D, device="cuda", dtype=torch.float16),
+                                torch.randn(2, 513, 8, D, device="cuda", dtype=torch.float16))),
+    ("B=2 broadcast k/v (stride0==0)", lambda: (torch.randn(2, 513, 8, D, device="cuda", dtype=torch.float16),
+                                                torch.randn(1, 513, 8, D, device="cuda", dtype=torch.float16).expand(2, -1, -1, -1),
+                                                torch.randn(1, 513, 8, D, device="cuda", dtype=torch.float16).expand(2, -1, -1, -1))),
+):
+    qb, kb, vb = make_b()
+    ref = sdpa(qb, kb, vb).float()
+    for qt in (64, 128):
+        out = fa.forward(qb, kb, vb, scale, 0, qt)
+        err = (out.float() - ref).abs().max().item()
+        print(f"  {label:30s} q{qt:<3d}: max err vs SDPA {err:.2e}")
+        assert torch.isfinite(out).all() and err < 2e-2
 
 
 def bench(fn, n=3):

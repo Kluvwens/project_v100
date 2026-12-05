@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
+#include <atomic>
 #include <cmath>
 #include <limits>
 
@@ -17,33 +18,30 @@
 namespace {
 using Half = cutlass::half_t;
 constexpr int kHeadDim = 128;
-#ifndef H3_FIX_HEADS
-#define H3_FIX_HEADS 14
-#endif
-#ifndef H3_FIX_S
-#define H3_FIX_S 12323
-#endif
 template <int Queries, int Keys>
 using KernelFor =
     typename cutlass::gemm::kernel::H3FMHA<Half, cutlass::arch::Sm70, true,
                                            Queries, Keys, kHeadDim>::FMHAKernel;
 
-template <int Queries, int Keys, bool Fixed>
+template <int Queries, int Keys>
 __global__ __launch_bounds__(Queries * 2, 1) void h3_flash_v100_d128(
     typename KernelFor<Queries, Keys>::DirectParams params) {
   extern __shared__ __align__(16) unsigned char storage[];
-  if constexpr (Fixed) {
-    params.heads = H3_FIX_HEADS;
-    params.queries = H3_FIX_S;
-    params.keys = H3_FIX_S;
-  }
   KernelFor<Queries, Keys> kernel;
   kernel(params,
          *reinterpret_cast<typename KernelFor<Queries, Keys>::SharedStorage*>(
              storage));
 }
 
-template <int Queries, int Keys, bool Fixed = false>
+int64_t row_stride(const at::Tensor& t) {
+  return t.size(1) == 1 ? int64_t(t.size(2)) * kHeadDim : t.stride(1);
+}
+
+int64_t batch_stride(const at::Tensor& t) {
+  return t.size(0) == 1 ? t.size(1) * row_stride(t) : t.stride(0);
+}
+
+template <int Queries, int Keys>
 void launch_attention(at::Tensor const& q, at::Tensor const& k,
                       at::Tensor const& v, at::Tensor& output, float scale) {
   using Kernel = KernelFor<Queries, Keys>;
@@ -55,21 +53,33 @@ void launch_attention(at::Tensor const& q, at::Tensor const& k,
       int(q.size(1)),
       int(k.size(1)),
       int(q.size(2)),
-      scale};
-  if constexpr (Keys == 128) {
-    // The 64-query tile uses 34,304 bytes/block. Prefer full shared-memory
-    // capacity for both query geometries without extra global storage.
-    C10_CUDA_CHECK(cudaFuncSetAttribute(
-        h3_flash_v100_d128<Queries, Keys, Fixed>,
-        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+      scale,
+      row_stride(q),
+      row_stride(k),
+      row_stride(v),
+      batch_stride(q),
+      batch_stride(k),
+      batch_stride(v)};
+  static std::atomic<uint32_t> configured{0};
+  int dev = q.device().index();
+  uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
+  if (!bit || !(configured.load(std::memory_order_acquire) & bit)) {
+    if constexpr (Keys == 128 || sizeof(typename Kernel::SharedStorage) > 48 * 1024) {
+      // The 64-query tile uses 34,304 bytes/block (and persisted-Q <128,64> uses ~69 KB).
+      // Prefer full shared-memory capacity without extra global storage.
+      C10_CUDA_CHECK(cudaFuncSetAttribute(
+          h3_flash_v100_d128<Queries, Keys>,
+          cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    }
+    if constexpr (sizeof(typename Kernel::SharedStorage) > 48 * 1024) {
+      C10_CUDA_CHECK(
+          cudaFuncSetAttribute(h3_flash_v100_d128<Queries, Keys>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               sizeof(typename Kernel::SharedStorage)));
+    }
+    configured.fetch_or(bit, std::memory_order_release);
   }
-  if constexpr (sizeof(typename Kernel::SharedStorage) > 48 * 1024) {
-    C10_CUDA_CHECK(
-        cudaFuncSetAttribute(h3_flash_v100_d128<Queries, Keys, Fixed>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             sizeof(typename Kernel::SharedStorage)));
-  }
-  h3_flash_v100_d128<Queries, Keys, Fixed>
+  h3_flash_v100_d128<Queries, Keys>
       <<<dim3((q.size(1) + Queries - 1) / Queries, q.size(0) * q.size(2)),
          Kernel::kThreadCount, sizeof(typename Kernel::SharedStorage),
          at::cuda::getCurrentCUDAStream()>>>(params);
@@ -80,18 +90,27 @@ void dispatch_attention(at::Tensor const& q, at::Tensor const& k,
                         at::Tensor const& v, at::Tensor& output, float scale,
                         int selected) {
   if (selected == 128) {
-    if (q.size(1) == H3_FIX_S && k.size(1) == H3_FIX_S && q.size(2) == H3_FIX_HEADS)
-      launch_attention<Queries, 128, true>(q, k, v, output, scale);
-    else
-      launch_attention<Queries, 128>(q, k, v, output, scale);
+    launch_attention<Queries, 128>(q, k, v, output, scale);
   } else {
     launch_attention<Queries, 64>(q, k, v, output, scale);
   }
 }
 
-at::Tensor aligned_contiguous(const at::Tensor& tensor) {
+// Accept strided BSND views directly (e.g. q, k, v split out of packed [S, 3*H*D] qkv_proj) whenever each
+// [H, 128] slice is contiguous and 16-byte aligned; only clone when unaligned or transposed.
+at::Tensor aligned_bsnd(const at::Tensor& tensor) {
+  const bool s_ok = tensor.size(1) == 1 ||
+                    (tensor.stride(1) >= tensor.size(2) * kHeadDim &&
+                     tensor.stride(1) <= INT_MAX &&
+                     tensor.stride(1) % 8 == 0);
+  // fmha.h treats batch_stride == 0 as "unset", so broadcast tensors (stride(0) == 0, B > 1) must materialize.
+  const bool b_ok = tensor.size(0) == 1 ||
+                    (tensor.stride(0) > 0 && tensor.stride(0) % 8 == 0);
+  if (tensor.stride(3) == 1 && tensor.stride(2) == kHeadDim && s_ok && b_ok &&
+      reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0) {
+    return tensor;
+  }
   auto result = tensor.contiguous();
-  // contiguous() may preserve a contiguous view with an unaligned offset.
   if (reinterpret_cast<uintptr_t>(result.data_ptr()) % 16 != 0)
     result = result.clone();
   return result;
@@ -130,10 +149,10 @@ at::Tensor h3_flash_attention_forward(at::Tensor q, at::Tensor k, at::Tensor v,
   TORCH_CHECK(q.size(1) <= INT_MAX && k.size(1) <= INT_MAX &&
                   groups64 <= 65535 && blocks64 <= INT_MAX,
               "H3 attention shape exceeds kernel index limits");
-  q = aligned_contiguous(q);
-  k = aligned_contiguous(k);
-  v = aligned_contiguous(v);
-  auto output = at::empty_like(q);
+  q = aligned_bsnd(q);
+  k = aligned_bsnd(k);
+  v = aligned_bsnd(v);
+  auto output = at::empty(q.sizes(), q.options());
   // Keep small/refiner requests on the previous arithmetic path. Large
   // self-attention reuses each Q fragment across twice as many keys.
   int selected =
