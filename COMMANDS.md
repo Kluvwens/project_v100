@@ -100,8 +100,11 @@ The bot starts each one on its own when a job for that card comes in. The script
 | Start or restart ComfyUI (32 GB card) | `ssh alara@v100.local "bash ~/start-comfy.sh"` |
 | Start or restart ComfyUI (16 GB card) | `ssh alara@v100.local "bash ~/start-comfy16.sh"` |
 | Stop ComfyUI | `ssh alara@v100.local "tmux kill-session -t =comfy"` (16 GB card: `-t =comfy16`; the `=` stops `comfy` from matching `comfy16`) |
-| Start the LLM (stops the 32 GB card's ComfyUI first) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-llm.sh"` |
-| Stop the LLM | `ssh alara@v100.local "tmux kill-session -t llm"` |
+| Start the LLM — `llama-volta` (`Qwen3.8-27B`, ~50 t/s) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-llm.sh"` |
+| Start the LLM — `RustingStrata` (`Qwen4-35B-A3B` GGUF, ~103–127 t/s, vision + `/api/unload`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-strata.sh"` |
+| Start the LLM — `ninfer-v100` (`Qwen4-35B-A3B` `.ninfer`, ~143–222 t/s, vision + `O_DIRECT` NVMe) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh"` |
+| Start the LLM — `ninfer-v100` lean text-only (no vision, 6.5 GiB RAM, ~12 s boot) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer-novision.sh"` |
+| Stop the LLM | `ssh alara@v100.local "tmux kill-session -t =llm"` |
 | Watch one live (Ctrl-B then D to leave it running) | `ssh -t alara@v100.local "tmux attach -t =comfy"` (or `=comfy16`, `llm`) |
 
 While the LLM is running, video and H3 jobs wait with "GPU is busy" and start once the LLM is stopped. The 16 GB card's image jobs keep running.

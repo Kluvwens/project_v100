@@ -151,7 +151,7 @@ To recheck correctness and speed against SDPA:
 
 ## LLM: Qwen3.8-27B on llama.cpp (V100 fork)
 
-- **Fork:** `mistrjirka/llama.cpp`, branch `v100-optimized` (commit `3739705b1`).
+- **Fork:** `mistrjirka/llama.cpp`, branch `v100-optimized` (commit `7be506e43`, updated 2026-12-05 from `3739705b1`).
   - Cloned and built at `~/llm/llama-volta` using the fork's SM70 guide: CUDA 12.9, arch 70, CUDA graphs, no web UI.
   - The build took ~10 min. `cmake` and `ninja` come from the small venv `~/llm/tools`, so no sudo was needed.
   - OpenSSL wasn't found, so only llama.cpp's own HTTPS model downloads are disabled.
