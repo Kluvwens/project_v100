@@ -18,7 +18,7 @@
 
 ## ComfyUI
 
-- **Location:** ComfyUI `0.45.0` (`989d93d0d`) at `~/ComfyUI` (venv), updated 2026-10-30 for the SOL VAE and 2026-11-10 for MiniMax-H3-Image. Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
+- **Location:** ComfyUI `0.47.0`+ (master `43fe2cb06`) at `~/ComfyUI` (venv), updated 2026-10-30 for the SOL VAE, 2026-11-10 for MiniMax-H3-Image and 2026-12-07 for dynamic-VRAM fixes and H3 sequential context windows (regression check: all 26 bot test outputs and the Pika clip byte-identical to v0.45, same times). Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
 - **Start:** `bash ~/start-comfy.sh` runs it in tmux session `comfy` on :8188 on the 32 GB card, with `--fp16-unet` by default. The log is at `~/comfy.log`. Since 2026-11-24, `bash ~/start-comfy16.sh` runs a second one on the 16 GB card (tmux `comfy16`, :8189, `~/comfy16.log`, own output/temp/user folders). The bot sends video and H3 jobs to the first one and all other image models to the second (see `setup/discord-bot/README.md`).
 - **comfy_kitchen:** the `cuda` and `triton` backends are off, because ComfyUI wants cu130. The eager backend handles nvfp4/fp8 dequantization.
 

@@ -214,7 +214,15 @@ STYLE_FITS = {"subtle": ("subtle (default): a light nudge toward the picture's l
 STYLE_GUIDANCE = {"fast": 9.0, "hires": 9.0, "full": 12.0}
 CHAR_AND_STYLE_CONFLICT ="SnapRef can't combine a character picture and a style picture in one image yet, so the style picture was skipped"
 VIDEO_SHAPES ={"landscape": (864, 480), "portrait": (480, 864)}
-VIDEO_FRAMES = {5: 124, 10: 243}
+VIDEO_FRAMES = {5: 124, 10: 243, 20: 481}
+# /video seconds 20 (owner only, user's call 2026-12-07): MiniMaxH3ContextWindows, 124-frame windows, 39 overlap,
+# pyramid fuse, every Pika step sampled window by window (sequential_steps 6, carry 5 frames). Tested 2026-12-07
+# (OPTIMIZATIONS.md, outputs/ctx20-2026-12-07): ~11 min on the 32 GB card, continuous, no looping (FreeNoise alone
+# replays the prompt per window); the prompt's events can all happen in the first ~5 s. Text-to-video only: start/end
+# images, style and references aren't tested with windows. Needs ComfyUI after 4fecde519 (2026-12-05).
+LONG_SECONDS = 20
+LONG_CONTEXT = {"context_length": 124, "context_overlap": 39, "fuse_method": "pyramid", "freenoise": True,
+                "split_conds_to_windows": False, "sequential_steps": 6, "carry_frames": 5}
 VIDEO_QUALITIES = {
     "normal": "normal (Pika 6 steps, ~2-3 min; default)",
     "high": "high (style only: Pika 12 steps, ~4 min, keeps brushwork)",
@@ -501,6 +509,10 @@ def video(p):
         if refs:
             del g["img1"], g["cond"]["inputs"]["ref_images.ref_image_0"]
         g["cond"]["inputs"].update(prompt=h3_prompt(p), width=w, height=h, length=VIDEO_FRAMES[p["seconds"]])
+    if VIDEO_FRAMES[p["seconds"]] > LONG_CONTEXT["context_length"] * 2:  # longer than 10 s: context windows
+        g["ctx"] = {"class_type": "MiniMaxH3ContextWindows",
+                    "inputs": {"model": g["guider"]["inputs"]["model"], **LONG_CONTEXT}}
+        g["guider"]["inputs"]["model"] = ["ctx", 0]
     g["noise"]["inputs"]["noise_seed"] = p["seed"]
     g["save"]["inputs"]["filename_prefix"] = "discord/video"
     for key in ("first", "last"):

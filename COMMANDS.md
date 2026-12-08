@@ -108,13 +108,17 @@ While the LLM is running, video and H3 jobs wait with "GPU is busy" and start on
 
 ### ComfyUI updates and rollback
 
-ComfyUI was updated on 2026-10-30 (commit 87c0efc2 → b5a43215) for the SOL VAE, and on 2026-11-10 (b5a43215 → v0.45.0, 989d93d0d; frontend 1.58.5, templates 0.11.105, docs 0.5.16, comfy-kitchen 0.2.41) for MiniMax-H3-Image. `comfyui-rollback.sh` with no arguments goes back to b5a43215, which can't load H3-Image: take the `h3image` model out of `graphs.py` first. Our custom work (`v100_fp16`, the FlashAttention-V100 build, the bot, the workflows) lives outside ComfyUI's git checkout, so updates and rollbacks don't touch it. Check that the bot queue is empty first.
+ComfyUI was updated on 2026-10-30 (commit 87c0efc2 → b5a43215) for the SOL VAE, and on 2026-11-10 (b5a43215 → v0.45.0, 989d93d0d; frontend 1.58.5, templates 0.11.105, docs 0.5.16, comfy-kitchen 0.2.41) for MiniMax-H3-Image, and on 2026-12-07 (v0.45.0 → master 43fe2cb06, v0.47.0 + 3 weeks; frontend 1.61.13, templates 0.11.127, docs 0.5.18, comfy-kitchen 0.2.42, comfy-aimdo 0.6.2) for dynamic-VRAM fixes and H3 sequential context windows. `comfyui-rollback.sh` with no arguments goes back to v0.45.0 (989d93d0d). Going further back to b5a43215 means H3-Image can't load: take the `h3image` model out of `graphs.py` first. Our custom work (`v100_fp16`, the FlashAttention-V100 build, the bot, the workflows) lives outside ComfyUI's git checkout, so updates and rollbacks don't touch it. Check that the bot queue is empty first.
 
 | What | Command |
 |---|---|
 | Which version is running | `ssh alara@v100.local "cd ~/ComfyUI && git log -1 --format='%h %cd' --date=short"` |
 | Roll back to the pre-update version (and restart) | `ssh alara@v100.local "bash ~/comfyui-rollback.sh"` |
-| Roll back to another version | `ssh alara@v100.local "bash ~/comfyui-rollback.sh <commit> <frontend-version> <templates-version>"` |
+| Roll back to another version | `ssh alara@v100.local "bash ~/comfyui-rollback.sh <commit> <frontend> <templates> <docs> <comfy-kitchen> <comfy-aimdo>"` (older points listed at the top of the script) |
+| Same-seed regression run before/after an update (both cards, every bot model + an edit each + a Pika clip, ~8 min) | `ssh alara@v100.local "tmux new -d -s regress 'bash ~/comfy-regress.sh TAG'"` → `~/discord-bot/test-out.TAG/{big,small}` + `.log` |
+| Compare two regression runs | `ssh alara@v100.local "cd ~/discord-bot && ~/ComfyUI/venv/bin/python -I ~/img-diff.py test-out.A/small test-out.B/small"` |
+
+The rollback script restarts only the 32 GB card's ComfyUI; restart the 16 GB one too (`tmux kill-session -t =comfy16; bash ~/start-comfy16.sh`). The first H3 job after a ComfyUI start differs from later same-seed runs (LoRA fp8 cache); compare cold with cold.
 
 **If you roll back to 87c0efc2:** that version can't load the SOL VAE, which the workflows and the bot use since 2026-10-30. Point `vae_name` in `make-workflows.py` `h3()` back to `minimax_h3_video_vae_fp16.safetensors` (deleted 2026-10-31 to save space; re-download it first with the `wget` line at the top of `comfyui-rollback.sh`), re-run `make-workflows.py`, and restart the bot.
 

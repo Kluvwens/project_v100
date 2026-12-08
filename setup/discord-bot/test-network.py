@@ -625,6 +625,41 @@ async def main():
        and all(len(str(o.description)) <= 100 for o in (*bot.video.parameters, *bot.video_ref.parameters))
        and all(len(v) <= 100 for v in G.VIDEO_QUALITIES.values()))
 
+    # 18. owner-only 20 s /video (2026-12-07): MiniMaxH3ContextWindows, all 6 steps sequential; others see 5/10 only
+    g_v20 = G.video({"prompt": "A fox trots.", "seconds": 20, "shape": "landscape", "quality": "normal", "seed": 42,
+                     "lora": "mystic"})
+    g_v10 = G.video({"prompt": "A fox trots.", "seconds": 10, "shape": "landscape", "quality": "normal", "seed": 42})
+    ok("20 s video: 481 frames, context windows (sequential 6 steps) between the LoRAs and the guider; 10 s has none",
+       g_v20["cond"]["inputs"]["length"] == 481 and g_v20["ctx"]["class_type"] == "MiniMaxH3ContextWindows"
+       and g_v20["ctx"]["inputs"]["sequential_steps"] == 6 and g_v20["ctx"]["inputs"]["model"] == ["mystic", 0]
+       and g_v20["guider"]["inputs"]["model"] == ["ctx", 0] and "ctx" not in g_v10
+       and bot.TIMEOUTS["video"][20] >= 30 * 60)
+    owner, other = MagicMock(), MagicMock()
+    owner.id, other.id = next(iter(bot.ADMIN_IDS), 1), 987654321
+    ok("seconds autocomplete: owner gets 5/10/20, others 5/10; the 20 s choice name fits 100 chars",
+       [c.value for c in bot.seconds_choices(owner)] == [5, 10, 20]
+       and [c.value for c in bot.seconds_choices(other)] == [5, 10] and len(bot.LONG_CHOICE.name) <= 100)
+    bot.queue.clear()
+    inter20 = MagicMock()
+    inter20.user = other
+    inter20.guild = None
+    inter20.response.is_done = lambda: False
+    inter20.response.send_message = AsyncMock()
+    inter20.channel.id = 1
+    inter20.channel.send = failing(None)  # no status post, so nothing un-serializable lands in state.json
+    real_refusal = bot.refusal
+    bot.refusal = lambda *a, **k: None  # the daily-limit / DM checks aren't what's tested here
+    try:
+        p20 = {"prompt": "A fox trots.", "seconds": 20, "shape": "landscape", "quality": "normal", "seed": 1,
+               "lora": None}
+        await bot.submit(inter20, "video", p20)
+    finally:
+        bot.refusal = real_refusal
+    ok("Again on an owner's 20 s video by someone else runs 10 s with a note",
+       p20["seconds"] == 10 and len(bot.queue) == 1 and bot.queue[0].params["seconds"] == 10
+       and "owner only" in str(inter20.response.send_message.call_args))
+    bot.queue.clear()
+
     print(f"\nall {len(passed)} checks passed")
 
 

@@ -3,7 +3,8 @@
 # 6-step schedule (lcm + ManualSigmas). Giving a step count switches to BasicScheduler/simple with that many steps.
 #   python3 h3-test.py [width height seconds [steps]]
 # Env overrides: H3_SEED, H3_LORA (file), H3_LORA_STRENGTH, H3_SAMPLER, H3_EASYCACHE (reuse threshold, adds the
-# EasyCache node), e.g. another distill LoRA at 4 steps:
+# EasyCache node), H3_CTX (context windows, see below), H3_PROMPT, H3_PREFIX (output filename prefix),
+# e.g. another distill LoRA at 4 steps:
 #   H3_LORA=<file>.safetensors H3_LORA_STRENGTH=0.75 H3_SAMPLER=er_sde python3 h3-test.py 864 480 5 4
 import json
 import os
@@ -20,7 +21,12 @@ LORA_STRENGTH = float(os.environ.get("H3_LORA_STRENGTH", "1.0"))
 SAMPLER = os.environ.get("H3_SAMPLER", "lcm" if STEPS is None else "res_multistep")
 EASYCACHE = os.environ.get("H3_EASYCACHE")
 SEED = int(os.environ.get("H3_SEED", "42"))
-MODEL = ["16", 0] if EASYCACHE else ["2", 0]
+# H3_CTX="length,overlap[,sequential_steps[,carry_frames[,fuse]]]" (real frames, 17n+5) adds MiniMaxH3ContextWindows
+# for clips longer than one window; sequential_steps/carry_frames need ComfyUI after 2026-12-05 (4fecde519)
+CTX = os.environ.get("H3_CTX")
+MODEL = ["17", 0] if CTX else ["16", 0] if EASYCACHE else ["2", 0]
+PROMPT_OVERRIDE = os.environ.get("H3_PROMPT")
+PREFIX = os.environ.get("H3_PREFIX", "video/h3_test")
 
 # Snap to H3's 17k+5 frame grid at 24 fps (same formula as the official template).
 frames = max(5, round(SECS * 24))
@@ -31,7 +37,7 @@ PROMPT = (
     "waves rolling in behind it, sand kicking up under its paws, handheld tracking shot, warm "
     "afternoon light. Audio: crashing waves, seagulls, the dog's paws thudding on wet sand, "
     "a light upbeat acoustic guitar underneath. No text, subtitles or watermarks."
-)
+) if not PROMPT_OVERRIDE else PROMPT_OVERRIDE
 
 wf = {
     "1": {"class_type": "UNETLoader", "inputs": {
@@ -57,12 +63,18 @@ wf = {
     "13": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["11", 0], "vae": ["5", 0]}},
     "14": {"class_type": "CreateVideo", "inputs": {"images": ["12", 0], "audio": ["13", 0], "fps": 24.0}},
     "15": {"class_type": "SaveVideo", "inputs": {
-        "video": ["14", 0], "filename_prefix": "video/h3_test", "format": "auto", "format.codec": "auto"}},
+        "video": ["14", 0], "filename_prefix": PREFIX, "format": "auto", "format.codec": "auto"}},
 }
 if EASYCACHE:
     wf["16"] = {"class_type": "EasyCache", "inputs": {
         "model": ["2", 0], "reuse_threshold": float(EASYCACHE), "start_percent": 0.15, "end_percent": 0.95,
         "verbose": True}}
+if CTX:
+    c = CTX.split(",")
+    wf["17"] = {"class_type": "MiniMaxH3ContextWindows", "inputs": {
+        "model": ["16", 0] if EASYCACHE else ["2", 0], "context_length": int(c[0]), "context_overlap": int(c[1]),
+        "fuse_method": c[4] if len(c) > 4 else "pyramid", "freenoise": True, "split_conds_to_windows": False,
+        "sequential_steps": int(c[2]) if len(c) > 2 else 0, "carry_frames": int(c[3]) if len(c) > 3 else 5}}
 
 
 def call(path, data=None):
@@ -76,7 +88,7 @@ def call(path, data=None):
 
 
 print(f"H3 test: {W}x{H}, {SECS}s -> {length} frames, {STEPS or 'Pika 6'} steps, {SAMPLER}, {LORA} @ {LORA_STRENGTH}"
-      + (f", EasyCache {EASYCACHE}" if EASYCACHE else ""))
+      + (f", EasyCache {EASYCACHE}" if EASYCACHE else "") + (f", context windows {CTX}" if CTX else ""))
 pid = call("/prompt", {"prompt": wf})["prompt_id"]
 t0 = time.time()
 while True:

@@ -49,7 +49,7 @@ STATE = os.path.join(HERE, "state.json")      # the queue and the running job, s
 PENDING = os.path.join(HERE, "pending")       # /video attachments of saved jobs not yet sent to ComfyUI
 PENDING_GRACE_SECONDS = 10 * 60               # unclaimed pending/ files younger than this may still be in submit()
 NO_PINGS = discord.AllowedMentions.none()
-TIMEOUTS = {"image": 15 * 60, "video": {5: 25 * 60, 10: 45 * 60}}
+TIMEOUTS = {"image": 15 * 60, "video": {5: 25 * 60, 10: 45 * 60, 20: 60 * 60}}
 # What a Discord call raises when the network is down. discord.py only wraps HTTP replies in HTTPException; a Wi-Fi
 # or DNS drop comes out as a plain aiohttp/OS error (2026-10-31, job #163: one raised out of a status edit, the bot
 # reported it as "lost the connection to the image server" and dropped a job ComfyUI was still rendering).
@@ -483,6 +483,10 @@ async def submit(interaction, kind, params, uploads=(), ack=""):
         # Again / the menus under an owner's 8 or 16 MP result, pressed by someone else
         params["quality"] = "hires"
         ack += "\n-# 8 and 16 MP are for the owner only, so this one runs at hi-res (4 MP)."
+    if kind == "video" and params.get("seconds") == graphs.LONG_SECONDS and interaction.user.id not in ADMIN_IDS:
+        # Again under an owner's 20 s video, pressed by someone else
+        params["seconds"] = 10
+        ack += f"\n-# {graphs.LONG_SECONDS} s videos are for the owner only, so this one is 10 s."
     guild = interaction.guild
     job = Job(next_id, interaction.user, interaction.channel, kind, params,
               guild.filesize_limit if guild else 10 * 1024 * 1024, list(uploads),
@@ -1220,6 +1224,9 @@ async def imagine_quality_autocomplete(interaction: discord.Interaction, current
 
 
 SECONDS_CHOICES = [app_commands.Choice(name="5 seconds", value=5), app_commands.Choice(name="10 seconds", value=10)]
+# /video's seconds is autocomplete so the owner (config admin_ids) also sees 20 s; /video_ref keeps the fixed 5/10
+LONG_CHOICE = app_commands.Choice(name=f"{graphs.LONG_SECONDS} seconds (owner only, ~11 min; plain text-to-video, "
+                                       "pace the prompt, events can end early)", value=graphs.LONG_SECONDS)
 VIDEO_SHAPE_CHOICES = [app_commands.Choice(name=f"{k} ({w}x{h})", value=k) for k, (w, h) in graphs.VIDEO_SHAPES.items()]
 VIDEO_QUALITY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs.VIDEO_QUALITIES.items()]
 VIDEO_QUALITY_HELP = "With `style` only: normal (6 steps, ~2-3 min) or high (12 steps, ~4 min, keeps brushwork)"
@@ -1258,13 +1265,18 @@ def file_name(a, ext):
                        quality=VIDEO_QUALITY_HELP,
                        lora=VIDEO_LORA_HELP,
                        seed="Reuse a seed to get the same video again")
-@app_commands.choices(seconds=SECONDS_CHOICES, shape=VIDEO_SHAPE_CHOICES, quality=VIDEO_QUALITY_CHOICES,
-                      lora=VIDEO_LORA_CHOICES)
+@app_commands.choices(shape=VIDEO_SHAPE_CHOICES, quality=VIDEO_QUALITY_CHOICES, lora=VIDEO_LORA_CHOICES)
 async def video(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000], seconds: int = 5,
                 shape: str | None = None, start_image: discord.Attachment | None = None,
                 end_image: discord.Attachment | None = None, style: discord.Attachment | None = None,
                 quality: str = "normal", lora: str | None = None,
                 seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+    allowed = [c.value for c in seconds_choices(interaction.user)]
+    if seconds not in allowed:
+        return await answer(interaction, f"`seconds` can be {', '.join(map(str, allowed))}.")
+    if seconds == graphs.LONG_SECONDS and (style or start_image or end_image):
+        return await answer(interaction, f"{graphs.LONG_SECONDS} s videos are text-to-video only for now: drop the "
+                                         "start/end image or style, or pick 5 or 10 seconds.")
     if style and (start_image or end_image):
         return await answer(interaction, "A `style` reference uses Reference-to-Video mode and can't be combined "
                                          "with `start_image` / `end_image` — pick one.")
@@ -1306,6 +1318,15 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
         params["quality"], ack = "normal", ack + HIGH_NEEDS_STYLE
     params["shape"] = shape or orientation or "landscape"
     await submit(interaction, "video", params, uploads, ack)
+
+
+def seconds_choices(user):
+    return SECONDS_CHOICES + ([LONG_CHOICE] if user.id in ADMIN_IDS else [])
+
+
+@video.autocomplete("seconds")
+async def video_seconds_autocomplete(interaction: discord.Interaction, current: str):
+    return [c for c in seconds_choices(interaction.user) if current.lower() in c.name.lower()]
 
 
 @bot.tree.command(name="video_ref", description="Make a video from reference pictures, videos or sounds (plus optional style transfer)")

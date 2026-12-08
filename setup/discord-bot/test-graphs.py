@@ -1,6 +1,6 @@
 # Run the bot's graphs straight through ComfyUI, without Discord, and save the results to test-out/.
 #   venv/bin/python test-graphs.py              every image model at fast quality, plus hi-res and full
-#   [LORA=mystic|nsfwanime|…] venv/bin/python test-graphs.py video [start] [end]  one 5 s portrait Pika clip, from
+#   [SECONDS=5|10|20 SHAPE=…] [LORA=mystic|nsfwanime|…] venv/bin/python test-graphs.py video [start] [end]  one 5 s portrait Pika clip, from
 #                                               start/end images (LORA: a graphs.VIDEO_LORAS key, also for ref)
 #   [REF_PIXELS=n SEED=n TAG=x] venv/bin/python test-graphs.py ref FILE...  one 5 s Pika reference clip (pictures, videos, sounds
 #                                               by extension, shrunk with media.py like the bot does)
@@ -11,7 +11,7 @@
 #   [QUALITY=fast|full|hires SEED=n NEGATIVE=…] venv/bin/python test-graphs.py imagine MODEL "PROMPT" [shape]   one /imagine
 #   [QUALITY=fast|full|hires|8mp|16mp MODEL=h3|h3full|h3chroma|h3image|qwen21base|qwen21 SHAPE=wide…] venv/bin/python test-graphs.py edit "PROMPT" PICTURE [PICTURE2…]
 #                                               one /edit
-#   COMFY_URL=http://127.0.0.1:8189 runs on the 16 GB card's ComfyUI (default :8188, the 32 GB card); LANE=small|big
+#   TEST_OUT=dir saves there instead of test-out/. COMFY_URL=http://127.0.0.1:8189 runs on the 16 GB card's ComfyUI (default :8188, the 32 GB card); LANE=small|big
 #   limits the every-model run to that card's models (graphs.lane)
 import asyncio
 import os
@@ -22,7 +22,7 @@ import graphs
 import media
 from comfy import Comfy
 
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-out")
+OUT = os.environ.get("TEST_OUT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-out")
 ANIMA = "1girl, solo, fox girl, orange hair, fox ears, green hooded cloak, standing on a cliff, sunset"
 SCENE = "A red fox adventurer in a green cloak stands on a mossy cliff at golden hour, painterly fantasy art."
 TEXT = 'A cozy bookshop on a rainy evening, a hand-painted sign reads "MOSS & PAGES". Cinematic photograph.'
@@ -71,7 +71,7 @@ async def main():
             args = sys.argv[2:]
             p = {"prompt": "The camera slowly pushes in as the fox adventurer turns and walks along the cliff "
                            "path, cloak blowing in the wind. Audio: wind, footsteps on gravel, distant birds.",
-                 "seconds": 5, "shape": "portrait", "quality": os.environ.get("QUALITY", "normal"),
+                 "seconds": int(os.environ.get("SECONDS", 5)), "shape": os.environ.get("SHAPE", "portrait"), "quality": os.environ.get("QUALITY", "normal"),
                  "seed": int(os.environ.get("SEED", 42)), "lora": os.environ.get("LORA")}
             if os.environ.get("STYLE"):
                 with open(os.environ["STYLE"], "rb") as f:
@@ -84,11 +84,11 @@ async def main():
                 with open(path, "rb") as f:
                     png, _ = media.image(f.read())
                 p[key] = await c.upload(png, "test-" + os.path.basename(path) + ".png")
-            name = "pika-" + p["shape"] + ("-style" if p.get("style") else "") + \
+            name = "pika-" + p["shape"] + (f"-{p['seconds']}s" if p["seconds"] != 5 else "") + ("-style" if p.get("style") else "") + \
                 (f"-{p['quality']}" if p["quality"] != "normal" else "") + \
                 "".join(f"-{k[:-6]}" for k in ("first_frame", "last_frame") if k in p) + \
                 (f"-{p['lora']}" if p["lora"] else "")
-            await run(c, name, graphs.video(p), 1800)
+            await run(c, name, graphs.video(p), 3600)
         elif sys.argv[1:2] == ["imagine"]:
             p = {"prompt": sys.argv[3], "model": sys.argv[2], "shape": sys.argv[4] if len(sys.argv) > 4 else "square",
                  "quality": os.environ.get("QUALITY", "fast"), "negative": os.environ.get("NEGATIVE", ""),
