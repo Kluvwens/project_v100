@@ -262,6 +262,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--threads", type=int, default=14)
+    ap.add_argument("--name", default="Qwen4-35B-A3B-Unbound-Q4_K_M",
+                    help="artifact name (v1.1 was built 2026-12-09 as Qwen4-35B-A3B-Unbound-v1.1-Q4_K_M)")
     args = ap.parse_args()
 
     global _GGML_LIB, _THREADS
@@ -322,7 +324,7 @@ def main() -> int:
                 model,
                 recipe,
                 args.out,
-                name="Qwen4-35B-A3B-Unbound-Q4_K_M",
+                name=args.name,
                 provenance=provenance,
                 device="cpu",
                 progress=progress,

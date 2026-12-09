@@ -107,7 +107,8 @@ The bot starts each one on its own when a job for that card comes in. The script
 | Stop ComfyUI | `ssh alara@v100.local "tmux kill-session -t =comfy"` (16 GB card: `-t =comfy16`; the `=` stops `comfy` from matching `comfy16`) |
 | Start the LLM — `llama-volta` (`Qwen3.8-27B`, ~50 t/s) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-llm.sh"` |
 | Start the LLM — `RustingStrata` (`Qwen4-35B-A3B` GGUF, ~103–127 t/s, vision + `/api/unload`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-strata.sh"` |
-| Start the LLM — `ninfer-v100` (`Qwen4-35B-A3B` `.ninfer`, ~143–222 t/s, vision + `O_DIRECT` NVMe) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh"` |
+| Start the LLM — `ninfer-v100` (`Qwen4-35B-A3B` Unbound **v1.0** `.ninfer`, ~143–222 t/s, vision + `O_DIRECT` NVMe) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh"` |
+| Same, Unbound **v1.1** from the HDD archive (~3 min load; tested 2026-12-09, not better) | `ssh alara@v100.local "tmux kill-session -t =comfy; EXTRA_ARGS='--ngram-volume /home/alara/models/llm/qwen4-unbound-ninfer/qwen4-35b-a3b-unbound-q4km-vision.ninfer.ngram' bash ~/start-ninfer.sh /mnt/hdd/llm/qwen4-unbound-v1.1/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
 | Start the LLM — `ninfer-v100` lean text-only (no vision, 6.5 GiB RAM, ~12 s boot) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer-novision.sh"` |
 | Start the LLM — `ninfer-v100` with **Inkling-2-Mini-Unbound v3.1** (exact build, ~100–148 t/s, vision, model name `inkling`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-inkling.sh"` |
 | Stop the LLM | `ssh alara@v100.local "tmux kill-session -t =llm"` |
