@@ -109,6 +109,7 @@ The bot starts each one on its own when a job for that card comes in. The script
 | Start the LLM — `RustingStrata` (`Qwen4-35B-A3B` GGUF, ~103–127 t/s, vision + `/api/unload`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-strata.sh"` |
 | Start the LLM — `ninfer-v100` (`Qwen4-35B-A3B` `.ninfer`, ~143–222 t/s, vision + `O_DIRECT` NVMe) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh"` |
 | Start the LLM — `ninfer-v100` lean text-only (no vision, 6.5 GiB RAM, ~12 s boot) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer-novision.sh"` |
+| Start the LLM — `ninfer-v100` with **Inkling-2-Mini-Unbound v3.1** (exact build, ~100–148 t/s, vision, model name `inkling`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-inkling.sh"` |
 | Stop the LLM | `ssh alara@v100.local "tmux kill-session -t =llm"` |
 | Watch one live (Ctrl-B then D to leave it running) | `ssh -t alara@v100.local "tmux attach -t =comfy"` (or `=comfy16`, `llm`) |
 
