@@ -21,6 +21,7 @@
 #   V100_ATTN_DUMP=dir      save q/k/v of a few H3 self-attention calls to dir/attn_NNNN.pt (real tensors for
 #                           setup/h3attn/tune/bench_tune.py). V100_ATTN_DUMP_CALLS=0,12,... picks which calls,
 #                           counted over the kernel's calls since startup (50 per sampling step)
+# Ideogram 4/4.6 need no fp32 islands: plain fp16 matched a true fp32 run at 42.4 dB PSNR (2026-12-09)
 import contextlib
 import glob
 import importlib.util
@@ -38,7 +39,9 @@ import comfy.supported_models as supported_models
 # MiniMaxH3Image (ComfyUI >= v0.45) subclasses MiniMaxH3 and its model reuses the same blocks, so the H3 patch
 # covers it; listed so it keeps fp16 if it ever gets its own dtype list
 YUE2_FP16 = os.environ.get("V100_YUE2_FP16", "1") != "0"
-PATCH_MODELS = ["MiniMaxH3", "MiniMaxH3Image", "MOSSImage", "QwenImage21"] + (["YuE2"] if YUE2_FP16 else [])
+# Ideogram46 subclasses Ideogram4 (both [bf16, fp32] upstream); listed separately in case it gets its own list
+PATCH_MODELS = (["MiniMaxH3", "MiniMaxH3Image", "MOSSImage", "QwenImage21", "Ideogram4", "Ideogram46"]
+                + (["YuE2"] if YUE2_FP16 else []))
 F16, F32 = torch.float16, torch.float32
 MLP_CHUNK_ROWS = 8192  # bounds the fp32 SwiGLU temporaries (~0.5 GB per half at H3's ffn width)
 DEBUG = os.environ.get("V100_FP16_DEBUG") == "1"
@@ -397,6 +400,32 @@ def _patch_moss_debug():
     MOSS.TextBlock.forward = text_block_forward
 
 
+def _patch_ideogram4_debug():
+    # Ideogram 4/4.6: sandwich norms (attention_norm2/ffn_norm2) bound each branch before the residual add, so plain
+    # fp16 may hold; this reports the first block whose SwiGLU product, branch outputs or residual goes non-finite
+    import comfy.ldm.ideogram4.model as IDEO
+    import comfy.ldm.lumina.model as LUMINA
+
+    orig_block = IDEO.Ideogram4TransformerBlock.forward
+    orig_ff = LUMINA.FeedForward.forward
+
+    def block_forward(self, x, *args, **kwargs):
+        out = orig_block(self, x, *args, **kwargs)
+        if not torch.isfinite(out).all():
+            idx = kwargs.get("transformer_options", {}).get("block_index", id(self) % 100000)
+            _check(f"Ideogram4 block {idx}", out)
+        return out
+
+    def ff_forward(self, x):
+        _check("Ideogram4/Lumina FeedForward input", x)
+        out = orig_ff(self, x)
+        _check("Ideogram4/Lumina FeedForward output", out)
+        return out
+
+    IDEO.Ideogram4TransformerBlock.forward = block_forward
+    LUMINA.FeedForward.forward = ff_forward
+
+
 if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
     for name in PATCH_MODELS:
         cls = getattr(supported_models, name, None)
@@ -424,6 +453,10 @@ if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
             _patch_moss_debug()
         except (ImportError, AttributeError) as e:
             logging.warning(f"[v100_fp16] MOSS-Image debug hooks not applied: {e}")
+        try:
+            _patch_ideogram4_debug()
+        except (ImportError, AttributeError) as e:
+            logging.warning(f"[v100_fp16] Ideogram 4 debug hooks not applied: {e}")
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}

@@ -185,6 +185,20 @@ H3 renders **one frame** for text-to-image or editing. Recipe from the Civitai "
 | to try | NAG node (`ComfyUI-Anima-NAG`) | negative prompts at CFG 1 (turbo) |
 | optional | community VAEs: HDR VAE (also for Krea 2), QwenimageVAE_liquid1087 v7 | need a Civitai login to download |
 
+## Ideogram 4.6 (9.3B DiT, tested 2026-12-09)
+
+Full notes, files and numbers: `IDEOGRAM-4.6.md`. Test scripts `setup/ideogram46-test.py` (one job, any TE/UNET/card)
+and the bot's `test-graphs.py imagine ideogram46 …` / `MODEL=ideogram46 … edit`.
+
+| Status | What | Result |
+|---|---|---|
+| ✅ **applied 2026-12-09** | **fp16 compute** (`Ideogram4` / `Ideogram46` in `v100_fp16` `PATCH_MODELS`; upstream lists only bf16/fp32) | Same fp8 weights vs a true fp32 run: **42.4 dB PSNR**, no non-finite values under `V100_FP16_DEBUG`; fp32 **11.1 s/step vs 3.0** at 1.5 MP. No fp32 islands needed (sandwich norms) |
+| ✅ **applied 2026-12-09** | **fp8_scaled DiT** built from the official bf16 (`to_fp8_scaled.py`, Comfy-Org `ideogram4_fp8_scaled` layer list via `remote-header.py`) | 9.29 GB vs 18.6 GB; seed-level drift vs bf16 (20.5 dB), text identical; bf16-as-fp16 is 4 % faster per step but needs 17.7 GB |
+| ✅ **applied 2026-12-09** | **fp8_scaled Qwen3-VL-8B** (official bf16 → `bf16_to_fp16.py` → fp8 with Comfy-Org's layout) on the **16 GB card** | DiT + encoder don't fit together; dynamic VRAM swaps them and the card matches the 32 GB one: **1 MP 28 s, 2 MP 52 s, 4 MP 159 s**, edits 1 MP ~32 s, 2 MP 64 s, 2 pictures 39 s. fp16 / fp8 / nvfp4 encoders: same picture, seed-level drift |
+| 🔎 measured | **Magic Prompt** speed per encoder | nvfp4 **3.1** tokens/s, fp8 **5.7**, fp16 **8.9**; the LoRA costs nothing, the V100 dequantizes/reads all 8B weights per token. T2I = two generations (~1000+ tokens): ~3 min on fp8, so opt-in (`ideogram46magic`) |
+| ❌ no effect | dropping Ideogram's all-open attention mask | outputs byte-identical, same speed: the mask path isn't taken for one prompt |
+| to try | FlashAttention-V100 for head_dim 256 | at 4 MP attention is ~7.5 of 13 s/step (PyTorch mem-efficient kernel, ~23 TFLOPS); our kernel only does head_dim 128 |
+
 ## Qwen-Image 2.1 (redqw21 UNLOCKED V2 fp8 finetune, tested 2026-10-31)
 
 | Status | What | Notes |
