@@ -20,9 +20,10 @@ CTX=${CTX:-131072}
 KV=${KV:-q8}
 MTP=${MTP:-2}
 AUTO_UNLOAD=${AUTO_UNLOAD:-0}
+ALLOWED_HOSTS=${ALLOWED_HOSTS:-v100.local}   # Host names besides localhost; add the IP (comma-separated) if v100.local does not resolve
 EXTRA_ARGS=${EXTRA_ARGS:-}
 
-ARGS="--gpu --backend cuda --device $DEVICE --model $MODEL --alias qwen --ctx $CTX --kv $KV --mtp $MTP --addr 0.0.0.0:8080 --allowed-hosts v100.local"
+ARGS="--gpu --backend cuda --device $DEVICE --model $MODEL --alias qwen --ctx $CTX --kv $KV --mtp $MTP --addr 0.0.0.0:8080 --allowed-hosts $ALLOWED_HOSTS"
 [ -n "$PLE" ] && [ -f "$PLE" ] && ARGS="$ARGS --ple $PLE"
 [ -n "$MMPROJ" ] && [ -f "$MMPROJ" ] && ARGS="$ARGS --mmproj $MMPROJ"
 [ "$AUTO_UNLOAD" -gt 0 ] 2>/dev/null && ARGS="$ARGS --auto-unload $AUTO_UNLOAD"

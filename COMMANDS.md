@@ -58,6 +58,11 @@ The USB Wi-Fi adapter's firmware can lock up during long uploads (it did on 2026
 |---|---|
 | Did it reset anything? | `ssh alara@v100.local "journalctl -u wifi-watchdog --no-pager \| tail"` |
 | Reinstall it (after editing `setup/wifi-watchdog.*`) | `ssh -t alara@v100.local sudo bash /home/alara/install-wifi-watchdog.sh` |
+| Band and signal now | `ssh alara@v100.local "iw dev wlx58d812ba32d8 link"` (5 GHz: freq 5xxx) |
+
+Since 2026-12-08 two more Wi-Fi settings are in place:
+- **The adapter's deep power save is off.** `/etc/modprobe.d/rtw88.conf` sets `rtw88_core disable_lps_deep=Y`; it's step 1b of `setup/headless.sh`. Check it with `cat /sys/module/rtw88_core/parameters/disable_lps_deep`, which should say `Y`.
+- **The link is pinned to 5 GHz.** `setup/pin-5ghz.sh` (`~/pin-5ghz.sh`) adds `band: 5GHz` to `/etc/netplan/60-wifi.yaml`. Pinned, the box has no 2.4 GHz fallback, so if it drops off the network after a router change, undo the pin with `ssh -t alara@v100.local "sudo cp /etc/netplan/60-wifi.yaml.bak /etc/netplan/60-wifi.yaml && sudo netplan apply"`. That `.bak` is the copy from the 2026-12-08 run; the updated script saves to `.pre-5ghz` instead.
 
 ## Shroud fans (ARCTIC fan controller, since 2026-11-25)
 
@@ -108,6 +113,12 @@ The bot starts each one on its own when a job for that card comes in. The script
 | Watch one live (Ctrl-B then D to leave it running) | `ssh -t alara@v100.local "tmux attach -t =comfy"` (or `=comfy16`, `llm`) |
 
 While the LLM is running, video and H3 jobs wait with "GPU is busy" and start once the LLM is stopped. The 16 GB card's image jobs keep running.
+
+The bot treats the card as busy only while `:8080/health` answers. That has two consequences:
+- **Run `/pause` before starting an LLM.** ninfer takes ~20–30 s to load, and `/health` may not answer during that time, so a video job arriving then could start ComfyUI on the same card.
+- **To give the card back, stop the tmux `=llm` session.** RustingStrata's `/api/unload` and `AUTO_UNLOAD` free the VRAM but keep `/health` answering, so jobs go on waiting. With `AUTO_UNLOAD`, the next chat request also loads the model again, even if ComfyUI has the card by then.
+
+RustingStrata accepts only the `v100.local` name (and localhost). If you reach the box by its IP address, start it with `ALLOWED_HOSTS=v100.local,<ip> bash ~/start-strata.sh`.
 
 ### ComfyUI updates and rollback
 

@@ -21,7 +21,7 @@ import sys
 import time
 import urllib.request
 
-# Build ~8k-token multi-fact log with 4 hidden facts (one later superseded)
+# Build ~24k-token multi-fact log (23,741 prompt tokens on Qwen4) with 4 hidden facts (one later superseded)
 _LOG_LINES = []
 for _i in range(1, 361):
     if _i == 42:
@@ -206,7 +206,7 @@ CASES = [
     },
     {
         "id": "long_multi_fact",
-        "category": "Long Context / Multi-Fact + Supersede (~8k tok)",
+        "category": "Long Context / Multi-Fact + Supersede (~24k tok)",
         "temp": 0.0,
         "max_tokens": 4096,
         "prompt": (
@@ -367,7 +367,7 @@ def score_case(cid, content):
             ("Brownson_or_Milwaukee_Deep", r"brownson|milwaukee"),
             ("Bach", r"\bbach\b"),
             ("Thimphu", r"\bthimphu\b"),
-            ("SIGKILL_9", r"\b9\b"),
+            ("SIGKILL_9", r"(?m)^\W*8\W.*\b9\b"),  # on answer line 8 (a bare \b9\b also hit the "9." list number)
             ("corundum", r"corundum"),
             ("clavicle", r"clavicle"),
             ("Titan", r"\btitan\b"),
@@ -382,7 +382,7 @@ def score_case(cid, content):
     elif cid == "engram_tech_specs":
         expected = [
             ("4096-bit", r"4096"),
-            ("6144 KiB / 6 MiB L2", r"6144|6\s*m(i)?b"),
+            ("6144 KiB / 6 MiB L2", r"6144|(?<![\d.])6\s*mi?b"),  # not "16 MB"
             ("16x16x16 WMMA", r"16\s*[x×]\s*16\s*[x×]\s*16|8\s*[x×]\s*8\s*[x×]\s*4|4\s*[x×]\s*4\s*[x×]\s*4"),
             ("Python 3.7", r"3\.7"),
             ("apophenia", r"apophenia"),
@@ -490,7 +490,7 @@ def score_case(cid, content):
     return {"passed": passed, "total": len(checks), "checks": checks}
 
 
-def run_vision(base_url, model, img_path):
+def run_vision(base_url, model, img_path, expect="fox"):
     with open(img_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("ascii")
     ext = os.path.splitext(img_path)[1].lower().lstrip(".")
@@ -505,7 +505,7 @@ def run_vision(base_url, model, img_path):
     res = chat_stream(base_url, model, messages, 512, 0.0)
     low = res["content"].lower()
     checks = [
-        ("mentions_fox", "fox" in low),
+        (f"mentions_{expect}", expect.lower() in low),
         ("non_empty", len(res["content"]) > 30),
     ]
     res["score"] = {"passed": sum(1 for _, ok in checks if ok), "total": len(checks), "checks": checks}
@@ -519,6 +519,8 @@ def main():
     ap.add_argument("--label", required=True)
     ap.add_argument("--json-out", required=True)
     ap.add_argument("--vision-img", default=None)
+    ap.add_argument("--vision-expect", default="fox",
+                    help="word the description must contain (fox for v100_ref_fox.png; lighthouse for the lighthouse test)")
     args = ap.parse_args()
 
     model = query_model_id(args.url, args.model)
@@ -545,7 +547,7 @@ def main():
 
     if args.vision_img and os.path.exists(args.vision_img):
         try:
-            vres = run_vision(args.url, model, args.vision_img)
+            vres = run_vision(args.url, model, args.vision_img, args.vision_expect)
             sc = vres["score"]
             tot_pass += sc["passed"]
             tot_checks += sc["total"]
