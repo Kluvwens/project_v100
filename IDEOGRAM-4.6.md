@@ -73,8 +73,25 @@ portrait, "OPEN LATE" neon sign): 21 s, text exact.
 | fp8_scaled | 5.7 | ~3 min (estimate) |
 | fp16 | 8.9 | ~2 min (estimate) |
 
-The LoRA itself costs nothing; the slowness is the V100 dequantizing / reading all 8B weights per token. Good captions
-(detailed JSON), but too slow to be on by default.
+The LoRA itself costs nothing; the slowness is ComfyUI's decode loop (fp8 dequantized for every token, Python
+overhead per step; it already keeps a KV cache).
+
+**Since 2026-12-09 23:13 UTC Magic Prompt runs on llama.cpp** (custom node `setup/ideogram_magic_fast`,
+`Ideogram46MagicPromptFast`): fox astronaut T2I job 46 s (was 248 s), edit 39 s.
+- `setup/ideogram-magic-merge.py` merges the LoRA (alpha 32 / rank 128, all 36 LLM layers + vision blocks and mergers)
+  into the fp8 encoder dequantized to fp16, as an HF folder (config/tokenizer from `Qwen/Qwen3-VL-8B-Instruct`); then
+  llama-volta's `convert_hf_to_gguf.py` (F16 + `--mmproj`) and `llama-quantize` (built on 2026-12-09) Q4_K_M.
+  In `~/models/llm/ideogram46-magic/`: `magic-q4_k_m.gguf` 5.0 GB, `magic-mmproj-f16.gguf` 1.2 GB.
+- The node unloads ComfyUI's models, starts `llama-server` on a free port on the card that ComfyUI uses (inherits
+  `CUDA_VISIBLE_DEVICES`; up in ~2.5 s), runs ComfyUI's own `Ideogram46MagicPrompt.execute` with a stand-in clip
+  (same system prompts, raw Qwen template for T2I, chat API with pictures for edits), then stops the server.
+  The fp8 encoder without the LoRA still encodes the caption; the LoRA file and the old node stay unused.
+- Speeds on the 32 GB card (two-step T2I, greedy): Q8_0 74 t/s (~16-20 s), Q6_K 75 t/s, **Q4_K_M 97 t/s (~13-15 s)**.
+  All three kept the quoted text exactly ("GRAND OPENING", "SATURDAY", "2 CROISSANTS FOR $5").
+- Check vs ComfyUI (greedy, fox astronaut): the same scene and wording at the start (orange-red fox, white suit,
+  observation deck of a small research station, distant planet), later details differ (fp8 vs Q8 rounding).
+- Test tools: `setup/ideogram-magic-test.py` (timings against a running llama-server). Leftovers in
+  `~/ideogram46/magic/` (hf 17 GB, F16 / Q8_0 / Q6_K GGUFs ~31 GB) can go once Q4 has run a while.
 
 ## In the bot
 
@@ -82,7 +99,8 @@ The LoRA itself costs nothing; the slowness is the V100 dequantizing / reading a
   ~1.9 min (shape's aspect); edits: pictures up to 1 MP (fast) or 2 MP (full/hi-res), output = picture 1's size,
   Snapback; measured through the bot graphs before the D256 kernel: edit 1 MP 32 s, 2 pictures 39 s, 1792x1024 64 s
   (edit hint now ~30 s / ~55 s).
-- `ideogram46magic` "Ideogram 4.6 + Magic Prompt (~4 min)": the same plus Magic Prompt (fox astronaut 1 MP: 248 s).
+- `ideogram46magic` "Ideogram 4.6 + Magic Prompt (~45 s)": the same plus Magic Prompt (fox astronaut 1 MP: 46 s on
+  llama.cpp since 2026-12-09; was 248 s).
   In `NO_AUTO_MODELS`, and `bot.can_steal` never moves it to the 32 GB card.
 - fp8 DiT + fp8 encoder (`make-workflows.ideogram46()`, `IDEO_*`); `make-workflows.to_ui()` now writes V3 dynamic
   combos (ResizeImageMaskNode, ReferenceMultiLatent) like the frontend, which also filled in SaveVideo/SaveAudioAdvanced

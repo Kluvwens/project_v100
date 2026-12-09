@@ -541,8 +541,8 @@ def h3image(edit=0, prompt=None, width=1440, height=1440, ref_mp=2.0, sigma_shif
 # Comfy-Org's qwen3vl_8b_fp8_scaled layout (setup/get-ideogram46.sh, IDEOGRAM-4.6.md). fp16 compute matches fp32
 # (42.4 dB). Tested on the 16 GB card (DiT and encoder swap in and out): 1 MP 21 s, 2 MP 41 s, 4 MP 108 s; edit 1 MP
 # ~28 s (attention on the D256 FlashAttention-V100 build since 2026-12-09; SDPA: 25 / 51 / 157 / 32 s). Magic Prompt
-# (LoRA on the encoder writes Ideogram's JSON caption; text to image = two generations) runs at
-# ~5.7 tokens/s on the fp8 encoder, ~3 min, so it is opt-in.
+# (LoRA on the encoder writes Ideogram's JSON caption; text to image = two generations) ran at ~5.7 tokens/s in
+# ComfyUI (~3 min); since 2026-12-09 it runs on llama.cpp (Ideogram46MagicPromptFast, ~97 tokens/s, ~15 s).
 IDEO_UNET = "ideogram_4.6_fp8_scaled.safetensors"
 IDEO_TE = "qwen3vl_8b_fp8_scaled.safetensors"
 IDEO_VAE = "flux2-vae.safetensors"
@@ -576,12 +576,12 @@ def ideogram46(edit=0, magic=False, prompt=None, width=1024, height=1536, steps=
             "images": ["decode", 0], "filename_prefix": "v100_ideogram46_edit" if edit else "v100_ideogram46"}},
     }
     if magic:
-        g["magic_lora"] = {"class_type": "LoraLoader", "inputs": {
-            "model": ["unet", 0], "clip": ["clip", 0], "lora_name": IDEO_MAGIC_LORA,
-            "strength_model": 0.0, "strength_clip": 1.0}, "title": "Magic Prompt LoRA (encoder only)"}
-        g["magic"] = {"class_type": "Ideogram46MagicPrompt", "inputs": {
-            "clip": ["magic_lora", 1], "prompt": g["pos"]["inputs"]["text"], "seed": 0, "max_length": 2048,
-            "temperature": 0.7, "top_k": 20, "top_p": 0.8}, "title": "Magic Prompt (~3 min on a V100)"}
+        # since 2026-12-09: the LoRA merged into a Q4_K_M GGUF on a per-job llama-server (custom node
+        # setup/ideogram_magic_fast), ~15 s instead of ~4 min; ComfyUI's Ideogram46MagicPrompt + LoraLoader
+        # (IDEO_MAGIC_LORA) did the same at ~5.7 tokens/s
+        g["magic"] = {"class_type": "Ideogram46MagicPromptFast", "inputs": {
+            "prompt": g["pos"]["inputs"]["text"], "seed": 0, "max_length": 2048,
+            "temperature": 0.7, "top_k": 20, "top_p": 0.8}, "title": "Magic Prompt (llama.cpp, ~15 s)"}
         g["pos"]["inputs"]["text"] = ["magic", 0]
         g["pos"].pop("title")
     if not edit:
