@@ -1,0 +1,83 @@
+# Ideogram 4.6 (`ideogram-ai/Ideogram-4.6-dev`) on the V100s
+
+**Last updated:** 2026-12-09
+**Status:** live in the bot since 2026-12-09 19:18 UTC on the **16 GB card** (user's call): `/imagine` + `/edit` models
+`ideogram46` and `ideogram46magic`; sidebar workflows "Ideogram 4.6 - …". Started by Neon (research), finished by Claude.
+
+## What changed on the server
+
+- **ComfyUI** 43fe2cb06 → **56af7a596** (master 2026-12-09, has `7f20a415b` "Support Ideogram 4.6"); pip: templates
+  0.11.128, embedded-docs 0.5.19, comfy-kitchen 0.2.43. Regression (`~/comfy-regress.sh v047-56af` vs `v047-a`): all
+  27 images and the Pika clip **byte-identical**, same times. Upstream's H3 MLP chunking doesn't touch us (v100_fp16
+  replaces `DiTBlock.forward`).
+- **Rollback:** `~/comfyui-rollback.sh` now defaults to 43fe2cb06 (v0.45 989d93d0d moved to "Older points"; it can't
+  load Ideogram 4.6).
+- **v100_fp16:** `Ideogram4` / `Ideogram46` added to `PATCH_MODELS` (upstream lists only bf16/fp32, which is fp32 on a
+  V100). `V100_FP16_DEBUG=1` also checks every Ideogram block and the Lumina SwiGLU for non-finite values.
+
+## Files (`~/ComfyUI/models`)
+
+| File | Size | Source |
+|---|---:|---|
+| `diffusion_models/ideogram_4.6_fp8_scaled.safetensors` | 9.29 GB | official bf16 (gated `ideogram-ai/Ideogram-4.6-dev-Comfy`) → `to_fp8_scaled.py` with the layer list of Comfy-Org's `ideogram4_fp8_scaled` (211 fp8 layers, read with `remote-header.py`); worst layer error 2.7 % |
+| `text_encoders/qwen3vl_8b_fp8_scaled.safetensors` | 10.59 GB | official bf16 encoder → fp16 → fp8 with Comfy-Org's `qwen3vl_8b_fp8_scaled` layout (252 layers; lm_head stays 16-bit) |
+| `text_encoders/qwen3vl_8b_fp16.safetensors` | 16.3 GB | official bf16 encoder → `bf16_to_fp16.py` (exact, nothing clamped) |
+| `text_encoders/qwen3vl_8b_nvfp4.safetensors` | 7.55 GB | was already installed |
+| `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` | 0.84 GB | official (gated repo) |
+| `vae/flux2-vae.safetensors` | 336 MB | Comfy-Org/Ideogram-4 (SHA-256 checked); `flux2-vae_small` is a reduced decoder and doesn't fit |
+
+Sources kept for now in `~/ideogram46/dl/`: bf16 DiT (18.6 GB, symlinked as `ideogram_4.6_bf16.safetensors`) and the
+bf16 encoder (17.5 GB). Both can be re-downloaded (`setup/get-ideogram46.sh`; the server is logged in to Hugging Face).
+The official `int8_convrot` files can't run on sm_70 (`torch._int_mm`).
+
+## Test results (2026-12-09, `outputs/ideogram46-2026-12-09/`)
+
+Settings as the official templates: euler, BasicGuider (no CFG), `Ideogram4Scheduler` 12 steps, mu 1.25, std 2.25,
+alpha 0.25; edits: picture "stretch to multiple" 32 → `ReferenceMultiLatent` (keep resolution) → `Ideogram46Snapback`.
+
+- **fp16 compute is safe:** same fp8 weights, fp16 vs a true fp32 run (custom nodes off): **42.4 dB PSNR**, mean pixel
+  difference 0.39, no non-finite values under `V100_FP16_DEBUG`. fp32 is 3.6x slower (11.1 vs 3.0 s/step). No fp32
+  islands needed (sandwich norms keep the residual stream small).
+- **fp8 vs bf16 weights:** same composition and text, seed-level detail drift (20.5 dB). bf16 is 4 % faster per step
+  but needs 17.7 GB instead of 8.9 GB.
+- **Encoders:** fp16 / fp8 / nvfp4 give the same picture with seed-level drift (~20 dB from fp16); text correct in all.
+- **Text:** "PORT ELARA" / "Sail the Emerald Coast" poster spelled perfectly at seed 42 and 7.
+- **Edit** (bookshop → snowy evening, 1 MP): snow on street, sills and roof; shop, sign, cat untouched (Snapback).
+
+| Job (warm, fp8 DiT) | 32 GB card | 16 GB card (fp8 encoder) |
+|---|---:|---:|
+| text to image 1 MP | 25 s (1.8 s/step) | 28 s (1.7 s/step) |
+| text to image 2 MP (1152x1728) | 53 s (4.2 s/step) | 52 s (4.1 s/step) |
+| text to image 4 MP (1664x2496) | 160 s (13 s/step) | 159 s (12.9 s/step), peak 15.6 GB |
+| edit 1 MP + Snapback | 37 s (2.4 s/step) | — |
+
+The 16 GB card can't hold the DiT and the fp8 encoder together; ComfyUI's dynamic VRAM swaps them between encoding
+and sampling at no visible cost (the card matches the 32 GB one). At 4 MP attention is ~7.5 of the 13 s per step
+(PyTorch's memory-efficient kernel, ~23 TFLOPS at head_dim 256; the FlashAttention-V100 kernel only does 128).
+
+**Magic Prompt** (LoRA on the encoder; T2I runs two generations, a brief then the JSON caption, ~1000+ tokens):
+
+| Encoder | tokens/s | T2I magic prompt |
+|---|---:|---|
+| nvfp4 | 3.1 | ~5 min (fox astronaut test: 357 s) |
+| fp8_scaled | 5.7 | ~3 min (estimate) |
+| fp16 | 8.9 | ~2 min (estimate) |
+
+The LoRA itself costs nothing; the slowness is the V100 dequantizing / reading all 8B weights per token. Good captions
+(detailed JSON), but too slow to be on by default.
+
+## In the bot
+
+- `ideogram46` "Ideogram 4.6 (posters, text, ~25 s)": text to image fast 1 MP ~25 s, full 2 MP ~55 s, hi-res 4 MP
+  ~2.7 min (shape's aspect); edits: pictures up to 1 MP (fast) or 2 MP (full/hi-res), output = picture 1's size,
+  Snapback; measured through the bot graphs: edit 1 MP 32 s, 2 pictures 39 s, 1792x1024 64 s.
+- `ideogram46magic` "Ideogram 4.6 + Magic Prompt (~4 min)": the same plus Magic Prompt (fox astronaut 1 MP: 248 s).
+  In `NO_AUTO_MODELS`, and `bot.can_steal` never moves it to the 32 GB card.
+- fp8 DiT + fp8 encoder (`make-workflows.ideogram46()`, `IDEO_*`); `make-workflows.to_ui()` now writes V3 dynamic
+  combos (ResizeImageMaskNode, ReferenceMultiLatent) like the frontend, which also filled in SaveVideo/SaveAudioAdvanced
+  format defaults in the H3 and YuE2 sidebar workflows.
+
+## Open
+
+- Delete the bf16 sources in `~/ideogram46/dl/` (36 GB) and, if unused, the fp16 encoder (16.3 GB; only faster Magic Prompt on the 32 GB card).
+- FlashAttention-V100 for head_dim 256 would cut 4 MP time (attention ~60 % of a step).

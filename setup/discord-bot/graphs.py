@@ -48,6 +48,10 @@ MODELS = {
     # model, 2 MP 15 s (hi-res = 4 MP 26 s; the owner also gets 8 / 16 MP). Best text and edits of the H3s, weaker
     # anthro than Pika + chroma; one edit in ~25 came back unchanged with a crunchy texture (seed 42, fine on seed 7)
     "h3image": ("H3 · Image (official, ~15 s)", "h3image", mw.H3IMAGE_UNET),
+    # Ideogram 4.6 (user's call 2026-12-09: on the 16 GB card, IDEOGRAM-4.6.md): best text and layouts; fast 1 MP
+    # ~25 s, full 2 MP ~55 s, hi-res 4 MP ~2.7 min. "ideogram46magic" adds the Magic Prompt LoRA (~3 min more)
+    "ideogram46": ("Ideogram 4.6 (posters, text, ~25 s)", "ideogram", mw.IDEO_UNET),
+    "ideogram46magic": ("Ideogram 4.6 + Magic Prompt (~4 min)", "ideogram", mw.IDEO_UNET),
 }
 # only offered in the owner's DMs with the bot (realDream was taken off the server 2026-10-29)
 DM_MODELS = {
@@ -72,7 +76,7 @@ def lane(kind, model=None):
 
 # slow models an empty /imagine model never falls back to as "the loaded one" (an H3 edit before it would otherwise
 # turn the next quick /imagine into a ~1 min job)
-NO_AUTO_MODELS = {"h3", "h3full", "h3chroma"}
+NO_AUTO_MODELS = {"h3", "h3full", "h3chroma", "ideogram46magic"}
 # /edit and the Edit this button: base Qwen 2.1 is the default (user's call 2026-10-31: H3 is better, "mostly quite a
 # bit better than Qwen 2.1", but ~67 s vs ~19 s, so it's picked on purpose). H3 (one frame of the video model, tested
 # 2026-10-31) does relights and restyles that Qwen missed, keeps layout and faces, at 2 MP. Qwen notes, tested
@@ -91,14 +95,18 @@ EDIT_MODELS = {"qwen21base": "base Qwen 2.1 (default, ~19 s; best with 1-2 pictu
                "h3": "H3 · Pika 6-step (best, ~1 min, +25 s per extra picture; 2+ pictures can zoom in)",
                "h3full": "H3 · 20 steps (most careful, ~2.5 min, a lot slower with many pictures)",
                "h3chroma": "H3 · Pika + chroma (~1 min; more illustrated, pushes restyles further)",
-               "h3image": "H3 · Image (official, ~40 s, hi-res 4 MP ~70 s; best text; now and then changes nothing)"}
+               "h3image": "H3 · Image (official, ~40 s, hi-res 4 MP ~70 s; best text; now and then changes nothing)",
+               "ideogram46": "Ideogram 4.6 (~35 s; full/hi-res keep big pictures at 2 MP, ~65 s; leaves the rest untouched)",
+               "ideogram46magic": "Ideogram 4.6 + Magic Prompt (rewrites short instructions first, ~3-4 min more)"}
 # the same for the /imagine model list, after the model's name
 IMAGINE_HINTS = {"qwen21base": "photo look unless you name a style", "qwen21": "photo look unless you name a style",
                  "noctq": "photo look; full = CFG 3, negative works",
                  "omni": "photo look; uncensored; no full mode",
                  "h3": "plain sentences", "h3full": "plain sentences",
                  "h3chroma": "sentences or tags, illustrated, good anthro",
-                 "h3image": "photos, paintings, text; weak anthro"}
+                 "h3image": "photos, paintings, text; weak anthro",
+                 "ideogram46": "describe it in detail; quote text",
+                 "ideogram46magic": "a few words are enough"}
 
 
 def edit_model(prompt):
@@ -111,24 +119,31 @@ SHAPES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 8
 QUALITIES = {
     "fast": "fast (Anima: turbo LoRA, ~5 s)",
     "full": "full (Anima: 30 steps, finetune style, negative works; Qwen: 25 steps; ~30-40 s)",
-    "hires": "hi-res 1.5x (Anima, Krea 2, Qwen; ~30-45 s; H3: 3 MP; H3 · Image: 4 MP)",
+    "hires": "hi-res 1.5x (Anima, Krea 2, Qwen; ~30-45 s; H3: 3 MP; H3 · Image, Ideogram: 4 MP)",
 }
 EDIT_QUALITIES = {
     "fast": "fast (H3: Pika 6 steps, ~70 s; H3 · Image ~40 s; Qwen: 8 steps, ~19 s)",
     "full": "full (H3: 20 steps, ~2.5 min; Qwen: 25 steps, ~35 s)",
-    "hires": "hi-res (bigger: H3 3 MP, H3 · Image 4 MP, Qwen 1.5x; slower)",
+    "hires": "hi-res (bigger: H3 3 MP, H3 · Image 4 MP, Ideogram 2 MP, Qwen 1.5x; slower)",
 }
 # owner-only sizes for H3 · Image (user's call 2026-11-10): offered in the quality list only to config admin_ids
 # (bot.py qualities_for); they pick H3 · Image when no model is given, other models run them as hi-res
 OWNER_QUALITIES = {"8mp": "8 MP (H3 · Image, owner only; ~1 min, edits ~2 min)",
                    "16mp": "16 MP (H3 · Image, owner only; ~2 min, edits ~3.5 min)"}
 H3IMAGE_MP = {"fast": 2, "full": 2, "hires": 4, "8mp": 8, "16mp": 16}
+# Ideogram 4.6 megapixels per quality: text to image, and edits (output = picture 1's size; every picture adds its own
+# tokens, so a 2 MP edit costs like a 4 MP text-to-image)
+IDEO_MP = {"fast": 1, "full": 2, "hires": 4}
+IDEO_EDIT_MP = {"fast": 1, "full": 2, "hires": 2}
 
 
 def quality_text(p):
-    """The quality as the job lines show it: H3 · Image's are sizes."""
-    if ALL_MODELS.get(p.get("model"), (None, None))[1] == "h3image":
+    """The quality as the job lines show it: H3 · Image's and Ideogram's are sizes."""
+    family = ALL_MODELS.get(p.get("model"), (None, None))[1]
+    if family == "h3image":
         return f"{H3IMAGE_MP.get(p['quality'], 2)} MP"
+    if family == "ideogram":
+        return f"{(IDEO_EDIT_MP if p.get('refs') else IDEO_MP).get(p['quality'], 1)} MP"
     return p["quality"]
 
 
@@ -138,6 +153,8 @@ def edit_input_pixels(model, quality):
     hires = quality in ("hires", *OWNER_QUALITIES)
     if family == "h3image":
         return min(H3IMAGE_MP.get(quality, 2), 8) * 1024 * 1024
+    if family == "ideogram":
+        return IDEO_EDIT_MP.get(quality, 1) * 1024 * 1024
     if family == "h3img":
         return mw.H3IMG_HIRES_PIXELS if hires else mw.H3IMG_PIXELS
     if family == "qwen21" and hires:
@@ -311,6 +328,24 @@ def image(p, anima_prefix=""):
         if negative:
             notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
         g["noise"]["inputs"]["noise_seed"] = p["seed"]
+        g["save"]["inputs"]["filename_prefix"] = "discord/img"
+        return _api(g), "; ".join(notes) or None
+    if family == "ideogram":
+        # text to image in the shape's aspect at IDEO_MP; edits keep picture 1's size (shrunk to IDEO_EDIT_MP before
+        # upload, edit_input_pixels) and take every picture as a reference; Magic Prompt for "ideogram46magic"
+        magic = p["model"] == "ideogram46magic"
+        w, h = mw.h3img_size(*SHAPES[p["shape"]], IDEO_MP.get(quality, 1) * 1024 * 1024) if not refs else (1024, 1024)
+        g = mw.ideogram46(edit=len(refs), magic=magic, prompt=prompt, width=w, height=h)
+        for i, r in enumerate(refs, 1):
+            g[f"img{i}"]["inputs"]["image"] = r["file"]
+        if (mw.QI21_RGBA_EDIT if refs else mw.QI21_RGBA_ASK).search(prompt):
+            notes.append("Ideogram can't make transparent backgrounds; pick a Qwen 2.1 model for that")
+        if negative:
+            notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+        for n in g.values():
+            for key in ("seed", "noise_seed"):
+                if key in n["inputs"]:
+                    n["inputs"][key] = p["seed"]
         g["save"]["inputs"]["filename_prefix"] = "discord/img"
         return _api(g), "; ".join(notes) or None
     if family == "h3img":

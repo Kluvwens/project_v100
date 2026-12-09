@@ -104,6 +104,18 @@ and may copy held props. Pose words like "looking up" are weaker on both.
 - Say what to keep (face, pose, camera angle, framing); with two pictures, "Keep everything else in <Picture 1>"
   still let it zoom in at some seeds.
 
+## Ideogram 4.6 (`/imagine` and `/edit`: `ideogram46`, `ideogram46magic`)
+
+- Trained on long structured captions, so **describe the whole picture**: subject, setting, style or medium,
+  lighting, layout. Put every piece of text in double quotes and say where it goes ("bold lettering at the top
+  reads \"PORT ELARA\""). Both lines of a two-line poster came out exact at 1 MP.
+- **Short prompts:** pick `ideogram46magic`. Its Magic Prompt LoRA turns a few words (or a short edit instruction,
+  looking at the pictures) into Ideogram's JSON caption first. Good captions, but ~3 min more on the V100.
+- **Edits:** say what to change and what to keep; picture 1 is the one edited and sets the size. Snapback copies
+  back every area that didn't change, so the rest stays pixel-exact. Other pictures bring things in ("put the cat
+  from the second image on the books in the window").
+- No negative prompt (no CFG), no transparency.
+
 ## Qwen-Image 2.1 (redqw21, base, `/edit`)
 
 - Long, observational prose. The official prompt rewriter aims for ~20 sentences: the opening sentence names the
@@ -123,4 +135,5 @@ and may copy held props. Pose words like "looking up" are weaker on both.
 - [Anima card](https://huggingface.co/circlestone-labs/Anima/blob/main/README.md), discussions [#104](https://huggingface.co/circlestone-labs/Anima/discussions/104) and [#152](https://huggingface.co/circlestone-labs/Anima/discussions/152)
 - [Krea 2 Turbo](https://huggingface.co/krea/Krea-2-Turbo), [Krea prompting guide](https://www.krea.ai/blog/explorative-prompting-krea-2), [Wulver](https://huggingface.co/Vaelico/Wulver), [Kroma](https://huggingface.co/lodestones/Kroma)
 - [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT), [MOSS user guide](https://github.com/OpenMOSS/MOSS-Image/blob/main/USERGUIDE.md), [Kromoss](https://huggingface.co/lodestones/Kromoss)
+- [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) (gated), ComfyUI PR #18322 (nodes, Magic Prompt), workflow_templates PR #1562
 - [Qwen-Image 2.1](https://huggingface.co/Qwen/Qwen-Image-2.1), [T2I rewriter prompt](https://huggingface.co/Qwen/Qwen-Image-2.1-PE-T2I/blob/main/system_prompt.txt), [edit rewriter prompt](https://huggingface.co/Qwen/Qwen-Image-2.1-PE-I2I/blob/main/system_prompt.txt)

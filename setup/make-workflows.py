@@ -536,6 +536,81 @@ def h3image(edit=0, prompt=None, width=1440, height=1440, ref_mp=2.0, sigma_shif
     return g
 
 
+# Ideogram 4.6 (2026-12-09; ComfyUI >= 56af7a596): 9.3B single-stream DiT on Qwen3-VL-8B features + the full Flux.2
+# VAE. Official bf16 converted with to_fp8_scaled.py (Comfy-Org ideogram4_fp8_scaled layer list), encoder fp8 with
+# Comfy-Org's qwen3vl_8b_fp8_scaled layout (setup/get-ideogram46.sh, IDEOGRAM-4.6.md). fp16 compute matches fp32
+# (42.4 dB). Tested on the 16 GB card (DiT and encoder swap in and out): 1 MP 28 s, 2 MP 52 s, 4 MP 159 s; edit 1 MP
+# ~37 s. Magic Prompt (LoRA on the encoder writes Ideogram's JSON caption; text to image = two generations) runs at
+# ~5.7 tokens/s on the fp8 encoder, ~3 min, so it is opt-in.
+IDEO_UNET = "ideogram_4.6_fp8_scaled.safetensors"
+IDEO_TE = "qwen3vl_8b_fp8_scaled.safetensors"
+IDEO_VAE = "flux2-vae.safetensors"
+IDEO_MAGIC_LORA = "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors"
+IDEO_EDIT_PROMPT = "Turn the scene into a snowy winter evening, keep the shop, its sign and the cat."
+
+
+def ideogram46(edit=0, magic=False, prompt=None, width=1024, height=1536, steps=12):
+    """Ideogram 4.6, as the official templates (ComfyUI PR #18322, workflow_templates PR #1562): euler, BasicGuider
+    (no CFG), Ideogram4Scheduler 12 steps mu 1.25 std 2.25 alpha 0.25 (its resolution term follows the output size).
+    edit=N: pictures img1..imgN, each "stretch to multiple" 32 (lanczos) at their own size -> ReferenceMultiLatent
+    (keep resolution); the output takes the first picture's size, and Ideogram46Snapback copies back what didn't
+    change. magic: the Magic Prompt LoRA (on the encoder only) rewrites the prompt / instruction (seeing the pictures
+    in edits), and the encoder without the LoRA encodes the result."""
+    g = {
+        "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": IDEO_UNET, "weight_dtype": "default"}},
+        "clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": IDEO_TE, "type": "ideogram4", "device": "default"}},
+        "vae": {"class_type": "VAELoader", "inputs": {"vae_name": IDEO_VAE}},
+        "pos": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": prompt or (
+            IDEO_EDIT_PROMPT if edit else H3IMAGE_T2I_PROMPT)}, "title": "Prompt (edits: say what to change)"},
+        "noise": {"class_type": "RandomNoise", "inputs": {"noise_seed": 0}},
+        "sel": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "sched": {"class_type": "Ideogram4Scheduler", "inputs": {
+            "steps": steps, "width": width, "height": height, "mu": 1.25, "std": 2.25, "alpha": 0.25}},
+        "guider": {"class_type": "BasicGuider", "inputs": {"model": ["unet", 0], "conditioning": ["pos", 0]}},
+        "sample": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["noise", 0], "guider": ["guider", 0], "sampler": ["sel", 0], "sigmas": ["sched", 0],
+            "latent_image": ["latent", 0]}},
+        "decode": {"class_type": "VAEDecode", "inputs": {"samples": ["sample", 0], "vae": ["vae", 0]}},
+        "save": {"class_type": "SaveImage", "inputs": {
+            "images": ["decode", 0], "filename_prefix": "v100_ideogram46_edit" if edit else "v100_ideogram46"}},
+    }
+    if magic:
+        g["magic_lora"] = {"class_type": "LoraLoader", "inputs": {
+            "model": ["unet", 0], "clip": ["clip", 0], "lora_name": IDEO_MAGIC_LORA,
+            "strength_model": 0.0, "strength_clip": 1.0}, "title": "Magic Prompt LoRA (encoder only)"}
+        g["magic"] = {"class_type": "Ideogram46MagicPrompt", "inputs": {
+            "clip": ["magic_lora", 1], "prompt": g["pos"]["inputs"]["text"], "seed": 0, "max_length": 2048,
+            "temperature": 0.7, "top_k": 20, "top_p": 0.8}, "title": "Magic Prompt (~3 min on a V100)"}
+        g["pos"]["inputs"]["text"] = ["magic", 0]
+        g["pos"].pop("title")
+    if not edit:
+        g["latent"] = {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": width, "height": height,
+                                                                           "batch_size": 1}, "title": "Size (1-4 MP)"}
+        if magic:
+            g["magic"]["inputs"].update(width=width, height=height)
+        return g
+    for i in range(1, edit + 1):
+        g[f"img{i}"] = {"class_type": "LoadImage", "inputs": {"image": "v100_ref_bookshop.png"},
+                        "title": f"Picture {i}" + (" (the one edited; output takes its size)" if i == 1 else "")}
+        g[f"img{i}_fit"] = {"class_type": "ResizeImageMaskNode", "inputs": {
+            "input": [f"img{i}", 0], "resize_type": "stretch to multiple", "resize_type.multiple": 32,
+            "scale_method": "lanczos"}}
+    g["ref"] = {"class_type": "ReferenceMultiLatent", "inputs": {
+        "positive": ["pos", 0], "resolution": "keep resolution", "vae": ["vae", 0],
+        **{f"images.image{i}": [f"img{i}_fit", 0] for i in range(1, edit + 1)}}}
+    if magic:
+        g["magic"]["inputs"].update({f"images.image{i}": [f"img{i}_fit", 0] for i in range(1, edit + 1)})
+    g["size"] = {"class_type": "GetImageSize", "inputs": {"image": ["img1_fit", 0]}}
+    g["sched"]["inputs"].update(width=["size", 0], height=["size", 1])
+    g["guider"]["inputs"]["conditioning"] = ["ref", 0]
+    g["sample"]["inputs"]["latent_image"] = ["ref", 2]
+    g["snap"] = {"class_type": "Ideogram46Snapback", "inputs": {
+        "image": ["decode", 0], "reference": ["img1_fit", 0], "change_threshold": 15.0, "blur": 8.0, "feather": 60.0,
+        "shade_match": True}, "title": "Snapback: keep unedited areas from Picture 1"}
+    g["save"]["inputs"]["images"] = ["snap", 0]
+    return g
+
+
 # Qwen-Image 2.1 Turbo template schedule (image_qwen_image_2_1_turbo_t2i / _turbo_image_edit), euler, CFG 1
 QI21_SIGMAS = "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"
 QI21_UNET = "redqw21_unlocked_v2_fp8.safetensors"
@@ -822,6 +897,10 @@ WORKFLOWS = {
     "H3-Image (official) - text to image 2 MP": h3image(),
     "H3-Image (official) - edit 2 MP": h3image(edit=1),
     "archive/H3-Image (official) - text to image 2 MP (stock, no sigma fix)": h3image(sigma_shift=None),
+    "Ideogram 4.6 - text to image 1.5 MP": ideogram46(),
+    "Ideogram 4.6 - text to image + Magic Prompt": ideogram46(magic=True, prompt="a fox astronaut reading a newspaper"),
+    "Ideogram 4.6 - edit": ideogram46(edit=1),
+    "Ideogram 4.6 - edit + Magic Prompt": ideogram46(edit=1, magic=True),
     "YuE2 - Text to Music": yue2(),
     "YuE2 - Text to Music (direct, no ABC)": yue2(plan="off"),
     "YuE2 - Music Cover (SheetSage2)": yue2(cover="v100_ref_song.mp3", plan="melody"),

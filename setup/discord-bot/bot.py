@@ -794,7 +794,8 @@ def can_steal(job):
     """True if an idle 32 GB card may run this queued 16 GB-card job: only short fast jobs (<= 2 edit refs) so a
     newly-arrived video never waits behind a multi-minute hi-res edit."""
     return (job.kind == "image" and not job.prompt_id and lane_of(job) == "small"
-            and job.params.get("quality") == "fast" and len(job.params.get("refs") or []) <= 2)
+            and job.params.get("quality") == "fast" and len(job.params.get("refs") or []) <= 2
+            and job.params.get("model") not in graphs.NO_AUTO_MODELS)
 
 
 def steal_candidate(now=None):
