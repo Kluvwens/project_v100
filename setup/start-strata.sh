@@ -11,6 +11,7 @@
 set -euo pipefail
 
 RS=${RS:-$HOME/.local/bin/rustingstrata}
+# The GGUFs live on the HDD since 2026-12-09 (~/models/llm/qwen4-unbound is a symlink to /mnt/hdd/llm/qwen4-unbound), so loads are slower; ninfer is the default engine.
 DIR=${DIR:-$HOME/models/llm/qwen4-unbound}
 MODEL=${1:-$DIR/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf}
 PLE=${PLE:-$DIR/Qwen4-35B-A3B-Unbound-engram-Q8_0.gguf}
