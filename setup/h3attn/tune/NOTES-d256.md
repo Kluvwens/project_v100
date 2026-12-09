@@ -2,8 +2,8 @@
 
 **Verdict: go.** A head-dim-256 build of our kernel runs Ideogram 4.6's attention **2.1–2.2x faster than PyTorch
 SDPA**, sustained at the 200 W limit, with fp16-level error. That works out to roughly **−3.7 s per step at 4 MP
-(about −28 %), −0.9 s at 2 MP (−22 %) and −0.26 s at 1 MP (−14 %)**. Nothing is wired into `v100_fp16`, ComfyUI or
-the bot; the installed `~/h3attn/build/` was not touched. Integration is a separate decision.
+(about −28 %), −0.9 s at 2 MP (−22 %) and −0.26 s at 1 MP (−14 %)**. **Integrated the same day** (last section):
+measured in real jobs, 4 MP went from 12.75 to 8.68 s/step (−32 %).
 
 ## Results
 
@@ -58,7 +58,7 @@ warps and at most 128 registers per thread, so it would spill. Only the 128-key 
 4 warps would be 16 keys per warp, below the 32×32 Volta warp tile. The persisted Q tile (64×256 fp16 = 32 KB) fits
 alongside the K/V staging and the probability tile in 84 KB.
 
-Changes (`tune/d256/`, a copy of `../src/` with D generalized):
+Changes (`../src-d256/`, a copy of `../src/` with D generalized):
 - `default_fmha.h`: `kNumWarpsPerBlock = (Q/32) * (D/64)`; QK warp tile `32 × (keys / (D/64))`; PV threadblock
   `Q × D` (warp 32×64 unchanged); `B2bGemm` writes `WarpShape::kN / 32` 32×32 sub-tiles per warp (the same as before
   for D128); `kSingleValueIteration` is always true (output in registers).
@@ -86,15 +86,27 @@ python bench_d256.py build-d256/d256.so --sustain 30      # sustained vs SDPA at
 
 The server keeps `~/h3attn-dev/src-d256/`, `build-d256/`, `build-g128/` and `sustain-d256.log`.
 
-## If it gets integrated (not done)
+## Integrated (2026-12-09 20:02 UTC, user's call)
 
-- `Ideogram4Attention.forward` (`comfy/ldm/ideogram4/model.py`) creates q/k/v as (B, L, H, 256), with v a strided
-  slice of the packed qkv, and only then transposes them for `optimized_attention_masked(..., skip_reshape=True)`.
-  The kernel takes those BSND views without copying and returns (B, L, H, 256), which reshapes for free to the
-  (B, L, H·256) that `self.o` expects. The cleanest hook is in `v100_fp16`: patch that forward when
-  `attn_mask is None`, and fall back to the stock path otherwise.
-- Before going live: capture real Ideogram q/k/v and check error and speed on them (the lazy softmax's slow path
-  depends on how peaked the logits are). Then do a same-seed image A/B at 1/2/4 MP and a timed job per size on the
-  16 GB card.
-- Ship it as a second `.so` (for example `~/h3attn/build-d256/`) so the installed D128 build is not rebuilt. The D128
-  build from the generalized source is bit-identical, so one shared source tree would also work.
+- Source moved to `setup/h3attn/src-d256/`; `build.py d256` builds it into `~/h3attn/build-d256/h3_flash_v100_d256.so`
+  (checked bit-identical to the benchmarked dev build). `~/h3attn/build/` (D128, H3) untouched; no backup kept, the
+  fallback is stock SDPA (`V100_IDEOGRAM_FLASH=0`; `V100_IDEOGRAM_FLASH_SO=path` loads another build).
+- `v100_fp16._patch_ideogram4_attention` replaces `comfy.ldm.ideogram4.model.optimized_attention_masked`. Calls with no
+  mask, fp16 (B, H, L, 256) containers, skip_reshape, no override / preferred backend and not training take the
+  kernel: the containers' tensors are transposes of (B, L, H, 256) views of the packed qkv, which the kernel reads
+  without a copy, and its (B, L, H, 256) output is viewed as (B, L, H·256). Everything else goes to the original,
+  logging the reason once. Ideogram builds a mask only from a text padding mask; no fallback appeared in any test.
+- Both ComfyUIs restarted with it (idle bot). Real jobs on the 16 GB card, seed 42, same prompt before/after:
+
+| Job | SDPA | D256 kernel | PSNR | Text |
+|---|---:|---:|---:|---|
+| 1 MP t2i | 24.5 s, 1.80 s/step | **20.9 s, 1.57 s/step** | 36.0 dB | exact |
+| 2 MP t2i (1152x1728) | 51.2 s, 4.12 s/step | **40.6 s, 3.23 s/step** | 33.7 dB | exact |
+| 4 MP t2i (1664x2496) | 156.5 s, 12.75 s/step | **107.8 s, 8.68 s/step** | 20.1 dB | exact |
+| 1 MP edit + Snapback | 32.1 s, 2.37 s/step | **27.5 s, 1.99 s/step** | 68.2 dB | sign intact |
+
+  The step savings (0.23 / 0.89 / 4.07 s) match or beat the estimate above (0.26 / 0.91 / 3.66 s). The 4 MP pair
+  has the same layout, boats and text; the headline letters lost their dark outline and the fine water texture
+  shifted, which is what brings the PSNR down. Bot graph (`test-graphs.py imagine ideogram46`, portrait): 21 s.
+  Pictures: `outputs/ideogram46-d256-2026-12-09/` (local, not in git). Real q/k/v were not captured separately; the
+  jobs above are the real-data check.

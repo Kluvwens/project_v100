@@ -18,6 +18,9 @@
 #                           SwiGLU instead of torch.compile-fused kernels
 #   V100_H3_FLASH_SO=path   load this build of the attention kernel instead of ~/h3attn/build (for A/B tests of
 #                           setup/h3attn/tune builds without touching the installed one)
+#   V100_IDEOGRAM_FLASH=0   Ideogram 4/4.6 attention on PyTorch SDPA instead of the D256 FlashAttention-V100 build
+#                           (setup/h3attn/build.py d256 -> ~/h3attn/build-d256); V100_IDEOGRAM_FLASH_SO=path loads
+#                           another build of it
 #   V100_ATTN_DUMP=dir      save q/k/v of a few H3 self-attention calls to dir/attn_NNNN.pt (real tensors for
 #                           setup/h3attn/tune/bench_tune.py). V100_ATTN_DUMP_CALLS=0,12,... picks which calls,
 #                           counted over the kernel's calls since startup (50 per sampling step)
@@ -55,15 +58,16 @@ def _rf(name):
     return torch.profiler.record_function(name) if PROFILE_CALL else contextlib.nullcontext()
 
 
-def _load_flash_v100():
-    # non-causal D128 MHA, fp16 BSND tensors, fp32 softmax/accumulation; ~2x SDPA at H3's 30k tokens
-    if os.environ.get("V100_H3_FLASH", "1") == "0":
+def _load_flash_v100(switch="V100_H3_FLASH", override_env="V100_H3_FLASH_SO",
+                     pattern="~/h3attn/build/h3_flash_v100*.so", user="H3"):
+    # non-causal MHA, fp16 BSND tensors, fp32 softmax/accumulation; D128 build ~2x SDPA at H3's 30k tokens,
+    # D256 build (~/h3attn/build-d256, for Ideogram 4.6) 2.1-2.2x SDPA
+    if os.environ.get(switch, "1") == "0":
         return None
-    override = os.environ.get("V100_H3_FLASH_SO")
-    paths = [os.path.expanduser(override)] if override else glob.glob(
-        os.path.expanduser("~/h3attn/build/h3_flash_v100*.so"))
+    override = os.environ.get(override_env)
+    paths = [os.path.expanduser(override)] if override else glob.glob(os.path.expanduser(pattern))
     if not paths or not os.path.exists(paths[0]):
-        logging.info("[v100_fp16] FlashAttention-V100 extension not built; H3 uses SDPA")
+        logging.info(f"[v100_fp16] FlashAttention-V100 extension not built ({pattern}); {user} uses SDPA")
         return None
     try:
         # the module name has to match the file's PyInit_<name> symbol
@@ -71,10 +75,10 @@ def _load_flash_v100():
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         if override:
-            logging.info(f"[v100_fp16] attention kernel override: {paths[0]}")
+            logging.info(f"[v100_fp16] {user} attention kernel override: {paths[0]}")
         return module
     except (ImportError, OSError) as e:
-        logging.warning(f"[v100_fp16] FlashAttention-V100 extension failed to load ({e}); H3 uses SDPA")
+        logging.warning(f"[v100_fp16] FlashAttention-V100 extension failed to load ({e}); {user} uses SDPA")
         return None
 
 
@@ -400,6 +404,57 @@ def _patch_moss_debug():
     MOSS.TextBlock.forward = text_block_forward
 
 
+def _patch_ideogram4_attention():
+    # Ideogram 4/4.6 self-attention (18 heads x 256) through the D256 FlashAttention-V100 build: 2.1-2.2x SDPA,
+    # fp16-level error (setup/h3attn/tune/NOTES-d256.md). Ideogram4Attention.forward hands q/k/v over as
+    # (B, heads, L, 256) transposes of (B, L, heads, 256) views of its packed qkv; the kernel takes the untransposed
+    # views without a copy and returns (B, L, heads, 256), i.e. the (B, L, heads*256) that skip_reshape=True SDPA
+    # would. Anything else (a padding mask, another dtype or head dim, training, an attention override or a model
+    # option picking another backend) goes to the original call.
+    import comfy.ldm.ideogram4.model as IDEO
+
+    flash = _load_flash_v100("V100_IDEOGRAM_FLASH", "V100_IDEOGRAM_FLASH_SO",
+                             "~/h3attn/build-d256/h3_flash_v100_d256*.so", "Ideogram 4")
+    if flash is None:
+        return
+    orig = IDEO.optimized_attention_masked
+    logged = set()
+
+    def attention(q, k, v, heads, mask=None, *args, **kwargs):
+        why = None
+        if mask is not None or args:
+            why = "attention mask"
+        elif not kwargs.get("skip_reshape") or kwargs.get("skip_output_reshape"):
+            why = "reshape flags"
+        elif "optimized_attention_override" in (kwargs.get("transformer_options") or {}):
+            why = "attention override"
+        elif getattr(kwargs.get("preferred_attention"), "function", None) is not None:
+            why = "preferred attention backend"
+        elif comfy.model_management.in_training:
+            why = "training"
+        elif not all(isinstance(t, IDEO.AttentionTensorContainer) for t in (q, k, v)):
+            why = "tensor containers"
+        else:
+            t = q.peek()
+            if not (t.dim() == 4 and t.shape[1] == heads and t.shape[3] == 256 and t.dtype == F16
+                    and k.peek().shape == t.shape and v.peek().shape == t.shape
+                    and k.peek().dtype == F16 and v.peek().dtype == F16):
+                why = f"shape/dtype {tuple(t.shape)} {t.dtype}"
+        if why is not None:
+            if why not in logged:
+                logged.add(why)
+                logging.info(f"[v100_fp16] Ideogram 4 attention: SDPA for this call ({why}); logged once per reason")
+            return orig(q, k, v, heads, mask, *args, **kwargs)
+        qt, kt, vt = (x.take().transpose(1, 2) for x in (q, k, v))
+        b, s = qt.shape[0], qt.shape[1]
+        with _rf("flash_v100_d256"):
+            out = flash.forward(qt, kt, vt, 256 ** -0.5, 0, 64)
+        return out.view(b, s, heads * 256)
+
+    IDEO.optimized_attention_masked = attention
+    logging.info("[v100_fp16] Ideogram 4: FlashAttention-V100 D256 attention (V100_IDEOGRAM_FLASH=0 for SDPA)")
+
+
 def _patch_ideogram4_debug():
     # Ideogram 4/4.6: sandwich norms (attention_norm2/ffn_norm2) bound each branch before the residual add, so plain
     # fp16 may hold; this reports the first block whose SwiGLU product, branch outputs or residual goes non-finite
@@ -441,6 +496,11 @@ if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
             _patch_minimax_h3()
         except (ImportError, AttributeError) as e:
             logging.warning(f"[v100_fp16] MiniMax H3 precision patch not applied: {e}")
+
+    try:
+        _patch_ideogram4_attention()
+    except (ImportError, AttributeError) as e:
+        logging.warning(f"[v100_fp16] Ideogram 4 attention kernel not applied: {e}")
 
     if YUE2_FP16:
         try:

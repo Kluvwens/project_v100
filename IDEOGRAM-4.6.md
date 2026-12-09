@@ -44,16 +44,26 @@ alpha 0.25; edits: picture "stretch to multiple" 32 → `ReferenceMultiLatent` (
 - **Text:** "PORT ELARA" / "Sail the Emerald Coast" poster spelled perfectly at seed 42 and 7.
 - **Edit** (bookshop → snowy evening, 1 MP): snow on street, sills and roof; shop, sign, cat untouched (Snapback).
 
-| Job (warm, fp8 DiT) | 32 GB card | 16 GB card (fp8 encoder) |
-|---|---:|---:|
-| text to image 1 MP | 25 s (1.8 s/step) | 28 s (1.7 s/step) |
-| text to image 2 MP (1152x1728) | 53 s (4.2 s/step) | 52 s (4.1 s/step) |
-| text to image 4 MP (1664x2496) | 160 s (13 s/step) | 159 s (12.9 s/step), peak 15.6 GB |
-| edit 1 MP + Snapback | 37 s (2.4 s/step) | — |
+| Job (warm, fp8 DiT) | 32 GB card, SDPA | 16 GB card, SDPA | 16 GB card, **D256 FlashAttention-V100** (live) |
+|---|---:|---:|---:|
+| text to image 1 MP | 25 s (1.8 s/step) | 24.5 s (1.80 s/step) | **20.9 s (1.57 s/step)** |
+| text to image 2 MP (1152x1728) | 53 s (4.2 s/step) | 51.2 s (4.12 s/step) | **40.6 s (3.23 s/step)** |
+| text to image 4 MP (1664x2496) | 160 s (13 s/step) | 156.5 s (12.75 s/step), peak 15.6 GB | **107.8 s (8.68 s/step)** |
+| edit 1 MP + Snapback | 37 s (2.4 s/step) | 32.1 s (2.37 s/step) | **27.5 s (1.99 s/step)** |
 
 The 16 GB card can't hold the DiT and the fp8 encoder together; ComfyUI's dynamic VRAM swaps them between encoding
-and sampling at no visible cost (the card matches the 32 GB one). At 4 MP attention is ~7.5 of the 13 s per step
-(PyTorch's memory-efficient kernel, ~23 TFLOPS at head_dim 256; the FlashAttention-V100 kernel only does 128).
+and sampling at no visible cost (the card matches the 32 GB one). The 16 GB columns are one same-seed before/after
+pair (seed 42, PORT ELARA poster prompt, fp8 encoder, `~/ideo-ab.sh`, `outputs/ideogram46-d256-2026-12-09/`).
+
+**Attention (since 2026-12-09 20:02 UTC):** at 4 MP PyTorch's memory-efficient SDPA (~21–23 TFLOPS at head_dim 256)
+took ~7.5 of the 13 s per step. `v100_fp16` now sends `Ideogram4Attention`'s calls (no mask, fp16, D256, not
+training, no override) to a head_dim-256 build of our FlashAttention-V100 kernel (`setup/h3attn/src-d256`, installed
+at `~/h3attn/build-d256/` by `build.py d256`; 2.1–2.2x SDPA, `setup/h3attn/tune/NOTES-d256.md`). `V100_IDEOGRAM_FLASH=0`
+goes back to SDPA, and any other call (a padding mask, say) falls through to it with one log line per reason; none
+appeared in the tests. Jobs are 15–31 % faster; same pictures, text exact in all of them. PSNR before vs after:
+1 MP 36.0 dB, 2 MP 33.7 dB, 4 MP 20.1 dB (same layout, boats and both text lines; the headline letters lost their
+dark outline and the water texture shifted), edit 68 dB. Bot graph check (`test-graphs.py imagine ideogram46`,
+portrait, "OPEN LATE" neon sign): 21 s, text exact.
 
 **Magic Prompt** (LoRA on the encoder; T2I runs two generations, a brief then the JSON caption, ~1000+ tokens):
 
@@ -68,9 +78,10 @@ The LoRA itself costs nothing; the slowness is the V100 dequantizing / reading a
 
 ## In the bot
 
-- `ideogram46` "Ideogram 4.6 (posters, text, ~25 s)": text to image fast 1 MP ~25 s, full 2 MP ~55 s, hi-res 4 MP
-  ~2.7 min (shape's aspect); edits: pictures up to 1 MP (fast) or 2 MP (full/hi-res), output = picture 1's size,
-  Snapback; measured through the bot graphs: edit 1 MP 32 s, 2 pictures 39 s, 1792x1024 64 s.
+- `ideogram46` "Ideogram 4.6 (posters, text, ~20 s)": text to image fast 1 MP ~21 s, full 2 MP ~42 s, hi-res 4 MP
+  ~1.9 min (shape's aspect); edits: pictures up to 1 MP (fast) or 2 MP (full/hi-res), output = picture 1's size,
+  Snapback; measured through the bot graphs before the D256 kernel: edit 1 MP 32 s, 2 pictures 39 s, 1792x1024 64 s
+  (edit hint now ~30 s / ~55 s).
 - `ideogram46magic` "Ideogram 4.6 + Magic Prompt (~4 min)": the same plus Magic Prompt (fox astronaut 1 MP: 248 s).
   In `NO_AUTO_MODELS`, and `bot.can_steal` never moves it to the 32 GB card.
 - fp8 DiT + fp8 encoder (`make-workflows.ideogram46()`, `IDEO_*`); `make-workflows.to_ui()` now writes V3 dynamic
@@ -80,4 +91,5 @@ The LoRA itself costs nothing; the slowness is the V100 dequantizing / reading a
 ## Open
 
 - Delete the bf16 sources in `~/ideogram46/dl/` (36 GB) and, if unused, the fp16 encoder (16.3 GB; only faster Magic Prompt on the 32 GB card).
-- FlashAttention-V100 for head_dim 256 would cut 4 MP time (attention ~60 % of a step).
+- ~~FlashAttention-V100 for head_dim 256~~ done 2026-12-09 (see Attention above). The 32 GB card's ComfyUI has the
+  same patch, so Ideogram jobs it takes over get it too (not timed there).

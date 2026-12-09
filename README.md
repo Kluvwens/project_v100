@@ -66,6 +66,7 @@ The source is `setup/v100_fp16/__init__.py`, deployed to `~/ComfyUI/custom_nodes
 
 **Environment switches** (set when starting ComfyUI):
 - `V100_H3_FLASH=0`: use SDPA instead of the kernel.
+- `V100_IDEOGRAM_FLASH=0`: Ideogram 4/4.6 attention on SDPA instead of the head_dim-256 build of the kernel.
 - `V100_FP16_DEBUG=1`: log the first op/block that goes non-finite. This syncs per block, so it's slow.
 - `V100_PROFILE=N`: torch-profile the Nth H3 forward and write a table to `~/h3-profile.txt`.
 - `V100_H3_FP32_ISLANDS=0`: disable the precision patch (gives NaNs; for comparison only).
@@ -85,6 +86,7 @@ The source is `setup/v100_fp16/__init__.py`, deployed to `~/ComfyUI/custom_nodes
 The sources are in `setup/h3attn/src` (from 1Cat-vLLM, see `UPSTREAM.md`, `LICENSE`, `1CAT_COMMIT`). Since 2026-11-10 they carry our own tuning (query tile kept in shared memory, lazy softmax reference): the layer is 7.7% faster at the 200 W limit, a 5 s clip 3.2% and a 10 s clip 3.8%. `-DH3_STOCK_KERNEL` builds the kernel as imported; the old build is kept in `~/h3attn/build.stock-20261028`. Measurements, tools and how to go back: `setup/h3attn/tune/NOTES.md`. On the server, `~/h3attn` holds:
 - CUTLASS v4.4.2 at `~/h3attn/cutlass`, the revision 1Cat pins
 - the build output `~/h3attn/build/h3_flash_v100.so`
+- since 2026-12-09 a head_dim-256 build for Ideogram 4.6, from `setup/h3attn/src-d256` (the same kernel with the head dim generalized), at `~/h3attn/build-d256/h3_flash_v100_d256.so`: `build.py d256`. Ideogram 4 MP 12.75 → 8.68 s/step; see `setup/h3attn/tune/NOTES-d256.md`
 
 To rebuild, run this on the server (it needs ninja in the venv, which is already installed):
 

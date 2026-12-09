@@ -49,8 +49,9 @@ MODELS = {
     # anthro than Pika + chroma; one edit in ~25 came back unchanged with a crunchy texture (seed 42, fine on seed 7)
     "h3image": ("H3 · Image (official, ~15 s)", "h3image", mw.H3IMAGE_UNET),
     # Ideogram 4.6 (user's call 2026-12-09: on the 16 GB card, IDEOGRAM-4.6.md): best text and layouts; fast 1 MP
-    # ~25 s, full 2 MP ~55 s, hi-res 4 MP ~2.7 min. "ideogram46magic" adds the Magic Prompt LoRA (~3 min more)
-    "ideogram46": ("Ideogram 4.6 (posters, text, ~25 s)", "ideogram", mw.IDEO_UNET),
+    # ~21 s, full 2 MP ~42 s, hi-res 4 MP ~1.9 min (D256 FlashAttention-V100 since 2026-12-09 20:02 UTC; were 25 s /
+    # 53 s / 2.7 min). "ideogram46magic" adds the Magic Prompt LoRA (~3 min more)
+    "ideogram46": ("Ideogram 4.6 (posters, text, ~20 s)", "ideogram", mw.IDEO_UNET),
     "ideogram46magic": ("Ideogram 4.6 + Magic Prompt (~4 min)", "ideogram", mw.IDEO_UNET),
 }
 # only offered in the owner's DMs with the bot (realDream was taken off the server 2026-10-29)
@@ -96,7 +97,7 @@ EDIT_MODELS = {"qwen21base": "base Qwen 2.1 (default, ~19 s; best with 1-2 pictu
                "h3full": "H3 · 20 steps (most careful, ~2.5 min, a lot slower with many pictures)",
                "h3chroma": "H3 · Pika + chroma (~1 min; more illustrated, pushes restyles further)",
                "h3image": "H3 · Image (official, ~40 s, hi-res 4 MP ~70 s; best text; now and then changes nothing)",
-               "ideogram46": "Ideogram 4.6 (~35 s; full/hi-res keep big pictures at 2 MP, ~65 s; leaves the rest untouched)",
+               "ideogram46": "Ideogram 4.6 (~30 s; full/hi-res keep big pictures at 2 MP, ~55 s; leaves the rest untouched)",
                "ideogram46magic": "Ideogram 4.6 + Magic Prompt (rewrites short instructions first, ~3-4 min more)"}
 # the same for the /imagine model list, after the model's name
 IMAGINE_HINTS = {"qwen21base": "photo look unless you name a style", "qwen21": "photo look unless you name a style",
