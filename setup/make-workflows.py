@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import sys
 import urllib.request
 
 API = os.environ.get("COMFY_API", "http://127.0.0.1:8188")
@@ -49,11 +50,32 @@ def to_ui(api, info):
             s = all_inputs[name]
             v = n["inputs"].get(name)
             if isinstance(s[0], str) and s[0].startswith("COMFY_DYNAMICCOMBO"):
-                break  # nested option widgets (e.g. SaveVideo format/codec): the UI fills in their defaults
+                # saved like the frontend does (e.g. the flux3 klein edit template's ResizeImageMaskNode):
+                # [option, the option's nested widgets in order], then the node's next widgets. Nested values come
+                # from "<name>.<sub>" API keys, else their defaults
+                opts = s[1]["options"]
+                v = v if v is not None else opts[0]["key"]
+                widgets.append(v)
+                opt = next((o for o in opts if o["key"] == v), None)
+                if opt is None:
+                    sys.exit(f"{n['class_type']}.{name}: no option {v!r}")
+                for sub, ss in {**opt["inputs"].get("required", {}), **opt["inputs"].get("optional", {})}.items():
+                    sv = n["inputs"].get(f"{name}.{sub}")
+                    if is_widget(ss):
+                        widgets.append(sv if sv is not None else ss[1].get("default") if len(ss) > 1 else None)
+                    else:
+                        inputs.append({"name": f"{name}.{sub}", "type": ss[0], "link": None})
+                        if sv is not None:
+                            src, slot = sv
+                            links.append([len(links) + 1, ids[src], slot, ids[k], len(inputs) - 1, ss[0]])
+                            inputs[-1]["link"] = len(links)
+                            out_links.setdefault((src, slot), []).append(len(links))
+                continue
             if s[0] == "COMFY_AUTOGROW_V3":
                 # growing input lists (e.g. H3 ref_images.ref_image_0..8): one slot per connected API key;
                 # the UI adds the next empty slot itself
-                slot_type = next(iter(s[1]["template"]["input"]["required"].values()))[0]
+                tmpl = s[1]["template"]["input"]
+                slot_type = next(iter({**tmpl.get("required", {}), **tmpl.get("optional", {})}.values()))[0]
                 for key in sorted(x for x in n["inputs"] if x.startswith(name + ".")):
                     src, slot = n["inputs"][key]
                     inputs.append({"name": key, "type": slot_type, "link": len(links) + 1})
