@@ -29,8 +29,9 @@ ARGS="--gpu --backend cuda --device $DEVICE --model $MODEL --alias qwen --ctx $C
 [ "$AUTO_UNLOAD" -gt 0 ] 2>/dev/null && ARGS="$ARGS --auto-unload $AUTO_UNLOAD"
 
 tmux kill-session -t =llm 2>/dev/null || true
-for _ in $(seq 1 10); do
-    pgrep -x rustingstrata >/dev/null 2>&1 || break
+# wait until whatever served :8080 (ninfer, RustingStrata or llama-server) has let go of the port
+for _ in $(seq 1 40); do
+    ss -Htln 'sport = :8080' | grep -q . || break
     sleep 0.5
 done
 rm -f "$HOME/llm/strata-server.log"

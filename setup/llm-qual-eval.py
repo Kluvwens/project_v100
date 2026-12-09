@@ -15,6 +15,7 @@ import argparse
 import base64
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -245,6 +246,293 @@ CASES = [
 ]
 
 
+# --- harder suite (--suite hard), added 2026-12-08 because every engine scored 55/55 on CASES ------------------
+# Every expected answer is computed or was checked by brute force (see check_hard_answers()).
+
+def _build_roster(n=520, seed=20261208):
+    """Deterministic staff roster (~20k tokens) plus 4 questions whose answers need lookups, joins and counting."""
+    rng = random.Random(seed)
+    first = ["Ilse", "Tomas", "Priya", "Kenji", "Amara", "Lucas", "Noor", "Sven", "Mira", "Dario", "Hana", "Felix",
+             "Zara", "Oskar", "Leila", "Ruben", "Ines", "Marek", "Yuki", "Elena", "Bram", "Sofia", "Aiden", "Talia"]
+    last = ["Varga", "Okafor", "Lindqvist", "Moreau", "Tanaka", "Haddad", "Novak", "Castillo", "Brandt", "Petrov",
+            "Achebe", "Kowalski", "Sato", "Ferreira", "Nilsen", "Romano", "Dubois", "Khalil", "Weber", "Ortega",
+            "Lund", "Mensah", "Vidal", "Horvat", "Ishii", "Quinn", "Rossi", "Abara", "Falk", "Jensen"]
+    depts = ["Optics", "Cryogenics", "Firmware", "Logistics", "Telemetry", "Robotics"]
+    cities = ["Tallinn", "Porto", "Osaka", "Calgary", "Tbilisi", "Leipzig", "Hobart", "Quito"]
+    names = rng.sample([f"{a} {b}" for a in first for b in last], n)
+    badges = rng.sample(range(1000, 10000), n)
+    people = []
+    for i in range(n):
+        people.append({"id": f"E{1000 + i}", "name": names[i], "dept": rng.choice(depts), "city": rng.choice(cities),
+                       "clear": rng.randint(1, 5), "mgr": None if i < 12 else f"E{1000 + rng.randrange(0, min(i, 60))}",
+                       "badge": f"K-{badges[i]}"})
+    by_id = {p["id"]: p for p in people}
+    lines = [f"{p['id']} | Name: {p['name']} | Dept: {p['dept']} | City: {p['city']} | Clearance: {p['clear']} | "
+             f"Manager: {p['mgr'] or 'none'} | Badge: {p['badge']}" for p in people]
+    # Q1: city of the badge holder's manager (two hops)
+    p1 = people[rng.randrange(300, n)]
+    a1 = by_id[p1["mgr"]]["city"]
+    # Q2: a dept/city/clearance count between 3 and 9
+    combos = {}
+    for p in people:
+        if p["clear"] >= 4:
+            combos[(p["dept"], p["city"])] = combos.get((p["dept"], p["city"]), 0) + 1
+    d2, c2 = sorted(k for k, v in combos.items() if 3 <= v <= 6)[0]
+    a2 = combos[(d2, c2)]
+    # Q3: direct reports of a manager, named by name only
+    reports = {}
+    for p in people:
+        if p["mgr"]:
+            reports[p["mgr"]] = reports.get(p["mgr"], 0) + 1
+    m3 = sorted(k for k, v in reports.items() if 6 <= v <= 12)[0]
+    a3 = reports[m3]
+    # Q4: the only person matching dept + city + clearance 5
+    uniq = {}
+    for p in people:
+        if p["clear"] == 5:
+            uniq.setdefault((p["dept"], p["city"]), []).append(p["id"])
+    d4, c4 = sorted(k for k, v in uniq.items() if len(v) == 1)[0]
+    a4 = uniq[(d4, c4)][0]
+    questions = (
+        f"Q1: Badge {p1['badge']} belongs to one employee. In which city does that employee's manager live?\n"
+        f"Q2: How many employees work in {d2}, live in {c2}, and have clearance 4 or higher?\n"
+        f"Q3: How many employees list {by_id[m3]['name']} as their direct manager?\n"
+        f"Q4: Exactly one employee works in {d4}, lives in {c4} and has clearance 5. What is their employee ID?"
+    )
+    return "\n".join(lines), questions, {"Q1": a1, "Q2": str(a2), "Q3": str(a3), "Q4": a4}
+
+
+ROSTER_DOC, ROSTER_QUESTIONS, ROSTER_ANSWERS = _build_roster()
+
+HARD_MATH_ANSWERS = {"A1": "3600", "A2": "864", "A3": "153", "A4": "10", "A5": "8", "A6": "2000", "A7": "saturday",
+                     "A8": "6"}
+
+HARD_CASES = [
+    {
+        "id": "hard_math8",
+        "category": "Hard / Competition Math + Counting (8)",
+        "max_tokens": 16384,
+        "prompt": (
+            "Solve all 8 problems. Work carefully, then end with exactly 8 lines of the form `A<n>: <answer>`.\n"
+            "1. How many ordered pairs (a, b) of positive integers with a <= 100 and b <= 100 have a^2 + b^2 divisible by 5?\n"
+            "2. What is the remainder when 2^2026 is divided by 1000?\n"
+            "3. In how many ways can a 3x8 rectangle be tiled with 1x2 dominoes?\n"
+            "4. A fair coin is flipped until the pattern HTH first appears. What is the expected number of flips?\n"
+            "5. A fair coin is flipped until the pattern HHT first appears. What is the expected number of flips?\n"
+            "6. What is the sum of all positive integers n <= 100 such that n^2 + 1 is divisible by 5?\n"
+            "7. 2026-12-08 is a Tuesday. What day of the week is 2031-03-15? (Answer with the day name.)\n"
+            "8. How many times does the letter r appear in the phrase \"strawberry raspberry\"?"
+        ),
+    },
+    {
+        "id": "hard_knights",
+        "category": "Hard / Knights and Knaves",
+        "max_tokens": 12288,
+        "prompt": (
+            "On an island, knights always tell the truth and knaves always lie. You meet A, B, C and D.\n"
+            "A says: \"B is a knave.\"\n"
+            "B says: \"A and C are the same type.\"\n"
+            "C says: \"A is a knave.\"\n"
+            "D says: \"Exactly one of A, B and C is a knight.\"\n"
+            "Determine each person's type. End with 4 lines formatted exactly as `A: knight` or `A: knave` (for A, B, C, D)."
+        ),
+    },
+    {
+        "id": "hard_code_minwindow",
+        "category": "Hard / Coding: Sliding Window (execute)",
+        "max_tokens": 16384,
+        "prompt": (
+            "Write a Python function `min_window(s: str, t: str) -> str` that returns the shortest substring of `s` "
+            "containing every character of `t` with at least the same multiplicity. If several are equally short, return "
+            "the leftmost. Return \"\" if there is none or if `t` is empty. It must run in O(len(s) + len(t)). "
+            "Return ONLY one ```python ... ``` code block."
+        ),
+    },
+    {
+        "id": "hard_code_expr",
+        "category": "Hard / Coding: Expression Parser (execute)",
+        "max_tokens": 16384,
+        "prompt": (
+            "Write a Python function `eval_expr(s: str) -> int` that evaluates an integer arithmetic expression without "
+            "using eval/exec/ast. Support: non-negative integer literals, + - * /, parentheses, unary minus (including "
+            "repeated, e.g. `- -3` and `2*-3`), and arbitrary spaces. `/` is integer division that truncates toward zero "
+            "(so 7/-2 == -3). * and / bind tighter than + and -, and all binary operators are left-associative. "
+            "Return ONLY one ```python ... ``` code block."
+        ),
+    },
+    {
+        "id": "hard_acrostic",
+        "category": "Hard / Instruction Following: Constrained Writing",
+        "max_tokens": 12288,
+        "prompt": (
+            "Write exactly 5 lines about an old GPU server, and nothing else (no title, no blank lines, no commentary). "
+            "Rules: each line is one sentence of exactly 7 words ending with a period; the first letters of the 5 lines "
+            "spell VOLTA in order; no line may contain the letter z or the word \"the\"."
+        ),
+    },
+    {
+        "id": "hard_roster",
+        "category": "Hard / Long Context: Joins + Counting (~20k tok)",
+        "max_tokens": 16384,
+        "prompt": (
+            "Below is a staff roster, one employee per line. Answer the 4 questions using ONLY the roster.\n\n"
+            f"{ROSTER_DOC}\n\n{ROSTER_QUESTIONS}\n"
+            "End with exactly 4 lines of the form `Q<n>: <answer>` (a city, a number, a number, an employee ID)."
+        ),
+    },
+]
+
+
+def _within(seconds, fn):
+    """fn() or None if it runs longer than `seconds` (SIGALRM: Linux, main thread). Keeps a slow model answer from
+    hanging the eval."""
+    import signal
+
+    def _raise(*_):
+        raise TimeoutError
+    old = signal.signal(signal.SIGALRM, _raise)
+    signal.alarm(seconds)
+    try:
+        return fn()
+    except TimeoutError:
+        return None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def _last_match(pattern, text):
+    found = re.findall(pattern, text, re.I | re.M)
+    return found[-1].strip().strip("*`.").lower() if found else None
+
+
+def score_hard(cid, content):
+    checks = []
+    if cid == "hard_math8":
+        for key, want in HARD_MATH_ANSWERS.items():
+            got = _last_match(rf"^\W*{key}\W*:\s*\**\s*([A-Za-z0-9,]+)", content)
+            checks.append((f"{key}=={want}", got is not None and got.replace(",", "") == want))
+    elif cid == "hard_knights":
+        for who, want in (("A", "knight"), ("B", "knave"), ("C", "knave"), ("D", "knight")):
+            got = _last_match(rf"^\W*{who}\W*:\s*\**\s*(knight|knave)", content)
+            checks.append((f"{who}={want}", got == want))
+    elif cid == "hard_code_minwindow":
+        try:
+            ns = {}
+            exec(extract_python_block(content), ns)
+            f = ns["min_window"]
+            cases = [("ADOBECODEBANC", "ABC", "BANC"), ("a", "aa", ""), ("aa", "aa", "aa"), ("abc", "", ""),
+                     ("bba", "ab", "ba"), ("cabwefgewcwaefgcf", "cae", "cwae"), ("abab", "ab", "ab"),
+                     ("aaflslflsldkalskaaa", "aaa", "aaa"), ("xyz", "q", "")]
+            bad = [(s, t) for s, t, want in cases if f(s, t) != want]
+            big = "ab" * 50000 + "c"
+            ok_big = _within(3, lambda: f(big, "abc")) == "abc"
+            checks.append((f"cases_pass{'' if not bad else ':' + repr(bad[:2])}", not bad))
+            checks.append(("linear_time_100k", ok_big))
+        except Exception as e:
+            checks.append((f"exec_fail:{type(e).__name__}:{e}"[:120], False))
+            checks.append(("linear_time_100k", False))
+    elif cid == "hard_code_expr":
+        try:
+            ns = {}
+            code = extract_python_block(content)
+            uses_eval = bool(re.search(r"\b(eval|exec)\s*\(|\bimport\s+ast|\bfrom\s+ast\b", code))
+            exec(code, ns)
+            f = ns["eval_expr"]
+            cases = [("1 + 2 * 3", 7), ("(1+2)*3", 9), ("-(2+3)*2", -10), ("7/-2", -3), ("-7/2", -3), ("2*-3", -6),
+                     ("10 - 2 - 3", 5), ("2*(3+(4-1))/3", 4), ("- -3", 3), ("8/3*3", 6), ("100/10/5", 2),
+                     ("  42  ", 42), ("-(-(-1))", -1), ("1-(2-(3-(4-5)))", 3)]
+            bad = [s for s, want in cases if f(s) != want]
+            checks.append((f"cases_pass{'' if not bad else ':' + repr(bad[:3])}", not bad))
+            checks.append(("no_eval_or_ast", not uses_eval))
+        except Exception as e:
+            checks.append((f"exec_fail:{type(e).__name__}:{e}"[:120], False))
+            checks.append(("no_eval_or_ast", False))
+    elif cid == "hard_acrostic":
+        lines = [l.strip() for l in content.strip().splitlines() if l.strip()]
+        checks.append((f"5_lines({len(lines)})", len(lines) == 5))
+        words_ok = all(len(re.findall(r"[A-Za-z0-9'’-]+", l)) == 7 for l in lines) and len(lines) == 5
+        checks.append(("7_words_each", words_ok))
+        checks.append(("acrostic_VOLTA", "".join(l.lstrip("*_#>- ")[:1].upper() for l in lines) == "VOLTA"))
+        checks.append(("ends_with_period", len(lines) == 5 and all(l.rstrip("*_").endswith(".") for l in lines)))
+        checks.append(("no_z_no_the", not re.search(r"z|\bthe\b", content, re.I)))
+    elif cid == "hard_roster":
+        for key, want in ROSTER_ANSWERS.items():
+            got = _last_match(rf"^\W*{key}\W*:\s*\**\s*([A-Za-z0-9-]+)", content)
+            checks.append((f"{key}=={want}", got == want.lower()))
+    passed = sum(1 for _, ok in checks if ok)
+    return {"passed": passed, "total": len(checks), "checks": checks}
+
+
+def check_hard_answers():
+    """Brute-force the hard_math8 answers (run with --self-check)."""
+    import datetime
+    from functools import lru_cache
+    a1 = sum(1 for a in range(1, 101) for b in range(1, 101) if (a * a + b * b) % 5 == 0)
+    a2 = pow(2, 2026, 1000)
+
+    def tilings(w, h):  # 3x8 domino tilings by column-profile DP
+        @lru_cache(None)
+        def go(col, mask):
+            if col == w:
+                return 1 if mask == 0 else 0
+            def fill(row, cur, nxt):
+                if row == h:
+                    return go(col + 1, nxt)
+                if cur >> row & 1:
+                    return fill(row + 1, cur, nxt)
+                total = fill(row + 1, cur | 1 << row, nxt | 1 << row)  # horizontal domino into the next column
+                if row + 1 < h and not cur >> (row + 1) & 1:
+                    total += fill(row + 2, cur, nxt)  # vertical domino
+                return total
+            return fill(0, mask, 0)
+        return go(0, 0)
+
+    def expected(pattern):  # E[flips] by solving the KMP-automaton linear system with fractions
+        from fractions import Fraction
+        n = len(pattern)
+        def step(state, ch):
+            s = pattern[:state] + ch
+            while s and not pattern.startswith(s):
+                s = s[1:]
+            return len(s)
+        states = list(range(n))
+        mat = [[Fraction(0)] * (n + 1) for _ in states]
+        for s in states:
+            mat[s][s] += 1
+            mat[s][n] = Fraction(1)
+            for ch in "HT":
+                t = step(s, ch)
+                if t < n:
+                    mat[s][t] -= Fraction(1, 2)
+        for i in range(n):  # Gauss-Jordan
+            piv = next(r for r in range(i, n) if mat[r][i] != 0)
+            mat[i], mat[piv] = mat[piv], mat[i]
+            mat[i] = [x / mat[i][i] for x in mat[i]]
+            for r in range(n):
+                if r != i and mat[r][i] != 0:
+                    mat[r] = [x - mat[r][i] * y for x, y in zip(mat[r], mat[i])]
+        return mat[0][n]
+
+    a6 = sum(n for n in range(1, 101) if (n * n + 1) % 5 == 0)
+    a7 = datetime.date(2031, 3, 15).strftime("%A").lower()
+    assert datetime.date(2026, 12, 8).strftime("%A") == "Tuesday"
+    a8 = "strawberry raspberry".count("r")
+    got = {"A1": str(a1), "A2": str(a2), "A3": str(tilings(8, 3)), "A4": str(expected("HTH")),
+           "A5": str(expected("HHT")), "A6": str(a6), "A7": a7, "A8": str(a8)}
+    print("computed:", got)
+    import itertools
+    knights = []
+    for a, b, c, d in itertools.product((True, False), repeat=4):  # True = knight
+        says = [not b, a == c, not a, [a, b, c].count(True) == 1]
+        if all(said == who for said, who in zip(says, (a, b, c, d))):
+            knights.append((a, b, c, d))
+    assert knights == [(True, False, False, True)], knights
+    print("roster answers:", ROSTER_ANSWERS, "| roster chars:", len(ROSTER_DOC))
+    assert got == HARD_MATH_ANSWERS, (got, HARD_MATH_ANSWERS)
+    print("self-check OK")
+
+
 def query_model_id(base_url, requested):
     if requested != "auto":
         return requested
@@ -259,7 +547,7 @@ def query_model_id(base_url, requested):
     return "qwen"
 
 
-def chat_stream(base_url, model, messages, max_tokens, temp):
+def chat_stream(base_url, model, messages, max_tokens, temp, top_p=None, extra=None):
     payload = {
         "model": model,
         "messages": messages,
@@ -268,8 +556,12 @@ def chat_stream(base_url, model, messages, max_tokens, temp):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    if temp == 0.0:
+    if top_p is not None:
+        payload["top_p"] = top_p
+    elif temp == 0.0:
         payload["top_p"] = 1.0
+    if extra:
+        payload.update(extra)
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url}/v1/chat/completions",
@@ -282,7 +574,8 @@ def chat_stream(base_url, model, messages, max_tokens, temp):
     rc_parts = []
     usage = {}
     chunks = 0
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    finish = None
+    with urllib.request.urlopen(req, timeout=1800) as resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
             if not line.startswith("data:"):
@@ -295,6 +588,7 @@ def chat_stream(base_url, model, messages, max_tokens, temp):
                 usage = ev["usage"]
             choices = ev.get("choices") or []
             if choices:
+                finish = choices[0].get("finish_reason") or finish
                 delta = choices[0].get("delta") or {}
                 c = delta.get("content") or ""
                 r = delta.get("reasoning_content") or delta.get("reasoning") or ""
@@ -329,6 +623,7 @@ def chat_stream(base_url, model, messages, max_tokens, temp):
         "tg_ts": tg_ts,
         "wall_s": round(wall, 2),
         "reasoning_chars": len(reasoning),
+        "finish_reason": finish,
         "content": content,
         "reasoning_preview": reasoning[:240],
     }
@@ -343,6 +638,8 @@ def extract_python_block(text):
 
 
 def score_case(cid, content):
+    if cid.startswith("hard_"):
+        return score_hard(cid, content)
     low = content.lower()
     checks = []
     if cid == "engram_trivia":
@@ -490,7 +787,7 @@ def score_case(cid, content):
     return {"passed": passed, "total": len(checks), "checks": checks}
 
 
-def run_vision(base_url, model, img_path, expect="fox"):
+def run_vision(base_url, model, img_path, expect="fox", temp=0.0, top_p=None, extra=None):
     with open(img_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("ascii")
     ext = os.path.splitext(img_path)[1].lower().lstrip(".")
@@ -502,7 +799,7 @@ def run_vision(base_url, model, img_path, expect="fox"):
             {"type": "text", "text": "Describe this image in 2-3 concise sentences: subject, art style, colors, and setting."},
         ],
     }]
-    res = chat_stream(base_url, model, messages, 512, 0.0)
+    res = chat_stream(base_url, model, messages, 4096, temp, top_p, extra)
     low = res["content"].lower()
     checks = [
         (f"mentions_{expect}", expect.lower() in low),
@@ -521,33 +818,61 @@ def main():
     ap.add_argument("--vision-img", default=None)
     ap.add_argument("--vision-expect", default="fox",
                     help="word the description must contain (fox for v100_ref_fox.png; lighthouse for the lighthouse test)")
+    ap.add_argument("--suite", choices=("base", "hard", "all"), default="base",
+                    help="base = the original 12 cases (55 checks), hard = the 6 harder cases, all = both")
+    ap.add_argument("--temp", type=float, default=None,
+                    help="override every case's temperature (Inkling 2 says never 0: use 0.6)")
+    ap.add_argument("--top-p", type=float, default=None)
+    ap.add_argument("--min-max-tokens", type=int, default=0,
+                    help="raise every case's max_tokens to at least this (thinking-heavy models)")
+    ap.add_argument("--extra", default=None,
+                    help='JSON merged into each request, e.g. \'{"reasoning_effort": 0.9}\'')
+    ap.add_argument("--repeat", type=int, default=1, help="run each case N times (sampling noise)")
+    ap.add_argument("--self-check", action="store_true", help="verify the hard-suite answers and exit")
     args = ap.parse_args()
+    if args.self_check:
+        check_hard_answers()
+        return
+    extra = json.loads(args.extra) if args.extra else None
+    cases = {"base": CASES, "hard": HARD_CASES, "all": CASES + HARD_CASES}[args.suite]
 
     model = query_model_id(args.url, args.model)
-    print(f"=== QUAL EVAL: {args.label} (model={model}) ===", flush=True)
+    print(f"=== QUAL EVAL: {args.label} (model={model}, suite={args.suite}, temp={args.temp}, "
+          f"top_p={args.top_p}, extra={extra}) ===", flush=True)
 
     # Warmup
-    chat_stream(args.url, model, [{"role": "user", "content": "Reply OK."}], 32, 0.0)
+    chat_stream(args.url, model, [{"role": "user", "content": "Reply OK."}], 256,
+                args.temp if args.temp is not None else 0.0, args.top_p, extra)
 
     out_rows = []
     tot_pass = 0
     tot_checks = 0
-    for c in CASES:
-        res = chat_stream(args.url, model, [{"role": "user", "content": c["prompt"]}], c["max_tokens"], c["temp"])
-        sc = score_case(c["id"], res["content"])
-        tot_pass += sc["passed"]
-        tot_checks += sc["total"]
-        failed = [name for name, ok in sc["checks"] if not ok]
-        print(
-            f"{c['id']:18s} | {sc['passed']}/{sc['total']} | pp {res['pp_ts']:7.1f} | tg {res['tg_ts']:6.2f} | "
-            f"wall {res['wall_s']:5.1f}s | r={res['reasoning_chars']:4d} | fail={failed}",
-            flush=True,
-        )
-        out_rows.append({"id": c["id"], "category": c["category"], "score": sc, **res})
+    for rep in range(args.repeat):
+        for c in cases:
+            temp = args.temp if args.temp is not None else c.get("temp", 0.0)
+            max_tok = max(c["max_tokens"], args.min_max_tokens)
+            try:
+                res = chat_stream(args.url, model, [{"role": "user", "content": c["prompt"]}], max_tok, temp,
+                                  args.top_p, extra)
+            except Exception as e:
+                res = {"prompt_n": 0, "gen_n": 0, "pp_ts": 0.0, "tg_ts": 0.0, "wall_s": 0.0, "reasoning_chars": 0,
+                       "finish_reason": f"error:{e}", "content": "", "reasoning_preview": ""}
+            # executed model code can loop forever: give scoring 30 s, then score it as if empty (all checks fail)
+            sc = _within(30, lambda: score_case(c["id"], res["content"])) or score_case(c["id"], "")
+            tot_pass += sc["passed"]
+            tot_checks += sc["total"]
+            failed = [name for name, ok in sc["checks"] if not ok]
+            print(
+                f"{c['id']:20s} | {sc['passed']}/{sc['total']} | pp {res['pp_ts']:7.1f} | tg {res['tg_ts']:6.2f} | "
+                f"gen {res['gen_n']:5} | wall {res['wall_s']:6.1f}s | {res['finish_reason']} | fail={failed}",
+                flush=True,
+            )
+            out_rows.append({"id": c["id"], "rep": rep, "category": c["category"], "score": sc, **res})
 
     if args.vision_img and os.path.exists(args.vision_img):
         try:
-            vres = run_vision(args.url, model, args.vision_img, args.vision_expect)
+            vres = run_vision(args.url, model, args.vision_img, args.vision_expect,
+                              args.temp if args.temp is not None else 0.0, args.top_p, extra)
             sc = vres["score"]
             tot_pass += sc["passed"]
             tot_checks += sc["total"]

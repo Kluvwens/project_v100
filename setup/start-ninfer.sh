@@ -57,8 +57,9 @@ ARGS="$ARGS --prefill-chunk $PREFILL_CHUNK --ngram-ram-mib $NGRAM_RAM"
 ARGS="$ARGS --shared-expert-stream --gdn-head-map --moe-precast-input $SPEC_ARGS $EXTRA_ARGS"
 
 tmux kill-session -t =llm 2>/dev/null || true
-for _ in $(seq 1 10); do
-    pgrep -x ninfer-serve >/dev/null 2>&1 || break
+# wait until whatever served :8080 (ninfer, RustingStrata or llama-server) has let go of the port
+for _ in $(seq 1 40); do
+    ss -Htln 'sport = :8080' | grep -q . || break
     sleep 0.5
 done
 rm -f "$LOG"
