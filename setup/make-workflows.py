@@ -9,7 +9,7 @@ import os
 import re
 import urllib.request
 
-API = "http://127.0.0.1:8188"
+API = os.environ.get("COMFY_API", "http://127.0.0.1:8188")
 OUT = os.path.expanduser("~/ComfyUI/user/default/workflows/v100")
 OUT16 = os.path.expanduser("~/comfy16/user/default/workflows/v100")
 
@@ -690,6 +690,71 @@ def qwen21(unet=QI21_UNET, edit=0, turbo=True, prompt=None, fast=QI21_DEFAULT_FA
     return g
 
 
+YUE2_CKPT = "yue2_3b_fp16.safetensors"
+YUE2_SHEETSAGE = "sheetsage2_fp16.safetensors"
+YUE2_STYLE = (
+    "English, upbeat indie pop, warm female vocal, bright electric guitars, "
+    "punchy drums, melodic bass, 118 BPM, clear diction, polished modern production"
+)
+YUE2_COVER_STYLE = (
+    "English, acoustic folk ballad, warm male vocal, fingerpicked acoustic guitar, "
+    "soft cello, intimate studio sound"
+)
+YUE2_LYRICS = (
+    "[Verse]\nMorning light across the window\nCity waking down below\n"
+    "I can hear the streets are calling\nFeels like somewhere we should go\n\n"
+    "[Chorus]\nRun with me into the sunlight\nLeave the shadows far behind\n"
+    "We don't need to know tomorrow\nTonight the whole world feels alive"
+)
+
+
+def yue2(style=None, lyrics=None, plan="full", max_duration=120.0, cover=None, audio_format="flac"):
+    """YuE2-3B full-song music generation (tested 2026-12-09 on 16 GB V100: fp16 via v100_fp16, ~8.5-10.8 GB VRAM;
+    45 s song = 61 s direct / 71 s cover / 124 s full ABC). plan: 'full' (melody+chords ABC), 'melody' (melody-only
+    ABC, best for covers), or 'off' (direct, skips ABC). cover: ComfyUI input audio name for SheetSage2 transcription."""
+    style = YUE2_COVER_STYLE if (style is None and cover) else (YUE2_STYLE if style is None else style)
+    lyrics = YUE2_LYRICS if lyrics is None else lyrics
+    g = {
+        "ckpt": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": YUE2_CKPT}},
+    }
+    if cover:
+        mode = "full" if plan == "full" else "melody"
+        g["ae"] = {"class_type": "AudioEncoderLoader", "inputs": {"audio_encoder_name": YUE2_SHEETSAGE}}
+        g["ref_audio"] = {"class_type": "LoadAudio", "inputs": {"audio": cover}, "title": "Reference song"}
+        g["abc"] = {"class_type": "SheetSage2AudioToABC", "inputs": {
+            "audio_encoder": ["ae", 0], "audio": ["ref_audio", 0], "mode": mode},
+            "title": "Transcribe song to ABC"}
+        abc_in, music_mode = ["abc", 0], mode
+    elif plan != "off":
+        g["abc"] = {"class_type": "YuE2GenerateABC", "inputs": {
+            "clip": ["ckpt", 1], "style": style, "lyrics": lyrics, "seed": 0, "mode": plan,
+            "max_abc_tokens": 8192, "temperature": 0.7, "top_p": 0.9, "top_k": 30,
+            "repetition_penalty": 1.005, "penalty_window": 100},
+            "title": "Plan ABC score"}
+        abc_in, music_mode = ["abc", 0], plan
+    else:
+        abc_in, music_mode = "", "full"
+    g["music"] = {"class_type": "YuE2GenerateMusic", "inputs": {
+        "clip": ["ckpt", 1], "style": style, "lyrics": lyrics, "abc": abc_in, "seed": 0, "mode": music_mode,
+        "max_duration": float(max_duration), "temperature": 1.0, "top_p": 0.95, "top_k": 100,
+        "repetition_penalty": 1.2},
+        "title": "Generate music conditioning"}
+    g["neg"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["music", 0]}}
+    g["latent"] = {"class_type": "EmptyYuE2LatentAudio", "inputs": {"seconds": ["music", 1], "batch_size": 1}}
+    g["sampler"] = {"class_type": "KSampler", "inputs": {
+        "model": ["ckpt", 0], "positive": ["music", 0], "negative": ["neg", 0], "latent_image": ["latent", 0],
+        "seed": 0, "steps": 32, "cfg": 1.0, "sampler_name": "dpm_2", "scheduler": "sgm_uniform", "denoise": 1.0}}
+    g["decode"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["sampler", 0], "vae": ["ckpt", 2]}}
+    prefix = "audio/v100_yue2_cover" if cover else "audio/v100_yue2"
+    if audio_format == "mp3":
+        g["save"] = {"class_type": "SaveAudioAdvanced", "inputs": {
+            "audio": ["decode", 0], "filename_prefix": prefix, "format": "mp3", "format.quality": "V0"}}
+    else:
+        g["save"] = {"class_type": "SaveAudioAdvanced", "inputs": {
+            "audio": ["decode", 0], "filename_prefix": prefix, "format": audio_format}}
+    return g
+
+
 WORKFLOWS = {
     "Krea2 Wulver - er_sde 8 steps": krea("Wulver_v0.5_fp8_e4m3fn.safetensors"),
     "Krea2 Wulver - hires 1.5x": krea("Wulver_v0.5_fp8_e4m3fn.safetensors", hires=True),
@@ -735,6 +800,9 @@ WORKFLOWS = {
     "H3-Image (official) - text to image 2 MP": h3image(),
     "H3-Image (official) - edit 2 MP": h3image(edit=1),
     "archive/H3-Image (official) - text to image 2 MP (stock, no sigma fix)": h3image(sigma_shift=None),
+    "YuE2 - Text to Music": yue2(),
+    "YuE2 - Text to Music (direct, no ABC)": yue2(plan="off"),
+    "YuE2 - Music Cover (SheetSage2)": yue2(cover="v100_ref_song.mp3", plan="melody"),
 }
 
 def run(name, seed):

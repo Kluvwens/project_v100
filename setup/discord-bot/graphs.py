@@ -63,8 +63,9 @@ LANES = ("big", "small")
 
 
 def lane(kind, model=None):
-    """Which card a job runs on: "big" (32 GB) or "small" (16 GB)."""
-    if kind == "video" or ALL_MODELS.get(model, (None, None))[1] in BIG_FAMILIES:
+    """Which card a job runs on: "big" (32 GB) or "small" (16 GB). YuE2-3B songs (~8.5-10.8 GB VRAM) run on the
+    16 GB card so they don't wait behind H3 videos or the LLM, and the 32 GB card steals waiting fast images."""
+    if kind == "video" or (kind == "image" and ALL_MODELS.get(model, (None, None))[1] in BIG_FAMILIES):
         return "big"
     return "small"
 
@@ -540,6 +541,57 @@ def video(p):
             g[f"ref{i}"] = {"class_type": "LoadAudio", "inputs": {"audio": r["file"]}}
             g["cond"]["inputs"][f"ref_audios.ref_audio_{n}"] = [f"ref{i}", 0]
     return _api(g)
+
+
+# /song (YuE2-3B + SheetSage2 cover mode, tested 2026-12-09 on 16 GB V100: ~8.5-10.8 GB VRAM;
+# 45 s song = ~61 s direct / ~71 s cover / ~124 s full ABC)
+SONG_PLANS = {
+    "full": "full (default: plans melody + chords first; best structure, slower)",
+    "melody": "melody (melody-only plan; freer instruments, default for covers)",
+    "off": "off (direct, skips ABC planning; ~2x faster)",
+}
+SONG_SECONDS = {
+    45: "45 seconds (short preview, ~1-2 min)",
+    90: "90 seconds (~2-3 min)",
+    120: "120 seconds (default, ~3-4 min; stops early when lyrics end)",
+    180: "180 seconds (~4-6 min)",
+    240: "240 seconds (long song, ~5-7 min)",
+}
+_SECTION_TAG = re.compile(r"\s*(\[(?:Intro|Verse|Pre-?Chorus|Chorus|Bridge|Outro|Hook|Solo|Instrumental|Interlude|Refrain|Break)[^\]]*\])\s*", re.I)
+
+
+def format_lyrics(text):
+    """Turn single-line slash-command lyrics into clean multi-line lyrics for YuE2."""
+    if not text:
+        return ""
+    text = text.replace("\\n", "\n").strip()
+    if not text:
+        return ""
+    # put [Verse], [Chorus], etc. on their own lines even when typed inline on mobile
+    text = _SECTION_TAG.sub(r"\n\n\1\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text
+
+
+def song(p):
+    """p: prompt (style), lyrics, plan ('full'|'melody'|'off'), seconds (max duration), seed, optional cover
+    (ComfyUI input filename of a reference song for SheetSage2) -> (API graph, note or None)."""
+    notes = []
+    cover = p.get("cover")
+    plan = p.get("plan") or ("melody" if cover else "full")
+    if cover and plan == "off":
+        plan = "melody"
+        notes.append("covers transcribe the reference song via SheetSage2, so plan was switched from off to melody")
+    lyrics = format_lyrics(p.get("lyrics") or "")
+    if not lyrics:
+        lyrics = "[Instrumental]"
+    g = mw.yue2(style=p["prompt"], lyrics=lyrics, plan=plan, max_duration=float(p.get("seconds", 120)),
+                cover=cover, audio_format="mp3")
+    for n in g.values():
+        if "seed" in n["inputs"]:
+            n["inputs"]["seed"] = p["seed"]
+    g["save"]["inputs"]["filename_prefix"] = "discord/song"
+    return _api(g), "; ".join(notes) or None
 
 
 def ref_labels(refs):

@@ -11,6 +11,7 @@
 #   [QUALITY=fast|full|hires SEED=n NEGATIVE=…] venv/bin/python test-graphs.py imagine MODEL "PROMPT" [shape]   one /imagine
 #   [QUALITY=fast|full|hires|8mp|16mp MODEL=h3|h3full|h3chroma|h3image|qwen21base|qwen21 SHAPE=wide…] venv/bin/python test-graphs.py edit "PROMPT" PICTURE [PICTURE2…]
 #                                               one /edit
+#   [PLAN=full|melody|off SECONDS=45 COVER=file.mp3 STYLE=… LYRICS=… SEED=n] venv/bin/python test-graphs.py song   one /song
 #   TEST_OUT=dir saves there instead of test-out/. COMFY_URL=http://127.0.0.1:8189 runs on the 16 GB card's ComfyUI (default :8188, the 32 GB card); LANE=small|big
 #   limits the every-model run to that card's models (graphs.lane)
 import asyncio
@@ -130,6 +131,22 @@ async def main():
                 print("note:", note, flush=True)
             await run(c, f"edit-{p['model']}-{p['quality']}-{len(p['refs'])}{'-' + p['shape'] if p['shape'] else ''}",
                       graph, 900)
+        elif sys.argv[1:2] == ["song"]:
+            p = {"prompt": os.environ.get("STYLE", graphs.mw.YUE2_STYLE),
+                 "lyrics": os.environ.get("LYRICS", graphs.mw.YUE2_LYRICS),
+                 "seconds": int(os.environ.get("SECONDS", 45)),
+                 "plan": os.environ.get("PLAN") or None,
+                 "seed": int(os.environ.get("SEED", 42))}
+            if os.environ.get("COVER"):
+                with open(os.environ["COVER"], "rb") as f:
+                    wav, secs = media.audio(f.read(), min(p["seconds"], 240))
+                p["cover"] = await c.upload(wav, "test-cover.wav")
+                print(f"uploaded cover ({secs:.1f}s) -> {p['cover']}", flush=True)
+            graph, note = graphs.song(p)
+            if note:
+                print("note:", note, flush=True)
+            tag = (p.get("plan") or ("melody" if p.get("cover") else "full")) + ("-cover" if p.get("cover") else "")
+            await run(c, f"song-{tag}-{p['seconds']}s", graph, 1500)
         elif sys.argv[1:2] == ["ref"]:
             p = {"prompt": "<Picture 1> the fox adventurer runs along the beach from <Video 1>, waves rolling in. "
                            "Audio: the sound of <Audio 1>, plus the music from <Audio 2>.",

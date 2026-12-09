@@ -174,3 +174,23 @@ def _reencode(data, video_bits):
         for p in ov.encode():
             dst.mux(p)
     return buf.getvalue()
+
+
+def shrink_audio(data, limit):
+    """Finished song over Discord's upload limit -> re-encoded MP3 that fits."""
+    for bitrate in (192_000, 128_000, 96_000, 64_000):
+        buf = io.BytesIO()
+        with av.open(io.BytesIO(data)) as src, av.open(buf, "w", format="mp3") as dst:
+            s = src.streams.audio[0]
+            out = dst.add_stream("libmp3lame", rate=s.rate)
+            out.bit_rate = bitrate
+            out.layout = "stereo" if s.channels >= 2 else "mono"
+            for frame in src.decode(s):
+                frame.pts = None
+                for p in out.encode(frame):
+                    dst.mux(p)
+            for p in out.encode():
+                dst.mux(p)
+        if buf.tell() <= limit:
+            return buf.getvalue()
+    return buf.getvalue()

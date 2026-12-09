@@ -37,7 +37,8 @@ import comfy.supported_models as supported_models
 
 # MiniMaxH3Image (ComfyUI >= v0.45) subclasses MiniMaxH3 and its model reuses the same blocks, so the H3 patch
 # covers it; listed so it keeps fp16 if it ever gets its own dtype list
-PATCH_MODELS = ["MiniMaxH3", "MiniMaxH3Image", "MOSSImage", "QwenImage21"]
+YUE2_FP16 = os.environ.get("V100_YUE2_FP16", "1") != "0"
+PATCH_MODELS = ["MiniMaxH3", "MiniMaxH3Image", "MOSSImage", "QwenImage21"] + (["YuE2"] if YUE2_FP16 else [])
 F16, F32 = torch.float16, torch.float32
 MLP_CHUNK_ROWS = 8192  # bounds the fp32 SwiGLU temporaries (~0.5 GB per half at H3's ffn width)
 DEBUG = os.environ.get("V100_FP16_DEBUG") == "1"
@@ -326,6 +327,55 @@ def _patch_minimax_h3():
                  + ("FlashAttention-V100 attention" if flash is not None else "SDPA attention"))
 
 
+def _patch_yue2():
+    # YuE2TEModel hardcodes bf16-or-fp32 for ABC/semantic generation and acoustic KV prefill; on V100 (no native
+    # bf16) that falls back to fp32 (slow, 2x KV cache). Switch those fp32 paths to fp16 alongside the YuE2 DiT,
+    # keeping sampling logits in fp32 so off-mode repetition penalties / softmax never overflow fp16.
+    import comfy.text_encoders.yue2 as YUE2_TE
+
+    orig_gen = YUE2_TE.YuE2TEModel._generate
+    orig_cond = YUE2_TE.YuE2TEModel._acoustic_conditioning
+    orig_mem = YUE2_TE.YuE2TEModel.memory_estimation_function
+    orig_dist = YUE2_TE.distribution
+
+    def _generate_fp16(self, prefix, seed, max_tokens, phase, dtype, *args, **kwargs):
+        if dtype == F32:
+            dtype = F16
+        return orig_gen(self, prefix, seed, max_tokens, phase, dtype, *args, **kwargs)
+
+    def _acoustic_conditioning_fp16(self, prefix, tokens, dtype):
+        if dtype == F32:
+            dtype = F16
+        out, chunks = orig_cond(self, prefix, tokens, dtype)
+        _check("YuE2 acoustic_conditioning", out)
+        return out, chunks
+
+    def _memory_estimation_fp16(self, tokens, device=None):
+        return orig_mem(self, tokens, device=device) // 2
+
+    def _distribution_f32(logits, *args, **kwargs):
+        _check("YuE2 logits", logits)
+        return orig_dist(logits.float(), *args, **kwargs)
+
+    YUE2_TE.YuE2TEModel._generate = _generate_fp16
+    YUE2_TE.YuE2TEModel._acoustic_conditioning = _acoustic_conditioning_fp16
+    YUE2_TE.YuE2TEModel.memory_estimation_function = _memory_estimation_fp16
+    YUE2_TE.distribution = _distribution_f32
+
+    if DEBUG:
+        import comfy.ldm.yue2.model as YUE2_M
+        orig_fwd = YUE2_M.YuE2.forward
+
+        def _yue2_fwd(self, *args, **kwargs):
+            out = orig_fwd(self, *args, **kwargs)
+            _check("YuE2 DiT", out)
+            return out
+
+        YUE2_M.YuE2.forward = _yue2_fwd
+
+    logging.info("[v100_fp16] YuE2: fp16 AR LM + acoustic conditioning + DiT (fp32 sampling logits)")
+
+
 def _patch_moss_debug():
     # MOSS-Image: situ soft-caps the MLP activation, so plain fp16 may hold; this only reports overflow
     import comfy.ldm.moss_image.model as MOSS
@@ -362,6 +412,12 @@ if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
             _patch_minimax_h3()
         except (ImportError, AttributeError) as e:
             logging.warning(f"[v100_fp16] MiniMax H3 precision patch not applied: {e}")
+
+    if YUE2_FP16:
+        try:
+            _patch_yue2()
+        except (ImportError, AttributeError) as e:
+            logging.warning(f"[v100_fp16] YuE2 fp16 patch not applied: {e}")
 
     if DEBUG:
         try:

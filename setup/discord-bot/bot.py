@@ -49,7 +49,7 @@ STATE = os.path.join(HERE, "state.json")      # the queue and the running job, s
 PENDING = os.path.join(HERE, "pending")       # /video attachments of saved jobs not yet sent to ComfyUI
 PENDING_GRACE_SECONDS = 10 * 60               # unclaimed pending/ files younger than this may still be in submit()
 NO_PINGS = discord.AllowedMentions.none()
-TIMEOUTS = {"image": 15 * 60, "video": {5: 25 * 60, 10: 45 * 60, 20: 60 * 60}}
+TIMEOUTS = {"image": 15 * 60, "video": {5: 25 * 60, 10: 45 * 60, 20: 60 * 60}, "song": 25 * 60}
 # What a Discord call raises when the network is down. discord.py only wraps HTTP replies in HTTPException; a Wi-Fi
 # or DNS drop comes out as a plain aiohttp/OS error (2026-10-31, job #163: one raised out of a status edit, the bot
 # reported it as "lost the connection to the image server" and dropped a job ComfyUI was still rendering).
@@ -59,7 +59,9 @@ NET_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, OSError)
 RETRY_DELAYS = (5, 15, 30, 60, 90, 120)
 
 # node id in the graphs -> what the status message says while it runs
-PHASES = {"unet": "loading model", "clip": "loading text encoder", "vae": "loading VAE", "avae": "loading VAE",
+PHASES = {"unet": "loading model", "ckpt": "loading model", "clip": "loading text encoder", "vae": "loading VAE",
+          "avae": "loading VAE", "ae": "loading audio encoder", "ref_audio": "reading cover audio",
+          "abc": "planning melody & chords", "music": "composing song",
           "lora": "loading LoRA", "lora_style": "loading LoRA", "pos": "reading prompt", "neg": "reading prompt",
           "cond": "reading prompt",
           "first": "reading start image", "first_fit": "reading start image", "last": "reading end image",
@@ -74,7 +76,7 @@ class Job:
     id: int
     user: discord.abc.User
     channel: discord.abc.Messageable
-    kind: str                  # "image" or "video"
+    kind: str                  # "image", "video" or "song"
     params: dict               # what was asked for; reused by the Again button and written to the log
     filesize_limit: int
     # (params key, filename, bytes) of /video attachments not yet sent to ComfyUI; the key is first_frame,
@@ -107,7 +109,7 @@ START_SCRIPTS = {"big": COMFY_CFG.get("start_script", "")}
 if COMFY_CFG.get("small_url"):
     comfies["small"] = Comfy(COMFY_CFG["small_url"])
     START_SCRIPTS["small"] = COMFY_CFG.get("small_start_script", "")
-LANE_NAMES = {"big": "32 GB card (video, H3)", "small": "16 GB card (images)"}
+LANE_NAMES = {"big": "32 GB card (video, H3)", "small": "16 GB card (images, songs)"}
 # while the small card's ComfyUI is down and won't start, its jobs go to the big card until this time.monotonic()
 small_down_until = 0.0
 SMALL_DOWN_SECONDS = 10 * 60
@@ -182,6 +184,13 @@ def describe(job):
         elif p["model"] in graphs.H3_STYLE_MODELS and "style" in have:
             ref = f" · style transfer ({graphs.h3_style_steps(p)} steps)"
         return f"{label}{lora} · {graphs.quality_text(p)} · {p['shape']}{rating}{ref} · seed {p['seed']}"
+    if job.kind == "song":
+        has_cover = bool(p.get("cover")) or any(k == "cover" for k, _, _ in job.uploads)
+        plan = p.get("plan") or ("melody" if has_cover else "full")
+        mode = f"{plan} plan" if plan != "off" else "direct"
+        kind_lbl = "cover" if has_cover else "song"
+        inst = " · instrumental" if not (p.get("lyrics") or "").strip() else ""
+        return f"YuE2-3B {kind_lbl} · {mode} · max {p.get('seconds', 120)} s{inst} · seed {p['seed']}"
     has = {k for k, _, _ in job.uploads} | {k for k in ("first_frame", "last_frame") if p.get(k)}
     frames = " and ".join(n for k, n in (("first_frame", "start"), ("last_frame", "end")) if k in has)
     extra = f" · from {frames} image" if frames else ""
@@ -471,10 +480,11 @@ async def answer(interaction, text):
 async def submit(interaction, kind, params, uploads=(), ack=""):
     """Check the request, ack it privately, post a public status message and queue it."""
     global next_id
-    reason = refusal(interaction, kind, params["prompt"])
+    check_text = params["prompt"] + ("\n" + params["lyrics"] if params.get("lyrics") else "")
+    reason = refusal(interaction, kind, check_text)
     if reason:
         await answer(interaction, reason)
-        if BLOCKED and BLOCKED.search(params["prompt"]):
+        if BLOCKED and BLOCKED.search(check_text):
             log_job(Job(0, interaction.user, interaction.channel, kind, params, 0), "blocked")
         return
     if params.get("seed") is None:
@@ -583,7 +593,8 @@ async def wait_for_gpu(job):
 
 def running_text(job, progress=""):
     elapsed = int(time.time() - job.started)
-    return (f"🎨 **#{job.id}** {job.user.mention} · {safe(clip(job.params['prompt'], 120))}\n"
+    icon = "🎵" if job.kind == "song" else "🎨"
+    return (f"{icon} **#{job.id}** {job.user.mention} · {safe(clip(job.params['prompt'], 120))}\n"
             f"-# {describe(job)} · {job.phase}{progress} · {elapsed // 60}:{elapsed % 60:02d}")
 
 
@@ -608,7 +619,14 @@ async def run_job(job):
             await comfy.cancel(pid)
 
     async def on_progress(node, value, mx):
-        job.phase = PHASES.get(node, "reading references" if str(node).startswith("ref") else job.phase)
+        if job.kind == "song" and node == "sampler":
+            job.phase = "rendering audio"
+        elif job.kind == "song" and node == "decode":
+            job.phase = "decoding audio"
+        elif job.kind == "song" and node == "abc" and job.params.get("cover"):
+            job.phase = "transcribing cover audio"
+        else:
+            job.phase = PHASES.get(node, "reading references" if str(node).startswith("ref") else job.phase)
         await set_status(job, running_text(job, f" {value}/{mx}" if value is not None else ""))
 
     note = None
@@ -638,6 +656,9 @@ async def run_job(job):
             # every H3 edit picture beyond the third adds ~25 s/picture with Pika (6 pictures 187 s, tested
             # 2026-11-01), ~3x that at 20 steps, more at hi-res
             timeout = TIMEOUTS["image"] + 5 * 60 * max(0, len(job.params.get("refs") or []) - 3)
+        elif job.kind == "song":
+            graph, note = graphs.song(job.params)
+            timeout = TIMEOUTS["song"]
         else:
             graph = graphs.video(job.params)
             # references add tokens (a reference video ~3.5x per step)
@@ -687,6 +708,15 @@ async def deliver(job, files, note):
             before = len(data)
             try:
                 data = await asyncio.to_thread(media.shrink_video, data, job.filesize_limit)
+                log.info("#%s: re-encoded %s from %.1f to %.1f MB to fit Discord", job.id, name,
+                         before / 2 ** 20, len(data) / 2 ** 20)
+            except (av.FFmpegError, ValueError, ZeroDivisionError) as e:
+                log.error("#%s: couldn't shrink %s: %s", job.id, name, e)
+        elif len(data) > job.filesize_limit and job.kind == "song":
+            before = len(data)
+            try:
+                data = await asyncio.to_thread(media.shrink_audio, data, job.filesize_limit)
+                name = os.path.splitext(name)[0] + ".mp3"
                 log.info("#%s: re-encoded %s from %.1f to %.1f MB to fit Discord", job.id, name,
                          before / 2 ** 20, len(data) / 2 ** 20)
             except (av.FFmpegError, ValueError, ZeroDivisionError) as e:
@@ -1494,6 +1524,42 @@ async def edit_quality_autocomplete(interaction: discord.Interaction, current: s
     return await quality_autocomplete(interaction, current, edit=True)
 
 
+SONG_PLAN_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs.SONG_PLANS.items()]
+SONG_SECONDS_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs.SONG_SECONDS.items()]
+
+
+@bot.tree.command(name="song", description="Make a song with vocals and music (YuE2-3B). Optional: lyrics, cover audio, seconds, plan, seed")
+@app_commands.describe(
+    style="Genre, vocals, language, tempo, instruments (e.g. \"English, indie pop, warm female vocal, guitar, 118 BPM\")",
+    lyrics="Lyrics with [Verse], [Chorus], [Bridge] tags (use \\n for line breaks; leave empty for instrumental)",
+    cover="Optional song/audio to cover (SheetSage2 transcribes its melody into the new style & lyrics)",
+    seconds="Max length in seconds (default 120; song stops naturally when the lyrics finish)",
+    plan="ABC planning: full (default, best structure), melody (default for covers), off (direct, ~2x faster)",
+    seed="Reuse a seed to get the same song again",
+)
+@app_commands.choices(seconds=SONG_SECONDS_CHOICES, plan=SONG_PLAN_CHOICES)
+async def song(interaction: discord.Interaction, style: app_commands.Range[str, 1, 1000],
+               lyrics: app_commands.Range[str, 0, 3000] = "", cover: discord.Attachment | None = None,
+               seconds: int = 120, plan: str | None = None,
+               seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+    eff_plan = plan or ("melody" if cover else "full")
+    params = {"prompt": style, "lyrics": lyrics, "seconds": seconds, "plan": eff_plan, "seed": seed}
+    uploads, ack = [], ""
+    check_text = style + ("\n" + lyrics if lyrics else "")
+    if cover and not refusal(interaction, "song", check_text):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            _, data = await read_attachment(cover, ("audio",))
+            wav, secs = await asyncio.to_thread(media.audio, data, min(seconds, 240))
+        except media.MediaError as e:
+            return await answer(interaction, f"The cover audio {e}")
+        uploads.append(("cover", file_name(cover, ".wav"), wav))
+        ack += f"\nCover reference: `{cover.filename}` ({secs:.0f} s, transcribed via SheetSage2)."
+    if not lyrics.strip():
+        ack += "\n-# No lyrics given — generating an instrumental track."
+    await submit(interaction, "song", params, uploads, ack=ack)
+
+
 @bot.tree.command(name="queue", description="See what's running and waiting")
 async def show_queue(interaction: discord.Interaction):
     sections = []
@@ -1692,10 +1758,13 @@ def log_summary(records):
         return datetime.datetime.fromisoformat(r["time"]).astimezone(TZ).date()
     todays = [r for r in records if r.get("job") and day(r) == today]
     done = [r for r in todays if r["outcome"] == "done"]
-    kinds = {k: sum(1 for r in done if r["kind"] == k) for k in ("image", "video")}
+    kinds = {k: sum(1 for r in done if r["kind"] == k) for k in ("image", "video", "song")}
     def n(count, word):
         return f"{count} {word}{'' if count == 1 else 's'}"
-    text = f"Today: {len(done)} done ({n(kinds['image'], 'image')}, {n(kinds['video'], 'video')})"
+    parts = [n(kinds["image"], "image"), n(kinds["video"], "video")]
+    if kinds["song"]:
+        parts.append(n(kinds["song"], "song"))
+    text = f"Today: {len(done)} done ({', '.join(parts)})"
     bad = sum(1 for r in todays if r["outcome"] in ("failed", "undelivered"))
     if bad:
         text += f", {bad} failed or undelivered"
@@ -1796,7 +1865,7 @@ async def show_status(interaction: discord.Interaction):
 @app_commands.describe(card="Which card (default both)")
 @app_commands.choices(card=[app_commands.Choice(name="both", value="both"),
                             app_commands.Choice(name="32 GB card (video, H3)", value="big"),
-                            app_commands.Choice(name="16 GB card (images)", value="small")])
+                            app_commands.Choice(name="16 GB card (images, songs)", value="small")])
 async def free(interaction: discord.Interaction, card: str = "both"):
     if not owner_only(interaction):
         return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
@@ -1884,6 +1953,13 @@ async def show_help(interaction: discord.Interaction):
         "use them in the prompt, like \"<Picture 1> walks through <Picture 2> while <Audio 1> plays\". "
         "Big pictures and videos are scaled down, and videos are cut to the clip's length. A reference video makes "
         "the job several times slower, and its subject can take over from your pictures.\n\n"
+        "**/song** makes a full 48 kHz stereo song with vocals and accompaniment using **YuE2-3B** (MP3 posted right "
+        "in chat). Put genre, vocal style, language, tempo and instruments in `style`, and structured lyrics with "
+        "`[Verse]` / `[Chorus]` / `[Bridge]` tags in `lyrics` (use `\\n` for line breaks on mobile, or leave `lyrics` "
+        "empty for an instrumental). Optional `cover`: attach an audio file and SheetSage2 transcribes its melody so "
+        "YuE2 re-sings/re-arranges it in your new style. `plan`: **full** (default, plans melody + chords first), "
+        "**melody** (default for covers), or **off** (direct, ~2x faster). Tip: feed a generated song into "
+        "`/video_ref` as an audio reference to make a music video!\n\n"
         "**/queue** shows what's waiting. **/cancel** stops your job. "
         "Press **Again** under a result for a new take with a different seed, **✏️ Edit this** to change it, or "
         "use the menus under an image to redo it with another model or shape. "
