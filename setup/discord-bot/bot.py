@@ -1100,7 +1100,7 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
                        quality="fast (default), full or hi-res (H3 · Image: 2 MP, hi-res 4 MP)",
                        negative="Things to avoid. Only used at full quality by Anima models and NoctQ.",
                        rating="Anima models only: how spicy (default safe; safe still often comes out NSFW)",
-                       lora="Extra style LoRA. Furry Enhancer: Qwen 2.1 models. rdbt: MOSS SFT/PornMaster. Else skipped",
+                       lora="Extra LoRA. Furry: Qwen 2.1. rdbt: MOSS SFT/PornMaster. Realism: Ideogram 4.6. Else skipped",
                        seed="Reuse a seed to get the same image again")
 # quality is autocomplete (not choices) so the owner's list can carry H3 · Image's 8 / 16 MP
 @app_commands.choices(shape=SHAPE_CHOICES,
@@ -1501,7 +1501,7 @@ async def submit_edit(interaction, prompt, pictures, quality, seed, model=None, 
                        model="Empty = base Qwen 2.1 (redqw21 for \"remove the background\"). H3: best edits, 1-3 min",
                        shape="H3 only (picks H3 · Pika): redraws with more scene around it; text at new edges can "
                              "garble",
-                       lora="Qwen 2.1 models only: extra style LoRA (Furry Enhancer = anthro/furry). Skipped on H3",
+                       lora="Extra LoRA. Furry Enhancer: Qwen 2.1 models. Realism Engine: Ideogram 4.6. Skipped on H3",
                        seed="Reuse a seed to get the same result again")
 @app_commands.choices(model=[app_commands.Choice(name=v, value=k) for k, v in graphs.EDIT_MODELS.items()],
                       shape=SHAPE_CHOICES, lora=EDIT_LORA_CHOICES)

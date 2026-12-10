@@ -276,10 +276,17 @@ VIDEO_LORAS = {"mystic": ("Mystic XXX V5 (NSFW anatomy)", "mystic", 1.0),
 IMAGE_LORAS = {"furry": ("Furry Enhancer V1.5 (Qwen 2.1: anthro/furry)", "furry", 1.0, "qwen21"),
                "furry-light": ("Furry Enhancer V1.5 light (0.6, keeps more animal)", "furry", 0.6, "qwen21"),
                "rdbt": ("rdbt v0.2 (MOSS SFT/PornMaster: 2.5D anime look)",
-                        "rdbt_v0.2_moss_base_lora_ema_ta500.safetensors", 1.0, "moss")}
-LORA_FAMILIES = {"qwen21": "Qwen 2.1", "moss": "MOSS SFT and PornMaster"}
-# /edit only runs Qwen 2.1 and H3, so it lists just the Qwen 2.1 LoRAs
-EDIT_LORAS = {k: v for k, v in IMAGE_LORAS.items() if v[3] == "qwen21"}
+                        "rdbt_v0.2_moss_base_lora_ema_ta500.safetensors", 1.0, "moss"),
+               # user's file, live 2026-12-10 (outputs/ideogram46-realism-lora-2026-12-10): ai-toolkit LoKr on all 34
+               # DiT layers, all keys load, ~1 s per job; softer natural light and skin texture, poster text exact,
+               # illustrations drift toward painted; 0.6 keeps the plain-Ideogram layout closer
+               "realism": ("Realism Engine V1 (Ideogram 4.6: photo look)",
+                           "Realism_Engine_Ideogram_4_6_V1.safetensors", 1.0, "ideogram"),
+               "realism-light": ("Realism Engine V1 light (0.6, closer to plain Ideogram)",
+                                 "Realism_Engine_Ideogram_4_6_V1.safetensors", 0.6, "ideogram")}
+LORA_FAMILIES = {"qwen21": "Qwen 2.1", "moss": "MOSS SFT and PornMaster", "ideogram": "Ideogram 4.6"}
+# /edit runs Qwen 2.1, H3 and Ideogram 4.6, so it lists the Qwen 2.1 and Ideogram LoRAs
+EDIT_LORAS = {k: v for k, v in IMAGE_LORAS.items() if v[3] in ("qwen21", "ideogram")}
 
 
 def lora_skipped(lora):
@@ -337,6 +344,10 @@ def image(p, anima_prefix=""):
         magic = p["model"] == "ideogram46magic"
         w, h = mw.h3img_size(*SHAPES[p["shape"]], IDEO_MP.get(quality, 1) * 1024 * 1024) if not refs else (1024, 1024)
         g = mw.ideogram46(edit=len(refs), magic=magic, prompt=prompt, width=w, height=h)
+        if lora:  # on the image model only (the encoder / Magic Prompt stay as they are)
+            g["lora_x"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+                "model": g["guider"]["inputs"]["model"], "lora_name": lora[1], "strength_model": lora[2]}}
+            g["guider"]["inputs"]["model"] = ["lora_x", 0]
         for i, r in enumerate(refs, 1):
             g[f"img{i}"]["inputs"]["image"] = r["file"]
         if (mw.QI21_RGBA_EDIT if refs else mw.QI21_RGBA_ASK).search(prompt):

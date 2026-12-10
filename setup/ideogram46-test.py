@@ -7,6 +7,7 @@
 #   python3 ideogram46-test.py edit "instruction" input.png  edit (picture name relative to ComfyUI/input)
 # Env: SEED (42), STEPS (12), UNET (ideogram_4.6_fp8_scaled.safetensors), TE (qwen3vl_8b_nvfp4.safetensors),
 #      TE_DEVICE (default; cpu keeps the encoder off the GPU), MAGIC=1 (Magic Prompt LoRA rewrites the prompt first), PREFIX (output name), API (http://127.0.0.1:8188)
+#      DIT_LORA (a LoRA file on the image model only), DIT_LORA_STRENGTH (1.0)
 import json
 import os
 import sys
@@ -29,6 +30,12 @@ g = {
                                                        "device": os.environ.get("TE_DEVICE", "default")}},
     "vae": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
 }
+MODEL = ["unet", 0]
+if os.environ.get("DIT_LORA"):
+    g["dit_lora"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+        "model": MODEL, "lora_name": os.environ["DIT_LORA"],
+        "strength_model": float(os.environ.get("DIT_LORA_STRENGTH", "1.0"))}}
+    MODEL = ["dit_lora", 0]
 text = PROMPT
 if MAGIC:
     # LoRA on the CLIP only; the caption is then encoded by the CLIP without it
@@ -65,7 +72,7 @@ if MODE == "edit":
     # the schedule's resolution term follows the output size, which is the resized picture's
     g["size"] = {"class_type": "GetImageSize", "inputs": {"image": ["resize", 0]}}
     g["sched"]["inputs"].update(width=["size", 0], height=["size", 1])
-g["guider"] = {"class_type": "BasicGuider", "inputs": {"model": ["unet", 0], "conditioning": cond}}
+g["guider"] = {"class_type": "BasicGuider", "inputs": {"model": MODEL, "conditioning": cond}}
 g["sampler"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}}
 g["noise"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": SEED}}
 g["sample"] = {"class_type": "SamplerCustomAdvanced", "inputs": {

@@ -102,6 +102,15 @@ overhead per step; it already keeps a KV cache).
 - `ideogram46magic` "Ideogram 4.6 + Magic Prompt (~45 s)": the same plus Magic Prompt (fox astronaut 1 MP: 46 s on
   llama.cpp since 2026-12-09; was 248 s).
   In `NO_AUTO_MODELS`, and `bot.can_steal` never moves it to the 32 GB card.
+- **Realism Engine LoRA** (user's file, live 2026-12-10 21:44 UTC): `/imagine` and `/edit` `lora` choices `realism`
+  (1.0) and `realism-light` (0.6) on both Ideogram models (`graphs.IMAGE_LORAS` family `ideogram`;
+  `LoraLoaderModelOnly` on the DiT before the guider; skipped with a note on other models).
+  `loras/Realism_Engine_Ideogram_4_6_V1.safetensors` (1.07 GB) is an ai-toolkit LoKr (factor 4, full-matrix w2, step
+  5250) on all 34 layers (qkv, o, w1/w2/w3, adaLN): all 204 keys load, ~1 s per job. Same-seed A/B
+  (`outputs/ideogram46-realism-lora-2026-12-10/compare.html`, `~/ideo-lora-ab.sh`, `ideogram46-test.py DIT_LORA=`):
+  softer natural light, skin texture and stubble (fisherman is the biggest gain), café already filmic without it,
+  ramen turns moodier; "PORT ELARA" poster text exact at 1.0, the art drifts from line art to painted. 0.6 keeps the
+  plain layout closer. Bot graph check: T2I 22 s, bookshop snow edit 25 s with sign and cat kept.
 - fp8 DiT + fp8 encoder (`make-workflows.ideogram46()`, `IDEO_*`); `make-workflows.to_ui()` now writes V3 dynamic
   combos (ResizeImageMaskNode, ReferenceMultiLatent) like the frontend, which also filled in SaveVideo/SaveAudioAdvanced
   format defaults in the H3 and YuE2 sidebar workflows.
