@@ -497,6 +497,27 @@ def _patch_ideogram4_debug():
     LUMINA.FeedForward.forward = ff_forward
 
 
+# comfy_kitchen's Triton backend (ComfyUI --enable-triton-backend) on sm_70: only these ops were checked on the V100
+# (2026-12-10, 3.6-5.4x for RoPE, 1.6-3.6x for adaLN vs eager, fp16-ulp differences). Its fp8 kernels fail to compile
+# here (tl.float8e4nv) and the registry doesn't fall back on errors, so every other Triton op stays on eager.
+CK_TRITON_SM70_OPS = {"adaln", "rms_adaln"} | {
+    f"{base}{suffix}" for base in ("apply_rope", "apply_rope1", "apply_rope_split_half", "apply_rope_split_half1",
+                                   "rms_rope", "rms_rope1", "rms_rope_split_half", "rms_rope_split_half1")
+    for suffix in ("", "_")}
+
+
+def _guard_ck_triton():
+    import comfy_kitchen
+    reg = comfy_kitchen.registry
+    if "triton" not in reg._backends or "triton" in reg._disabled:
+        return
+    caps = reg._capabilities["triton"]
+    dropped = sorted(caps - CK_TRITON_SM70_OPS)
+    reg._capabilities["triton"] = caps & CK_TRITON_SM70_OPS
+    logging.info(f"[v100_fp16] comfy_kitchen Triton on sm_70: RoPE/adaLN only "
+                 f"({len(reg._capabilities['triton'])} ops kept, {len(dropped)} left to eager incl. fp8/int8/nvfp4)")
+
+
 if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
     for name in PATCH_MODELS:
         cls = getattr(supported_models, name, None)
@@ -512,6 +533,16 @@ if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
             _patch_minimax_h3()
         except (ImportError, AttributeError) as e:
             logging.warning(f"[v100_fp16] MiniMax H3 precision patch not applied: {e}")
+
+    try:
+        _guard_ck_triton()
+    except Exception as e:
+        logging.warning(f"[v100_fp16] comfy_kitchen Triton guard failed ({e}); disabling its Triton backend")
+        try:
+            import comfy_kitchen
+            comfy_kitchen.registry.disable("triton")
+        except Exception:
+            pass
 
     if os.environ.get("V100_FP8_TRITON", "1") != "0":
         try:

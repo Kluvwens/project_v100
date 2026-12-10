@@ -20,7 +20,11 @@
 
 - **Location:** ComfyUI `0.47.0`+ (master `56af7a596`) at `~/ComfyUI` (venv), updated 2026-10-30 for the SOL VAE, 2026-11-10 for MiniMax-H3-Image, 2026-12-07 for dynamic-VRAM fixes and H3 sequential context windows (regression check: all 26 bot test outputs and the Pika clip byte-identical to v0.45, same times) and 2026-12-09 for Ideogram 4.6 (all 27 outputs and the clip byte-identical to 43fe2cb06; see `IDEOGRAM-4.6.md`). Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
 - **Start:** `bash ~/start-comfy.sh` runs it in tmux session `comfy` on :8188 on the 32 GB card, with `--fp16-unet` by default. The log is at `~/comfy.log`. Since 2026-11-24, `bash ~/start-comfy16.sh` runs a second one on the 16 GB card (tmux `comfy16`, :8189, `~/comfy16.log`, own output/temp/user folders). The bot sends video and H3 jobs to the first one and all other image models to the second (see `setup/discord-bot/README.md`).
-- **comfy_kitchen:** the `cuda` and `triton` backends are off, because ComfyUI wants cu130. The eager backend handles nvfp4/fp8 dequantization.
+- **comfy_kitchen:** the `cuda` backend is off (ComfyUI wants cu130, and its prebuilt kernels start at sm_75). The
+  `triton` backend is off too (tried 2026-12-10: −1.5 to −5 % per job on the 16 GB card, nothing on H3; see
+  `OPTIMIZATIONS.md`). If `--enable-triton-backend` is ever passed, `v100_fp16` limits it to the RoPE / rms+RoPE / adaLN
+  ops, since its fp8/int8/nvfp4 kernels don't compile on sm_70. The eager backend does everything else; fp8 per-tensor
+  dequant uses `v100_fp16`'s own sm_70 Triton kernel (`ideogram_fast.py`).
 
 ## MiniMax H3 (text to video+audio)
 

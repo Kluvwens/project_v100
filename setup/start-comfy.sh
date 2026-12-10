@@ -7,6 +7,8 @@
 # and two processes on one sqlite file would lock each other.
 # Extra args are passed through to ComfyUI, e.g.:  bash start-comfy.sh --fp16-unet
 # --fp16-unet: the V100 has no native bf16, and without it ComfyUI falls back to fp32 (very slow).
+# --enable-triton-backend is left off (tried 2026-12-10: -1.5..-5 % per job on the 16 GB card, nothing on H3; user's
+#   call). If passed, v100_fp16 limits it to the RoPE/adaLN ops; its fp8/int8/nvfp4 kernels don't compile on sm_70.
 ARGS=("$@")
 [[ ${#ARGS[@]} -eq 0 ]] && ARGS=(--fp16-unet)
 # Cards are pinned by UUID: the 16 GB card enumerates first (GPU 0), so plain indexes would swap them, and a slot
