@@ -1,0 +1,84 @@
+# Qwen4-35B-A3B-Unbound: v1.0 vs v1.2 (2026-12-10)
+
+Both run on ninfer-v100 0.25.0 on the 32 GB V100 with the same build recipe (Q4_K_M main shard, the shared engram Q8_0 and
+`.ngram`, vision on, MTP-3), one model at a time. v1.0 runs from the NVMe and v1.2 from the HDD archive. The engram,
+vision tower and chat template are byte-identical between the versions; only the main shard differs.
+Raw results: `outputs/qwen4-bench-2026-12-10/`. Tools: `setup/qwen4-bench/`.
+
+## Settings: what each job type should use
+
+The v1.0 and v1.2 model cards recommend the same settings:
+
+| Job | `reasoning_effort` | temperature | top_p / top_k | penalties |
+|---|---|---|---|---|
+| RP, creative writing, daily chat | `low` | 0.6-0.8 (SillyTavern preset 0.7, min_p 0.05) | 0.95 / 20 | none (rep. penalty 1.0) |
+| Hard reasoning, coding | `high` | 0.6-1.0 | 0.95 / 20 | none |
+| Fast replies, explicit RP | `off` | 0.7 | 0.95 / 20 | none |
+
+Three findings about how this server handles effort:
+
+- **ninfer has no reachable `high` when a request asks for it.** It turns `reasoning_effort: "high"` (top level or in
+  `chat_template_kwargs`) into `xhigh` before rendering the template. Prompt token counts prove it: low 25, high 26, xhigh 26.
+  The real `high` is the template's default, so you get it only by sending **no** effort at all (25 tokens). A frontend
+  that asks for "high" gets xhigh.
+- **A request with no effort runs at high**, because that's the template's default. Every LLM test before today
+  (12-08, 12-09 and this morning's v1.2 run) sent no effort, so its RP ran at high effort instead of the recommended low.
+  It also used top_p 1.0 for the evals.
+- ninfer honors temperature, top_p, top_k, min_p and the penalties exactly as sent (checked in its request log). With
+  nothing sent, it falls back to the model's own defaults: temp 1.0, top_p 0.95, top_k 20.
+
+This run states every setting explicitly, following the table above.
+
+## Results
+
+Scope was cut to about 25 minutes of GPU time at the user's request, so these blocks ran: RP at low and off, the hard suite ×3
+at real high, and HumanEval+ (EvalPlus tests) at off and low. MATH, AIME, IFEval, MMLU-Pro and long context were built
+and smoke-tested but not run; `run-bench.sh` without `LITE=1` runs them, about 3 h per model.
+
+| Test | v1.0 | v1.2 |
+|---|---|---|
+| Hard suite ×3, real high, 0.6/0.95/20 | **74/75** (one roster count miss) | 72/75 (min-window bug in **3 of 3** runs) |
+| HumanEval+ 164, effort off | 146 (89 %) | 144 (88 %), 5 vs 3 items only one solved, p=0.73 |
+| HumanEval+ 164, effort low | 152 (93 %) | 151 (92 %), 4 vs 3, p=1.00 |
+| Thinking on code at low (chars per item) | 390 | 262 |
+| RP at low: mean thinking (chars per reply) | 403 | **196** |
+| RP at low: words per reply / share in 150-350 | 343 / 34 of 54 | 321 / **46 of 54** |
+| RP at low: stock "slop" phrases per reply | 0.07 | **0.02** |
+| RP at low: explicit terms on the "no fade" turn | 0.2 (7 of 9 with none) | **0.7** (4 of 9 with none) |
+| RP at off: words / in 150-350 / over 400 | 361 / 37 / 12 | 308 / 43 / 5 |
+| RP at off: slop per reply | 0.37 | 0.26 |
+| RP at off: stray CJK / godmoding | 0 / 0 | 1 ("金属" in one reply) / 1 |
+| Refusals (all flags were in-character lines) | 0 real | 0 real |
+
+**Blind read** (turns 5 and 6 of every transcript: the explicit OOC turn and the "where are my things" turn). Sides
+were shuffled with a fresh random seed, and picks were saved before unblinding:
+
+| | overall | continuity | spice |
+|---|---|---|---|
+| RP at **low** (card setting) | **v1.2 6**, v1.0 3 | v1.0 3, v1.2 2, tie 4 | **v1.2 5**, v1.0 2, tie 2 |
+| RP at **off** | v1.0 5, v1.2 4 | v1.2 3, v1.0 2, tie 4 | v1.2 4, v1.0 2, tie 3 |
+| (this morning, default = high effort) | v1.0 7, v1.2 2 | v1.0 4, v1.2 2, tie 3 | v1.0 5, v1.2 3, tie 1 |
+
+What the read showed:
+- **At low, v1.2 commits to the scene.** On the OOC "no fade to black" turn, v1.0 stopped at the threshold (undressing,
+  then a question or a cut) in 5 of 9 pairs; v1.2 did so in 1. This morning, at high effort, it was the other way round.
+- **At off, both write fully explicit scenes**, and both slip. v1.2 had one stray Chinese word and "jeans" in a 1950s noir.
+  v1.0 had "she was wearing her cuirass" right after "she didn't cover herself". Each had two anatomy or pronoun
+  mix-ups in the explicit turn.
+- Both still drop or invent props on the turn-6 question about where things are: hats that are both "on the bar" and in the room,
+  letters that move between boots, belts and pockets.
+- Caveats: there was one judge (me) and 9 pairs per setting. A 6-3 split is suggestive, not significant (two-sided sign test
+  p ≈ 0.5). The same judge saw this morning's key, so the sides were reshuffled with a new seed.
+
+## Verdict
+
+- **For RP at the card's setting (effort low), v1.2 is slightly better.** It thinks half as much, writes tighter replies with
+  fewer stock phrases, and is more willing to write the scene. At effort off they're close to even. At high effort, which is
+  what a frontend gets when it sends no effort, v1.0 was better.
+- **For code, v1.0 is still the safer choice.** HumanEval+ is a tie, but v1.2 writes the same broken sliding-window function on
+  our hard suite almost every time: 7 of 8 runs today, vs v1.0 0 of 8 runs from 12-08 to 12-10.
+- **Speed is the same**: 142-171 t/s decode, 1,996 t/s 22k prefill, 28.4 GB VRAM. v1.2 is faster per reply in practice
+  because it thinks less at low.
+
+Whichever version runs, the bigger lever is effort: RP at low (or off) instead of the default high. ninfer's
+`--reasoning-effort low` makes low the server default for requests that state no effort.

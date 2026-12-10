@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # (Re)start ashalliants/ninfer-3090 v0.25.0 (V100 build) in tmux session "llm" on :8080, LAN-visible.
-# Defaults to our converted Qwen4-35B-A3B-Unbound (Q4_K_M + Q5_K/Q6_K cap + Q8_0 engram + vision) on
+# Defaults to our converted Qwen4-35B-A3B-Unbound v1.2 (since 2026-12-10; v1.0 is archived in /mnt/hdd/llm/qwen4-unbound-v1/)
+# (Q4_K_M + Q5_K/Q6_K cap + Q8_0 engram + vision) on
 # the 32 GB V100: 131k ctx, INT8 KV, MTP-3, 100% of all 10,240 experts in VRAM (~28.4 GiB, 4.06 GiB
 # free via elastic KV), --vision ready (~192 ms encode, 1.75 s total, ~24 GiB host RSS / 37 GiB free),
 # and the 20.35 GiB n-gram table read via O_DIRECT NVMe (NGRAM_RAM=0, ~143-158 t/s decode, ~1,985 t/s
@@ -65,7 +66,7 @@ done
 rm -f "$LOG"
 tmux new -d -s llm "ulimit -l unlimited 2>/dev/null || true; LD_LIBRARY_PATH=/usr/local/cuda/lib64 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$DEVICE NINFER_SM70_TENSOR_CORES=1 $BIN $ARGS 2>&1 | tee $LOG"
 
-for _ in $(seq 1 60); do
+for _ in $(seq 1 180); do  # 6 min: loads from the HDD take ~2-3 min
     if ! tmux has-session -t =llm 2>/dev/null; then
         echo "ninfer-serve exited early; last log lines:"
         tail -25 "$LOG"

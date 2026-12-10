@@ -63,12 +63,12 @@ Disk figures rechecked 22:42 server time. NVMe use went 418G → 398G after the 
 
 | Path | GB |
 |---|---:|
-| NVMe `~/models/llm/qwen4-unbound-ninfer/…q4km-vision.ninfer`: **v1.0, the default** (`start-ninfer.sh`) | 25.0 |
+| NVMe `~/models/llm/qwen4-unbound-ninfer/…q4km-vision.ninfer`: **v1.0, the default** (`start-ninfer.sh`). **Since 2026-12-10 evening this is v1.2**; v1.0's `.ninfer` moved to `/mnt/hdd/llm/qwen4-unbound-v1/` | 25.0 |
 | NVMe `…/qwen4-unbound-ninfer/…ninfer.ngram` | 21.8 |
 | NVMe `~/models/llm/inkling2-unbound-ninfer/inkling2-mini-unbound-v31.ninfer` (+ dflash2 1.0) | 23.9 |
 | NVMe `~/models/llm/Qwen3.8-27B-Q4_K_M.gguf` | 17.4 |
 | HDD `/mnt/hdd/llm/qwen4-unbound/` (symlinked from `~/models/llm/qwen4-unbound`): **v1.0 GGUFs for Strata** (`start-strata.sh`), Q4_K_M 23.2, engram-Q8_0 21.8, mmproj 0.6 | 45.6 |
-| HDD `/mnt/hdd/llm/qwen4-unbound-v1.1/`: **v1.1 archive**, Q4_K_M GGUF 23.2, ninfer 25.0 (runs with `EXTRA_ARGS=--ngram-volume`) | 48.2 |
+| HDD `/mnt/hdd/llm/qwen4-unbound-v1.1/`: **v1.1 archive**, Q4_K_M GGUF 23.2, ninfer 25.0 (runs with `EXTRA_ARGS=--ngram-volume`). **Deleted 2026-12-10**; replaced by `/mnt/hdd/llm/qwen4-unbound-v1.2/` (the v1.2 GGUF, 23.2; its `.ninfer` became the NVMe default the same evening) and `/mnt/hdd/llm/qwen4-unbound-v1/` (the v1.0 `.ninfer`, 25.0, `.ngram` symlinked to the NVMe one) | 48.2 |
 | HDD `/mnt/hdd/llm/1cat/` (vLLM cu128 venv + wheel) | 11 |
 
 So v1.0 runs from the NVMe (ninfer). The HDD holds the v1.0 GGUF copy for Strata (moved there 2026-12-09) and the v1.1 archive. No file is a plain duplicate.
