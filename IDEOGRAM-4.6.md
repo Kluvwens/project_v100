@@ -111,6 +111,22 @@ overhead per step; it already keeps a KV cache).
   softer natural light, skin texture and stubble (fisherman is the biggest gain), café already filmic without it,
   ramen turns moodier; "PORT ELARA" poster text exact at 1.0, the art drifts from line art to painted. 0.6 keeps the
   plain layout closer. Bot graph check: T2I 22 s, bookshop snow edit 25 s with sign and cat kept.
+- **FUSION LoRA** (`siraxe/FUSION_ideogram_4.6` v0.1, rev `5fdb9f6`, live 2026-12-10 22:03 UTC): `/edit` `lora`
+  choice `fusion` (1.0), edits only (`graphs.EDIT_ONLY_LORAS`, not in `/imagine`). It blends a roughly pasted object
+  into the picture. The bot puts "Blend the object into the image seamlessly" in front of the prompt
+  (`graphs.fusion_prompt`) and skips Magic Prompt on `ideogram46magic` (the rewrite would drop the phrase). `/edit`
+  with any Ideogram LoRA and no model picked now runs `ideogram46`.
+  `loras/IG46_FUSION_v0.1.safetensors` (85 MB, SHA-256 `7ea5cf5a…` = repo) is rank 16 on attention qkv/o and
+  feed-forward w1/w2/w3 of all 34 blocks; all keys load, +0.3 s per edit. Test (`outputs/ideogram46-fusion-lora-2026-12-10/compare.html`,
+  `~/fusion-test/`: Ideogram objects on white, white-keyed with a halo, pasted onto Ideogram backgrounds): plain
+  Ideogram only removes the halo (robot stays front-lit against the sunset, car stays studio-bright and floating,
+  fox washes out grey); FUSION relights and grounds them (backlit robot sunk into sand, car in overcast light with
+  contact shadow and a bollard in front, fox keeps its colour in the fog). 0.6, 1.0 and 1.3 look the same.
+  Snapback restores 64–87 % of the picture pixel-exact, so the background stays untouched and the halo doesn't come back.
+  Weak spot: in the backlit kitchen the blue teapot turned near-black and grew a handle at every strength; naming
+  the colour ("keep the blue teapot blue") brings the colour back, the shape still changes.
+  Ideas not built: auto-collage (picture 1 background + picture 2 object → `RemoveBackground` with a cut-out model,
+  none installed yet → paste → FUSION); the author's H3 · Image fusion LoRAs (`siraxe/H3_Image_experiments`).
 - fp8 DiT + fp8 encoder (`make-workflows.ideogram46()`, `IDEO_*`); `make-workflows.to_ui()` now writes V3 dynamic
   combos (ResizeImageMaskNode, ReferenceMultiLatent) like the frontend, which also filled in SaveVideo/SaveAudioAdvanced
   format defaults in the H3 and YuE2 sidebar workflows.

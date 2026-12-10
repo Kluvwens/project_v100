@@ -1079,7 +1079,7 @@ class Bot(discord.Client):
 
 bot = Bot()
 SHAPE_CHOICES = [app_commands.Choice(name=f"{k} ({w}x{h})", value=k) for k, (w, h) in graphs.SHAPES.items()]
-IMAGE_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.IMAGE_LORAS.items()]
+IMAGE_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.IMAGINE_LORAS.items()]
 EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.EDIT_LORAS.items()]
 
 
@@ -1450,7 +1450,10 @@ async def submit_edit(interaction, prompt, pictures, quality, seed, model=None, 
     """Queue an H3 or Qwen 2.1 edit of 1-6 pictures (/edit and the Edit this button). No model =
     graphs.edit_model(), or H3 Pika when a shape is asked for (only H3 can change the shape)."""
     picked = model
-    model = model or ("h3image" if quality in graphs.OWNER_QUALITIES else "h3" if shape else graphs.edit_model(prompt))
+    # an Ideogram LoRA (Realism, FUSION) with no model picked means Ideogram 4.6
+    ideo_lora = lora in graphs.IMAGE_LORAS and graphs.IMAGE_LORAS[lora][3] == "ideogram"
+    model = model or ("h3image" if quality in graphs.OWNER_QUALITIES else "h3" if shape else
+                      "ideogram46" if ideo_lora else graphs.edit_model(prompt))
     h3 = graphs.ALL_MODELS[model][1] == "h3img"
     shape_note = ""
     if shape and not h3:
@@ -1501,7 +1504,7 @@ async def submit_edit(interaction, prompt, pictures, quality, seed, model=None, 
                        model="Empty = base Qwen 2.1 (redqw21 for \"remove the background\"). H3: best edits, 1-3 min",
                        shape="H3 only (picks H3 · Pika): redraws with more scene around it; text at new edges can "
                              "garble",
-                       lora="Extra LoRA. Furry Enhancer: Qwen 2.1 models. Realism Engine: Ideogram 4.6. Skipped on H3",
+                       lora="Furry: Qwen 2.1. Realism/FUSION (paste an object in, it blends it): Ideogram 4.6. Else skipped",
                        seed="Reuse a seed to get the same result again")
 @app_commands.choices(model=[app_commands.Choice(name=v, value=k) for k, v in graphs.EDIT_MODELS.items()],
                       shape=SHAPE_CHOICES, lora=EDIT_LORA_CHOICES)

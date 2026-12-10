@@ -283,10 +283,26 @@ IMAGE_LORAS = {"furry": ("Furry Enhancer V1.5 (Qwen 2.1: anthro/furry)", "furry"
                "realism": ("Realism Engine V1 (Ideogram 4.6: photo look)",
                            "Realism_Engine_Ideogram_4_6_V1.safetensors", 1.0, "ideogram"),
                "realism-light": ("Realism Engine V1 light (0.6, closer to plain Ideogram)",
-                                 "Realism_Engine_Ideogram_4_6_V1.safetensors", 0.6, "ideogram")}
+                                 "Realism_Engine_Ideogram_4_6_V1.safetensors", 0.6, "ideogram"),
+               # siraxe/FUSION_ideogram_4.6 v0.1 (rev 5fdb9f6), live 2026-12-10 (outputs/ideogram46-fusion-lora-2026-12-10):
+               # rank-16 LoRA, blends a roughly pasted object into the picture (light, shadows, contact, halo gone),
+               # Snapback keeps the rest; 0.6-1.3 look the same. Dark/backlit scenes can recolour or reshape the
+               # object unless the prompt names its colour. Edits only, prompt starts with FUSION_PROMPT.
+               "fusion": ("FUSION (Ideogram: blends a pasted-in object; name its colour)",
+                          "IG46_FUSION_v0.1.safetensors", 1.0, "ideogram")}
 LORA_FAMILIES = {"qwen21": "Qwen 2.1", "moss": "MOSS SFT and PornMaster", "ideogram": "Ideogram 4.6"}
+EDIT_ONLY_LORAS = {"fusion"}
+FUSION_PROMPT = "Blend the object into the image seamlessly"
+IMAGINE_LORAS = {k: v for k, v in IMAGE_LORAS.items() if k not in EDIT_ONLY_LORAS}
 # /edit runs Qwen 2.1, H3 and Ideogram 4.6, so it lists the Qwen 2.1 and Ideogram LoRAs
 EDIT_LORAS = {k: v for k, v in IMAGE_LORAS.items() if v[3] in ("qwen21", "ideogram")}
+
+
+def fusion_prompt(prompt):
+    """FUSION's trigger phrase first, unless the prompt already starts with it."""
+    if prompt.lower().startswith(FUSION_PROMPT.lower()):
+        return prompt
+    return f"{FUSION_PROMPT}, {prompt}" if prompt.strip() else FUSION_PROMPT
 
 
 def lora_skipped(lora):
@@ -315,6 +331,10 @@ def image(p, anima_prefix=""):
     if lora and family != lora[3]:
         notes.append(lora_skipped(lora))
         lora = None
+    if lora and p.get("lora") in EDIT_ONLY_LORAS and not refs:
+        notes.append(f"the {lora[0].split(' (')[0]} LoRA only works on edits, so it was skipped")
+        lora = None
+    fusion = lora is not None and p.get("lora") == "fusion"
     if quality in OWNER_QUALITIES and family != "h3image":
         notes.append(f"{quality[:-2]} MP only works with H3 · Image, so this ran at hi-res")
         quality, hires = "hires", True
@@ -342,6 +362,10 @@ def image(p, anima_prefix=""):
         # text to image in the shape's aspect at IDEO_MP; edits keep picture 1's size (shrunk to IDEO_EDIT_MP before
         # upload, edit_input_pixels) and take every picture as a reference; Magic Prompt for "ideogram46magic"
         magic = p["model"] == "ideogram46magic"
+        if fusion:  # FUSION needs its trigger phrase first, which a Magic Prompt rewrite would drop
+            if magic:
+                notes.append("FUSION uses its own prompt, so Magic Prompt was skipped")
+            magic, prompt = False, fusion_prompt(prompt)
         w, h = mw.h3img_size(*SHAPES[p["shape"]], IDEO_MP.get(quality, 1) * 1024 * 1024) if not refs else (1024, 1024)
         g = mw.ideogram46(edit=len(refs), magic=magic, prompt=prompt, width=w, height=h)
         if lora:  # on the image model only (the encoder / Magic Prompt stay as they are)
