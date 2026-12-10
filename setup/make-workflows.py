@@ -580,7 +580,7 @@ def ideogram46(edit=0, magic=False, prompt=None, width=1024, height=1536, steps=
         # setup/ideogram_magic_fast), ~15 s instead of ~4 min; ComfyUI's Ideogram46MagicPrompt + LoraLoader
         # (IDEO_MAGIC_LORA) did the same at ~5.7 tokens/s
         g["magic"] = {"class_type": "Ideogram46MagicPromptFast", "inputs": {
-            "prompt": g["pos"]["inputs"]["text"], "seed": 0, "max_length": 2048,
+            "prompt": g["pos"]["inputs"]["text"], "seed": 0, "max_length": 8192,
             "temperature": 0.7, "top_k": 20, "top_p": 0.8}, "title": "Magic Prompt (llama.cpp, ~15 s)"}
         g["pos"]["inputs"]["text"] = ["magic", 0]
         g["pos"].pop("title")
@@ -806,9 +806,19 @@ YUE2_LYRICS = (
 )
 
 
+# YuE2 sampling since 2026-12-10 (user's call after an A/B): the YuE2-RS-FTW-4.6B card's preset (INTEGRATION.md 5),
+# run on the 3B. ComfyUI has one guidance for style + lyrics (card: 2.4 music / 1.6 lyrics -> 2.0), and no
+# Adams-Bashforth 2 (-> dpmpp_2m, also one model call a step). Was m-a-p's: ABC 0.7/0.9/30 max 8192, music 1.0/rep
+# 1.2, no guidance (1.01 direct), 32 steps dpm_2 (two calls a step). setup/yue2-test.py --card = these numbers.
+YUE2_ABC = {"max_abc_tokens": 6144, "temperature": 0.98, "top_p": 0.95, "top_k": 50,
+            "repetition_penalty": 1.005, "penalty_window": 100}
+YUE2_MUSIC = {"temperature": 0.92, "top_p": 0.95, "top_k": 100, "repetition_penalty": 1.3, "cfg_scale": 2.0}
+YUE2_STEPS, YUE2_SAMPLER = 48, "dpmpp_2m"
+
+
 def yue2(style=None, lyrics=None, plan="full", max_duration=120.0, cover=None, audio_format="flac"):
-    """YuE2-3B full-song music generation (tested 2026-12-09 on 16 GB V100: fp16 via v100_fp16, ~8.5-10.8 GB VRAM;
-    45 s song = 61 s direct / 71 s cover / 124 s full ABC). plan: 'full' (melody+chords ABC), 'melody' (melody-only
+    """YuE2-3B full-song music generation (fp16 via v100_fp16, 16 GB V100, ~8.4-9.6 GB VRAM; card preset, 45 s song
+    ~59 s direct / ~77-94 s full ABC, tested 2026-12-10). plan: 'full' (melody+chords ABC), 'melody' (melody-only
     ABC, best for covers), or 'off' (direct, skips ABC). cover: ComfyUI input audio name for SheetSage2 transcription."""
     style = YUE2_COVER_STYLE if (style is None and cover) else (YUE2_STYLE if style is None else style)
     lyrics = YUE2_LYRICS if lyrics is None else lyrics
@@ -825,23 +835,21 @@ def yue2(style=None, lyrics=None, plan="full", max_duration=120.0, cover=None, a
         abc_in, music_mode = ["abc", 0], mode
     elif plan != "off":
         g["abc"] = {"class_type": "YuE2GenerateABC", "inputs": {
-            "clip": ["ckpt", 1], "style": style, "lyrics": lyrics, "seed": 0, "mode": plan,
-            "max_abc_tokens": 8192, "temperature": 0.7, "top_p": 0.9, "top_k": 30,
-            "repetition_penalty": 1.005, "penalty_window": 100},
+            "clip": ["ckpt", 1], "style": style, "lyrics": lyrics, "seed": 0, "mode": plan, **YUE2_ABC},
             "title": "Plan ABC score"}
         abc_in, music_mode = ["abc", 0], plan
     else:
         abc_in, music_mode = "", "full"
     g["music"] = {"class_type": "YuE2GenerateMusic", "inputs": {
         "clip": ["ckpt", 1], "style": style, "lyrics": lyrics, "abc": abc_in, "seed": 0, "mode": music_mode,
-        "max_duration": float(max_duration), "temperature": 1.0, "top_p": 0.95, "top_k": 100,
-        "repetition_penalty": 1.2},
+        "max_duration": float(max_duration), **YUE2_MUSIC},
         "title": "Generate music conditioning"}
     g["neg"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["music", 0]}}
     g["latent"] = {"class_type": "EmptyYuE2LatentAudio", "inputs": {"seconds": ["music", 1], "batch_size": 1}}
     g["sampler"] = {"class_type": "KSampler", "inputs": {
         "model": ["ckpt", 0], "positive": ["music", 0], "negative": ["neg", 0], "latent_image": ["latent", 0],
-        "seed": 0, "steps": 32, "cfg": 1.0, "sampler_name": "dpm_2", "scheduler": "sgm_uniform", "denoise": 1.0}}
+        "seed": 0, "steps": YUE2_STEPS, "cfg": 1.0, "sampler_name": YUE2_SAMPLER, "scheduler": "sgm_uniform",
+        "denoise": 1.0}}
     g["decode"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["sampler", 0], "vae": ["ckpt", 2]}}
     prefix = "audio/v100_yue2_cover" if cover else "audio/v100_yue2"
     if audio_format == "mp3":

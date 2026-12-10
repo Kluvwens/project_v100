@@ -579,8 +579,8 @@ def video(p):
     return _api(g)
 
 
-# /song (YuE2-3B + SheetSage2 cover mode, tested 2026-12-09 on 16 GB V100: ~8.5-10.8 GB VRAM;
-# 45 s song = ~61 s direct / ~71 s cover / ~124 s full ABC)
+# /song (YuE2-3B + SheetSage2 cover mode on the 16 GB V100, ~8.4-9.6 GB VRAM). Sampling = the FTW-4.6B card's
+# preset since 2026-12-10 (make-workflows YUE2_*): 45 s song = ~56 s direct / ~70 s cover / ~77-94 s full ABC
 SONG_PLANS = {
     "full": "full (default: plans melody + chords first; best structure, slower)",
     "melody": "melody (melody-only plan; freer instruments, default for covers)",

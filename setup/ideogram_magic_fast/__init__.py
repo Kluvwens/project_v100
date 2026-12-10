@@ -62,7 +62,7 @@ class LlamaServer:
         self.port = _free_port()
         self.url = "http://127.0.0.1:%d" % self.port
         self.log = tempfile.NamedTemporaryFile("w+", prefix="ideogram-magic-", suffix=".log", delete=False)
-        cmd = [SERVER, "-m", GGUF, "-ngl", "99", "-c", str(ctx), "-np", "1", "-fa", "on",
+        cmd = [SERVER, "-m", GGUF, "-ngl", "99", "-c", str(ctx), "-np", "1", "-fa", "on", "--no-warmup",
                "--host", "127.0.0.1", "--port", str(self.port), "--no-webui"]
         if vision:
             cmd += ["--mmproj", MMPROJ]
@@ -78,7 +78,7 @@ class LlamaServer:
                     return time.time() - t0
             except (OSError, ValueError):
                 pass
-            time.sleep(0.5)
+            time.sleep(0.05)
         raise RuntimeError("llama-server did not come up in %d s: %s" % (timeout, self.tail()))
 
     def tail(self):
@@ -102,6 +102,8 @@ def _data_url(image):
     # image: [1, H, W, 3] in 0..1 (already shrunk / re-encoded like training by magic_prompt_reference)
     arr = (image[0].clamp(0, 1).mul(255).round().byte().cpu().numpy()).astype(np.uint8)
     buf = BytesIO()
+    # PNG on purpose: magic_prompt_reference already did the training JPEG q90 round trip, so a second JPEG here
+    # would compress it twice (tried 2026-12-10, shifted the edit Magic Prompt; reverted)
     Image.fromarray(arr).save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
@@ -131,7 +133,7 @@ class LlamaClip:
         else:
             # raw prompt, the exact string ComfyUI's Qwen3-VL tokenizer builds
             raw = "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n" % (system, text)
-            r = _post(self.server.url + "/completion", {"prompt": raw, "n_predict": max_length, **sampling})
+            r = _post(self.server.url + "/completion", {"prompt": raw, "n_predict": max_length, "cache_prompt": True, **sampling})
             out, n = r["content"], r.get("tokens_predicted", 0)
         log.info("Ideogram Magic Prompt (fast): %d tokens in %.1f s", n, time.time() - t0)
         return out
@@ -154,7 +156,7 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
                 io.Int.Input("width", min=16, max=16384, step=16, optional=True, force_input=True),
                 io.Int.Input("height", min=16, max=16384, step=16, optional=True, force_input=True),
                 io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
-                io.Int.Input("max_length", default=2048, min=1, max=32768, advanced=True),
+                io.Int.Input("max_length", default=8192, min=1, max=32768, advanced=True),
                 io.Float.Input("temperature", default=0.7, min=0.0, max=2.0, step=0.01, advanced=True),
                 io.Int.Input("top_k", default=20, min=0, max=1000, advanced=True),
                 io.Float.Input("top_p", default=0.8, min=0.0, max=1.0, step=0.01, advanced=True),
@@ -166,13 +168,14 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, prompt, seed, width=None, height=None, max_length=2048, temperature=0.7, top_k=20, top_p=0.8,
+    def execute(cls, prompt, seed, width=None, height=None, max_length=8192, temperature=0.7, top_k=20, top_p=0.8,
                 images: io.Autogrow.Type = None) -> io.NodeOutput:
         n_images = sum(b.shape[0] for b in (images or {}).values() if b is not None)
         comfy.model_management.unload_all_models()
         comfy.model_management.soft_empty_cache()
-        # prompt + output, plus up to 1024 vision tokens per picture (<= 1024 px, 32 px per merged patch)
-        server = LlamaServer(vision=n_images > 0, ctx=4096 + max_length + 1100 * n_images)
+        # prompt + output (capped at 8192 for text), plus up to 1024 vision tokens per picture (<= 1024 px, 32 px/patch)
+        ctx = min(2048 + max_length, 8192) + 1100 * n_images
+        server = LlamaServer(vision=n_images > 0, ctx=ctx)
         try:
             log.info("Ideogram Magic Prompt (fast): llama-server up in %.1f s", server.wait())
             return ideo.Ideogram46MagicPrompt.execute(LlamaClip(server), prompt, seed, width=width, height=height,

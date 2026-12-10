@@ -21,9 +21,14 @@
 #   V100_IDEOGRAM_FLASH=0   Ideogram 4/4.6 attention on PyTorch SDPA instead of the D256 FlashAttention-V100 build
 #                           (setup/h3attn/build.py d256 -> ~/h3attn/build-d256); V100_IDEOGRAM_FLASH_SO=path loads
 #                           another build of it
+#   V100_IDEOGRAM_FAST=0    disable Ideogram 4/4.6 fused Triton block kernels + cross-step cache (keeps D256 FlashAttn)
+#   V100_FP8_TRITON=0       disable sm_70 single-pass Triton FP8 E4M3FN dequantization (falls back to eager)
 #   V100_ATTN_DUMP=dir      save q/k/v of a few H3 self-attention calls to dir/attn_NNNN.pt (real tensors for
 #                           setup/h3attn/tune/bench_tune.py). V100_ATTN_DUMP_CALLS=0,12,... picks which calls,
 #                           counted over the kernel's calls since startup (50 per sampling step)
+#   V100_YUE2_FP16=0        disable all YuE2 fp16 patches (falls back to upstream fp32)
+#   V100_YUE2_FAST=0        disable YuE2 fast CUDA-graph AR LM + DiT path (keeps plain fp16 patch)
+#   V100_YUE2_DIT_FAST=0    disable only the YuE2 DiT fast path (h3attn + fused RoPE/SwiGLU + prefix cache)
 # Ideogram 4/4.6 need no fp32 islands: plain fp16 matched a true fp32 run at 42.4 dB PSNR (2026-12-09)
 import contextlib
 import glob
@@ -382,6 +387,16 @@ def _patch_yue2():
 
     logging.info("[v100_fp16] YuE2: fp16 AR LM + acoustic conditioning + DiT (fp32 sampling logits)")
 
+    if os.environ.get("V100_YUE2_FAST", "1") != "0":
+        try:
+            from . import yue2_fast
+            enable_dit = os.environ.get("V100_YUE2_DIT_FAST", "1") != "0"
+            flash_d128 = _load_flash_v100("V100_YUE2_FLASH", "V100_H3_FLASH_SO",
+                                          "~/h3attn/build/h3_flash_v100*.so", "YuE2 DiT") if enable_dit else None
+            yue2_fast.install(flash_d128=flash_d128, check_fn=_check if DEBUG else None, enable_dit=enable_dit)
+        except Exception as e:
+            logging.warning(f"[v100_fp16] YuE2 fast path not applied: {e}")
+
 
 def _patch_moss_debug():
     # MOSS-Image: situ soft-caps the MLP activation, so plain fp16 may hold; this only reports overflow
@@ -453,6 +468,7 @@ def _patch_ideogram4_attention():
 
     IDEO.optimized_attention_masked = attention
     logging.info("[v100_fp16] Ideogram 4: FlashAttention-V100 D256 attention (V100_IDEOGRAM_FLASH=0 for SDPA)")
+    return flash
 
 
 def _patch_ideogram4_debug():
@@ -497,10 +513,25 @@ if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
         except (ImportError, AttributeError) as e:
             logging.warning(f"[v100_fp16] MiniMax H3 precision patch not applied: {e}")
 
+    if os.environ.get("V100_FP8_TRITON", "1") != "0":
+        try:
+            from . import ideogram_fast
+            ideogram_fast.install_fp8_triton()
+        except Exception as e:
+            logging.warning(f"[v100_fp16] Triton FP8 dequant not applied: {e}")
+
+    flash_d256 = None
     try:
-        _patch_ideogram4_attention()
+        flash_d256 = _patch_ideogram4_attention()
     except (ImportError, AttributeError) as e:
         logging.warning(f"[v100_fp16] Ideogram 4 attention kernel not applied: {e}")
+
+    if os.environ.get("V100_IDEOGRAM_FAST", "1") != "0":
+        try:
+            from . import ideogram_fast
+            ideogram_fast.install_ideogram_fast(flash_d256=flash_d256, check_fn=_check if DEBUG else None)
+        except Exception as e:
+            logging.warning(f"[v100_fp16] Ideogram 4 fast path not applied: {e}")
 
     if YUE2_FP16:
         try:

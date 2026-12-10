@@ -34,7 +34,9 @@ We don't need to know tomorrow
 Tonight the whole world feels alive"""
 
 
-def build_graph(ckpt, style, lyrics, mode, max_duration, seed, fmt, cover=None, sheetsage="sheetsage2_fp16.safetensors"):
+def build_graph(ckpt, style, lyrics, mode, max_duration, seed, fmt, cover=None, sheetsage="sheetsage2_fp16.safetensors",
+                s=None):
+    # s: sampling settings (argparse namespace); defaults = the m-a-p / bot settings
     g = {
         "ckpt": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
     }
@@ -49,7 +51,7 @@ def build_graph(ckpt, style, lyrics, mode, max_duration, seed, fmt, cover=None, 
     elif mode != "off":
         g["abc"] = {"class_type": "YuE2GenerateABC", "inputs": {
             "clip": ["ckpt", 1], "style": style, "lyrics": lyrics, "seed": seed, "mode": mode,
-            "max_abc_tokens": 8192, "temperature": 0.7, "top_p": 0.9, "top_k": 30,
+            "max_abc_tokens": s.abc_max, "temperature": s.abc_temp, "top_p": s.abc_top_p, "top_k": s.abc_top_k,
             "repetition_penalty": 1.005, "penalty_window": 100,
         }}
         abc_in = ["abc", 0]
@@ -61,13 +63,15 @@ def build_graph(ckpt, style, lyrics, mode, max_duration, seed, fmt, cover=None, 
     g["music"] = {"class_type": "YuE2GenerateMusic", "inputs": {
         "clip": ["ckpt", 1], "style": style, "lyrics": lyrics, "abc": abc_in,
         "seed": seed, "mode": music_mode, "max_duration": float(max_duration),
-        "temperature": 1.0, "top_p": 0.95, "top_k": 100, "repetition_penalty": 1.2,
+        "temperature": s.music_temp, "top_p": 0.95, "top_k": 100, "repetition_penalty": s.music_rep,
     }}
+    if s.cfg is not None:
+        g["music"]["inputs"]["cfg_scale"] = s.cfg
     g["neg"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["music", 0]}}
     g["latent"] = {"class_type": "EmptyYuE2LatentAudio", "inputs": {"seconds": ["music", 1], "batch_size": 1}}
     g["sampler"] = {"class_type": "KSampler", "inputs": {
         "model": ["ckpt", 0], "positive": ["music", 0], "negative": ["neg", 0], "latent_image": ["latent", 0],
-        "seed": seed, "steps": 32, "cfg": 1.0, "sampler_name": "dpm_2", "scheduler": "sgm_uniform", "denoise": 1.0,
+        "seed": seed, "steps": s.steps, "cfg": 1.0, "sampler_name": s.sampler, "scheduler": "sgm_uniform", "denoise": 1.0,
     }}
     g["decode"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["sampler", 0], "vae": ["ckpt", 2]}}
     if fmt == "mp3":
@@ -148,11 +152,30 @@ def main():
     ap.add_argument("--cover", default=None)
     ap.add_argument("--out", default=os.path.expanduser("~/yue2-test-out"))
     ap.add_argument("--tag", default="")
+    # sampling; --card = the YuE2-RS-FTW-4.6B card's preset (INTEGRATION.md 5) with one guidance for style + lyrics
+    ap.add_argument("--card", action="store_true")
+    ap.add_argument("--cfg", type=float, default=None, help="music-token CFG (node default: 1.0 = off)")
+    ap.add_argument("--steps", type=int, default=None)
+    ap.add_argument("--sampler", default=None)
+    ap.add_argument("--music-temp", type=float, default=None)
+    ap.add_argument("--music-rep", type=float, default=None)
+    ap.add_argument("--abc-temp", type=float, default=None)
+    ap.add_argument("--abc-top-p", type=float, default=None)
+    ap.add_argument("--abc-top-k", type=int, default=None)
+    ap.add_argument("--abc-max", type=int, default=None)
     args = ap.parse_args()
+    base = dict(cfg=None, steps=32, sampler="dpm_2", music_temp=1.0, music_rep=1.2,
+                abc_temp=0.7, abc_top_p=0.9, abc_top_k=30, abc_max=8192)
+    if args.card:  # 48 steps of a 2nd-order multistep solver (theirs: Adams-Bashforth 2), guidance 2.4/1.6 -> 2.0
+        base.update(cfg=2.0, steps=48, sampler="dpmpp_2m", music_temp=0.92, music_rep=1.3,
+                    abc_temp=0.98, abc_top_p=0.95, abc_top_k=50, abc_max=6144)
+    for k, v in base.items():
+        if getattr(args, k) is None:
+            setattr(args, k, v)
 
     api = f"http://127.0.0.1:{args.port}"
     gpu_idx = 0 if args.port == 8189 else 1  # GPU 0 = 16 GB, GPU 1 = 32 GB
-    graph = build_graph(args.ckpt, args.style, args.lyrics, args.mode, args.max_duration, args.seed, args.format, args.cover)
+    graph = build_graph(args.ckpt, args.style, args.lyrics, args.mode, args.max_duration, args.seed, args.format, args.cover, s=args)
 
     import asyncio
     import aiohttp

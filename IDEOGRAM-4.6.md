@@ -1,19 +1,16 @@
 # Ideogram 4.6 (`ideogram-ai/Ideogram-4.6-dev`) on the V100s
 
-**Last updated:** 2026-12-09
+**Last updated:** 2026-12-10
 **Status:** live in the bot since 2026-12-09 19:18 UTC on the **16 GB card** (user's call): `/imagine` + `/edit` models
-`ideogram46` and `ideogram46magic`; sidebar workflows "Ideogram 4.6 - …". Started by Neon (research), finished by Claude.
+`ideogram46` and `ideogram46magic`; sidebar workflows "Ideogram 4.6 - …". Started by Neon (research), finished by Claude; Tier 1 sm_70 Triton FP8 + fused DiT + Magic Prompt polish applied 2026-12-10.
 
 ## What changed on the server
 
-- **ComfyUI** 43fe2cb06 → **56af7a596** (master 2026-12-09, has `7f20a415b` "Support Ideogram 4.6"); pip: templates
-  0.11.128, embedded-docs 0.5.19, comfy-kitchen 0.2.43. Regression (`~/comfy-regress.sh v047-56af` vs `v047-a`): all
-  27 images and the Pika clip **byte-identical**, same times. Upstream's H3 MLP chunking doesn't touch us (v100_fp16
-  replaces `DiTBlock.forward`).
+- **ComfyUI** 43fe2cb06 → `56af7a596` (2026-12-09, has `7f20a415b` "Support Ideogram 4.6") → **v0.48.0 (`96489a738`)** (2026-12-10, includes `#18325` shared JSON extraction and templates `0.11.130`). Regression (`~/comfy-regress.sh v047-56af` vs `v047-a`): all 27 images and the Pika clip **byte-identical**, same times. Upstream's H3 MLP chunking doesn't touch us (v100_fp16 replaces `DiTBlock.forward`).
 - **Rollback:** `~/comfyui-rollback.sh` now defaults to 43fe2cb06 (v0.45 989d93d0d moved to "Older points"; it can't
-  load Ideogram 4.6).
+  load Ideogram 4.6). Pre-Tier-1 custom node backups: `~/backups-tier1-20261210/`.
 - **v100_fp16:** `Ideogram4` / `Ideogram46` added to `PATCH_MODELS` (upstream lists only bf16/fp32, which is fp32 on a
-  V100). `V100_FP16_DEBUG=1` also checks every Ideogram block and the Lumina SwiGLU for non-finite values.
+  V100). `V100_FP16_DEBUG=1` also checks every Ideogram block and the Lumina SwiGLU for non-finite values. Since 2026-12-10, `setup/v100_fp16/ideogram_fast.py` also installs a global `sm_70` single-pass Triton FP8 E4M3FN dequantization kernel (`V100_FP8_TRITON=0` disables) and fused Ideogram 4/4.6 DiT kernels + cross-step conditioning/RoPE cache (`V100_IDEOGRAM_FAST=0` disables).
 
 ## Files (`~/ComfyUI/models`)
 
@@ -44,12 +41,14 @@ alpha 0.25; edits: picture "stretch to multiple" 32 → `ReferenceMultiLatent` (
 - **Text:** "PORT ELARA" / "Sail the Emerald Coast" poster spelled perfectly at seed 42 and 7.
 - **Edit** (bookshop → snowy evening, 1 MP): snow on street, sills and roof; shop, sign, cat untouched (Snapback).
 
-| Job (warm, fp8 DiT) | 32 GB card, SDPA | 16 GB card, SDPA | 16 GB card, **D256 FlashAttention-V100** (live) |
-|---|---:|---:|---:|
-| text to image 1 MP | 25 s (1.8 s/step) | 24.5 s (1.80 s/step) | **20.9 s (1.57 s/step)** |
-| text to image 2 MP (1152x1728) | 53 s (4.2 s/step) | 51.2 s (4.12 s/step) | **40.6 s (3.23 s/step)** |
-| text to image 4 MP (1664x2496) | 160 s (13 s/step) | 156.5 s (12.75 s/step), peak 15.6 GB | **107.8 s (8.68 s/step)** |
-| edit 1 MP + Snapback | 37 s (2.4 s/step) | 32.1 s (2.37 s/step) | **27.5 s (1.99 s/step)** |
+| Job (warm, fp8 DiT) | 32 GB card, SDPA | 16 GB card, SDPA | 16 GB card, D256 FlashAttn | 16 GB card, **+ Tier 1 (Triton FP8 + fused DiT)** (live) |
+|---|---:|---:|---:|---:|
+| text to image 1 MP | 25 s (1.8 s/step) | 24.5 s (1.80 s/step) | 20.9–21.7 s (1.57–1.58 s/step) | **19.4 s (1.39 s/step)** |
+| text to image 2 MP (1152x1728) | 53 s (4.2 s/step) | 51.2 s (4.12 s/step) | 40.6–41.1 s (3.23–3.24 s/step) | **38.2 s (2.99 s/step)** |
+| text to image 4 MP (1664x2496) | 160 s (13 s/step) | 156.5 s (12.75 s/step), peak 15.6 GB | 107.8–108.3 s (8.68 s/step) | **103.7 s (8.28 s/step)** |
+| edit 1 MP + Snapback | 37 s (2.4 s/step) | 32.1 s (2.37 s/step) | 27.5–27.8 s (1.99 s/step) | **26.6 s (1.79 s/step)** |
+| T2I 1 MP + Magic Prompt (`temp=0`) | — | — | 43.4 s (1.91 s/step) | **41.5 s (1.72 s/step)** |
+| edit 1 MP + Magic Prompt (`temp=0`) | — | — | 37.9 s (2.12 s/step) | **35.2 s (1.91 s/step)** |
 
 The 16 GB card can't hold the DiT and the fp8 encoder together; ComfyUI's dynamic VRAM swaps them between encoding
 and sampling at no visible cost (the card matches the 32 GB one). The 16 GB columns are one same-seed before/after
@@ -90,8 +89,9 @@ overhead per step; it already keeps a KV cache).
   All three kept the quoted text exactly ("GRAND OPENING", "SATURDAY", "2 CROISSANTS FOR $5").
 - Check vs ComfyUI (greedy, fox astronaut): the same scene and wording at the start (orange-red fox, white suit,
   observation deck of a small research station, distant planet), later details differ (fp8 vs Q8 rounding).
-- Test tools: `setup/ideogram-magic-test.py` (timings against a running llama-server). Leftovers in
-  `~/ideogram46/magic/` (hf 17 GB, F16 / Q8_0 / Q6_K GGUFs ~31 GB) can go once Q4 has run a while.
+- Test tools: `setup/ideogram-magic-test.py` (timings against a running llama-server). The build folder
+  `~/ideogram46/magic/` (HF folder, F16 / Q8_0 / Q6_K GGUFs, 52 GB) was deleted 2026-12-09 (user: re-download if
+  needed); rebuilding = download the Qwen3-VL-8B config/tokenizer files, then rerun the merge and conversion above.
 
 ## In the bot
 
@@ -106,8 +106,41 @@ overhead per step; it already keeps a KV cache).
   combos (ResizeImageMaskNode, ReferenceMultiLatent) like the frontend, which also filled in SaveVideo/SaveAudioAdvanced
   format defaults in the H3 and YuE2 sidebar workflows.
 
+## Tier 1 speedups (live since 2026-12-10, `setup/v100_fp16/ideogram_fast.py`)
+
+`torch.profiler` of a live D256-FlashAttn step on the 16 GB V100 showed **314 ms/step (19.4 %)** of non-GEMM/non-attention overhead at 1 MP (`1,619 ms` total: `1,012 ms` GEMMs, `294 ms` FlashAttn) and **790 ms/step (8.9 %)** at 4 MP (`8,848 ms` total: `4,117 ms` GEMMs, `3,967 ms` FlashAttn). Because `comfy_kitchen` disables CUDA on `<cu130` and its built-in Triton `dequantize_fp8_kernel_tl` fails on `sm_70` (`type fp8e4nv not supported`), every FP8 weight dequantization and `rms_rope_split_half` ran in eager PyTorch.
+
+- **Global sm_70 single-pass Triton FP8 E4M3FN dequantization (`V100_FP8_TRITON=0` for eager):** decodes raw `uint8` bytes via IEEE E4M3FN bit math + fp32 per-tensor scale in one pass (`782 GB/s` — 96 % of V100 HBM peak, **3.56× faster** than eager `fp8→fp16*scale` and **6.6× faster** than `fp8→fp32*scale→fp16`; **0/256 bit mismatches** including subnormals/NaN, matching NVIDIA's official CUDA/Triton `comfy_kitchen` kernels). Patches `TensorCoreFP8Layout.dequantize` globally, so every `fp8_scaled` model benefits (e.g. `h3image` 2 MP on the 32 GB card dropped from `1.70 → 1.51 s/step`).
+- **Fused Ideogram 4/4.6 DiT kernels + cross-step cache (`V100_IDEOGRAM_FAST=0` for stock blocks):**
+  - In-place fused QK-RMSNorm + split-half RoPE directly on packed `qkv` using cached fp32 `(cos, sin)` tables (4× smaller than the `2×2` `freqs_cis` matrix; zero `q`/`k` allocations).
+  - Fused `attention_norm1(x) * scale_msa`, fused `x = x + gate_msa * attention_norm2(attn_out)` + `h_mlp = ffn_norm1(x) * scale_mlp`, in-place fused `clamp_fp16(silu(x1) * x3)` SwiGLU, and in-place fused `x = x + gate_mlp * ffn_norm2(ff_out)`.
+  - In-place 2-row slice adds for `embed_image_indicator` and `reference_latent_indicator` (saves ~300 MB of temporary VRAM at 4 MP).
+  - Cross-step cache for `llm_cond_proj(llm_cond_norm(context))` (245M-param linear), `ref_latent_proj(ref_tokens)`, and `(cos, sin)` across the 12 steps, cleaned up via `weakref.finalize` when conditioning drops (and bypassed if any conditioning projection has active LoRA patches).
+  - Compatible with `V100_IDEOGRAM_FLASH=0`, DynamicVRAM offloading, LoRAs, and `EasyCache` / `WrappersMP.DIFFUSION_MODEL` wrappers.
+- **Magic Prompt polish (`setup/ideogram_magic_fast/__init__.py` & `setup/make-workflows.py`):** 50 ms `/health` polling (was 500 ms), `--no-warmup` (boot `~2.1 s` vs `2.7–3.1 s`), `"cache_prompt": True`, edit `_data_url()` briefly JPEG q90 (reverted to PNG the same day: `magic_prompt_reference` already does the training JPEG q90 round trip, so this compressed the picture twice), and `max_length` default raised from `2048` → **`8192`** (matching ComfyUI `v0.48.0` official templates) with smart KV sizing `min(2048 + max_length, 8192) + 1100 * n_images`.
+- **Same-seed live A/B on the 16 GB card (`:8189`, ComfyUI `v0.48.0`, seed 42, PORT ELARA poster / bookshop edit / fox astronaut):**
+  - `t2i_1mp`: `21.71 → 19.38 s` (`1.58 → 1.39 s/it`, **−10.7 %**), **41.02 dB PSNR** (`0.54/255` MAE), text exact.
+  - `t2i_2mp`: `41.11 → 38.18 s` (`3.24 → 2.99 s/it`, **−7.1 %**), **33.64 dB** (`1.24/255`).
+  - `t2i_4mp`: `108.30 → 103.69 s` (`8.67 → 8.28 s/it`, **−4.3 %**), **32.75 dB** (`1.35/255`).
+  - `edit_1mp`: `27.75 → 26.63 s` (`1.99 → 1.79 s/it`, **−4.1 %**), **62.77 dB** (`0.03/255`).
+  - `magic_t2i` (`temp=0`): `43.42 → 41.51 s` (`1.91 → 1.72 s/it`, **−4.4 %**), **34.82 dB** (`0.90/255`).
+  - `magic_edit` (`temp=0`): `37.94 → 35.15 s` (`2.12 → 1.91 s/it`, **−7.3 %**), `25.68 dB` (measured with the double-JPEG reference, since reverted to PNG; snow edit and sign intact).
+
+## Explored & deferred / ruled out (2026-12-10)
+
+- **EasyCache (strong Tier 2 candidate, deferred pending multi-prompt + edit A/B):** `Ideogram4Scheduler` is skewed near $\sigma \approx 1.0$, so default `start_percent=0.15` doesn't activate until step 7/12. Tested on `:8189` (1 MP PORT ELARA poster, seed 42, baseline `20.4 s`):
+  - `EasyCache 0.15, sp=0.15`: `0/12` skipped (`20.4 s`).
+  - `EasyCache 0.25, sp=0.15`: `1/12` skipped (`18.8 s`, **38.83 dB** / `1.42` MAE).
+  - **`EasyCache 0.35, sp=0.15`:** `2/12` skipped (**1.20×**, `17.2 s`, **36.75 dB** / `2.48` MAE — virtually pixel-identical, saves ~17 s at 4 MP).
+  - **`EasyCache 0.35–0.55, sp=0.02`:** `4/12` skipped (**1.50×**, `13.9 s`, **27.56 dB** / `6.15` MAE — poster text 100 % sharp and exact, mild water-texture smoothing; far closer to 12-step than plain 8-step `euler` at the same speed, saves ~34 s at 4 MP).
+- **Fewer steps & alternative samplers (1 MP poster, seed 42):** `10st euler` (`17.2 s`, `22.06 dB`, text exact) and `8st euler` (`14.1 s`, `20.57 dB`, text exact, slightly simpler cliffs/water) both held up cleanly, while `dpmpp_2m`, `res_multistep`, and `er_sde` at 8–10 steps drifted further (`16.1–18.2 dB`). `EasyCache` strictly dominates plain step reduction on fidelity at the same runtime.
+- **Text encoder (`qwen3vl_8b`) swap & unused-weight audit (Tier 2 candidate):** Now that Magic Prompt runs in `llama.cpp`, ComfyUI only uses `qwen3vl_8b` for single-pass `CLIPTextEncode`. Measured on the 16 GB card: `qwen3vl_8b_nvfp4` is **2.9 s faster** on every cold/swapped encode (`5.41 s` vs `8.32 s` for `fp8_scaled`), faster warm (`872 ms` vs `1,022 ms`), and uses less peak VRAM (`13.17` vs `14.56 GB`). Both files also carry **2.40 GB of weights never used by `CLIPTextEncode`** (`lm_head` 1,245 MB + `visual.*` 1,153 MB); stripping those from `nvfp4` shrinks the encoder to **5.15 GB**, so `5.15 GB (TE) + 9.29 GB (DiT) = 14.44 GB` can stay co-resident on the 16 GB card at 1 MP (eliminating TE↔DiT eviction swaps between jobs).
+- **Magic Prompt `llama-server` flags ruled out:** `-ctk q8_0 -ctv q8_0` KV cache slows short-context Magic Prompt (`98.8 → 91.0 t/s`). N-gram speculative decoding (`ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-cache`) gave no net speedup (`12.4–13.1 s` vs `12.34 s` baseline on f16 KV) because Step 2 paraphrases rather than copying long verbatim spans. A small `Qwen3-0.6B` draft model (`--spec-type draft-simple --spec-draft-model`, same 151,936 vocab, ~600 MB VRAM) remains an untested option if Magic Prompt ever needs further acceleration.
+- **Flux2 VAE & Snapback:** Live ComfyUI decodes 1 MP in `~0.6 s` and 2 MP in `~2.5 s` with no OOM/tiling under DynamicVRAM. `Ideogram46Snapback` runs in `57 ms` (1 MP) / `105 ms` (2 MP) on CUDA — neither is a bottleneck.
+
 ## Open
 
-- Delete the bf16 sources in `~/ideogram46/dl/` (36 GB) and, if unused, the fp16 encoder (16.3 GB; only faster Magic Prompt on the 32 GB card).
-- ~~FlashAttention-V100 for head_dim 256~~ done 2026-12-09 (see Attention above). The 32 GB card's ComfyUI has the
-  same patch, so Ideogram jobs it takes over get it too (not timed there).
+- Delete unused `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` (802 MB; unused since Magic Prompt runs merged in llama.cpp) and leftover `~/ideogram46/dl/` metadata if not needed; `qwen3vl_8b_fp16` and the bf16 DiT/TE downloads were already removed.
+- **Tier 2 candidates (if wanted):** (1) switch `IDEO_TE` to `qwen3vl_8b_nvfp4` (or a stripped 5.15 GB text-only `nvfp4` so TE + DiT coexist on the 16 GB card at 1 MP); (2) A/B `EasyCache` (`0.35`, `start_percent=0.15` or `0.02`) across multi-prompt T2I + edits.
+- ~~FlashAttention-V100 for head_dim 256~~ done 2026-12-09 (see Attention above).
+- ~~Tier 1 sm_70 Triton FP8 + fused DiT + Magic Prompt polish~~ done 2026-12-10 (see Tier 1 above; live on both `:8188` and `:8189`).
