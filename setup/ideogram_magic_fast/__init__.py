@@ -9,7 +9,12 @@ models are unloaded first. Edits load the vision projector too (the LoRA also tr
 Everything else (system prompts, user turns, JSON clean-up, key order) is the original node's code: it gets a
 stand-in `clip` whose generate() goes to llama-server, so upstream fixes to the node carry over.
 
-Paths: IDEOGRAM_MAGIC_GGUF, IDEOGRAM_MAGIC_MMPROJ, IDEOGRAM_MAGIC_SERVER override the defaults below.
+keep_words loads ausboss's Keep Words LoRA on top (setup/ideogram-keepwords-gguf.py), which stops the rewrite from
+dropping details the user wrote (mostly bodies). Every run appends the prompt, the raw generations (T2I: the brief,
+then the caption) and the final caption to IDEOGRAM_MAGIC_LOG (JSON lines; the bot's seed matches jobs.jsonl).
+
+Paths: IDEOGRAM_MAGIC_GGUF, IDEOGRAM_MAGIC_MMPROJ, IDEOGRAM_MAGIC_KEEPWORDS, IDEOGRAM_MAGIC_SERVER,
+IDEOGRAM_MAGIC_LOG override the defaults below.
 """
 import base64
 import json
@@ -34,7 +39,9 @@ from comfy_extras import nodes_ideogram4 as ideo
 _DIR = os.path.expanduser("~/models/llm/ideogram46-magic")
 GGUF = os.environ.get("IDEOGRAM_MAGIC_GGUF", os.path.join(_DIR, "magic-q4_k_m.gguf"))
 MMPROJ = os.environ.get("IDEOGRAM_MAGIC_MMPROJ", os.path.join(_DIR, "magic-mmproj-f16.gguf"))
+KEEPWORDS = os.environ.get("IDEOGRAM_MAGIC_KEEPWORDS", os.path.join(_DIR, "keepwords-lora-f32.gguf"))
 SERVER = os.environ.get("IDEOGRAM_MAGIC_SERVER", os.path.expanduser("~/llm/llama-volta/build/bin/llama-server"))
+LOG = os.environ.get("IDEOGRAM_MAGIC_LOG", os.path.expanduser("~/discord-bot/magic-captions.jsonl"))
 log = logging.getLogger("ideogram_magic_fast")
 
 
@@ -55,8 +62,8 @@ def _post(url, body, timeout=600):
 class LlamaServer:
     """One llama-server for one node run."""
 
-    def __init__(self, vision, ctx):
-        for path in (SERVER, GGUF) + ((MMPROJ,) if vision else ()):
+    def __init__(self, vision, ctx, keep_words=False):
+        for path in (SERVER, GGUF) + ((MMPROJ,) if vision else ()) + ((KEEPWORDS,) if keep_words else ()):
             if not os.path.exists(path):
                 raise FileNotFoundError("Ideogram Magic Prompt (fast): missing %s" % path)
         self.port = _free_port()
@@ -66,6 +73,8 @@ class LlamaServer:
                "--host", "127.0.0.1", "--port", str(self.port), "--no-webui"]
         if vision:
             cmd += ["--mmproj", MMPROJ]
+        if keep_words:
+            cmd += ["--lora", KEEPWORDS]
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
 
     def wait(self, timeout=180):
@@ -113,6 +122,7 @@ class LlamaClip:
 
     def __init__(self, server):
         self.server = server
+        self.outputs = []  # raw text of every generation, for the caption log
 
     def tokenize(self, text, images=None, system_prompt="", **kwargs):
         return system_prompt, text, list(images or [])
@@ -136,6 +146,7 @@ class LlamaClip:
             r = _post(self.server.url + "/completion", {"prompt": raw, "n_predict": max_length, "cache_prompt": True, **sampling})
             out, n = r["content"], r.get("tokens_predicted", 0)
         log.info("Ideogram Magic Prompt (fast): %d tokens in %.1f s", n, time.time() - t0)
+        self.outputs.append(out)
         return out
 
     def decode(self, out):
@@ -160,6 +171,8 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
                 io.Float.Input("temperature", default=0.7, min=0.0, max=2.0, step=0.01, advanced=True),
                 io.Int.Input("top_k", default=20, min=0, max=1000, advanced=True),
                 io.Float.Input("top_p", default=0.8, min=0.0, max=1.0, step=0.01, advanced=True),
+                io.Boolean.Input("keep_words", default=False, optional=True,
+                                 tooltip="Keep Words LoRA on top: keeps details the prompt names (bodies, nudity)."),
                 io.Autogrow.Input("images", optional=True, template=io.Autogrow.TemplateNames(
                     io.Image.Input("image"), names=[f"image{i}" for i in range(1, 51)], min=0),
                     tooltip="Reference images, the first is the image being edited."),
@@ -169,20 +182,36 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
 
     @classmethod
     def execute(cls, prompt, seed, width=None, height=None, max_length=8192, temperature=0.7, top_k=20, top_p=0.8,
-                images: io.Autogrow.Type = None) -> io.NodeOutput:
+                keep_words=False, images: io.Autogrow.Type = None) -> io.NodeOutput:
         n_images = sum(b.shape[0] for b in (images or {}).values() if b is not None)
         comfy.model_management.unload_all_models()
         comfy.model_management.soft_empty_cache()
         # prompt + output (capped at 8192 for text), plus up to 1024 vision tokens per picture (<= 1024 px, 32 px/patch)
         ctx = min(2048 + max_length, 8192) + 1100 * n_images
-        server = LlamaServer(vision=n_images > 0, ctx=ctx)
+        server = LlamaServer(vision=n_images > 0, ctx=ctx, keep_words=keep_words)
+        clip, out, t0 = LlamaClip(server), None, time.time()
         try:
             log.info("Ideogram Magic Prompt (fast): llama-server up in %.1f s", server.wait())
-            return ideo.Ideogram46MagicPrompt.execute(LlamaClip(server), prompt, seed, width=width, height=height,
-                                                      max_length=max_length, temperature=temperature, top_k=top_k,
-                                                      top_p=top_p, images=images)
+            out = ideo.Ideogram46MagicPrompt.execute(clip, prompt, seed, width=width, height=height,
+                                                     max_length=max_length, temperature=temperature, top_k=top_k,
+                                                     top_p=top_p, images=images)
+            return out
         finally:
             server.stop()
+            _log_caption(prompt, seed, n_images, keep_words, clip.outputs, out.result[0] if out else None, time.time() - t0)
+
+
+def _log_caption(prompt, seed, n_images, keep_words, raw, caption, seconds):
+    if not LOG:
+        return
+    try:
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "seed": seed,
+                                "prompt": prompt, "images": n_images, "keep_words": keep_words,
+                                "seconds": round(seconds, 1), "raw": raw, "caption": caption},
+                               ensure_ascii=False) + "\n")
+    except OSError as e:
+        log.warning("Ideogram Magic Prompt (fast): caption log %s: %s", LOG, e)
 
 
 class IdeogramMagicFastExtension(ComfyExtension):

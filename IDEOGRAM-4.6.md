@@ -17,7 +17,7 @@
 | File | Size | Source |
 |---|---:|---|
 | `diffusion_models/ideogram_4.6_fp8_scaled.safetensors` | 9.29 GB | official bf16 (gated `ideogram-ai/Ideogram-4.6-dev-Comfy`) → `to_fp8_scaled.py` with the layer list of Comfy-Org's `ideogram4_fp8_scaled` (211 fp8 layers, read with `remote-header.py`); worst layer error 2.7 % |
-| `text_encoders/qwen3vl_8b_fp8_scaled.safetensors` | 10.59 GB | official bf16 encoder → fp16 → fp8 with Comfy-Org's `qwen3vl_8b_fp8_scaled` layout (252 layers; lm_head stays 16-bit) |
+| `text_encoders/qwen3vl_8b_fp8_scaled.safetensors` | 10.59 GB | official bf16 encoder → fp16 → fp8 with Comfy-Org's `qwen3vl_8b_fp8_scaled` layout (252 layers; lm_head stays 16-bit). Archived to `/mnt/hdd/models/text_encoders/` 2026-12-11 (nvfp4 is the encoder now, see Open) |
 | `text_encoders/qwen3vl_8b_fp16.safetensors` | 16.3 GB | official bf16 encoder → `bf16_to_fp16.py` (exact, nothing clamped). Unused; deleted 2026-12-09 |
 | `text_encoders/qwen3vl_8b_nvfp4.safetensors` | 7.55 GB | was already installed |
 | `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` | 0.84 GB | official (gated repo) |
@@ -89,6 +89,20 @@ overhead per step; it already keeps a KV cache).
   All three kept the quoted text exactly ("GRAND OPENING", "SATURDAY", "2 CROISSANTS FOR $5").
 - Check vs ComfyUI (greedy, fox astronaut): the same scene and wording at the start (orange-red fox, white suit,
   observation deck of a small research station, distant planet), later details differ (fp8 vs Q8 rounding).
+- **Caption log** (since 2026-12-11 20:52 UTC): every run appends the prompt, the raw generations (T2I: brief, then
+  caption) and the final caption to `~/discord-bot/magic-captions.jsonl` (`IDEOGRAM_MAGIC_LOG`); its `seed` matches
+  the bot's job in `jobs.jsonl`.
+- **Keep Words** (ausboss/Ideogram-4.6-Magic-Prompt-Keep-Words, rank 1 on `o_proj` + `down_proj` of all 36 LLM
+  layers, 1.8 MB): `setup/ideogram-keepwords-gguf.py` writes it as a llama.cpp adapter,
+  `~/models/llm/ideogram46-magic/keepwords-lora-f32.gguf`, loaded at runtime on top of the merged Q4 GGUF. The node
+  has a `keep_words` input (default off; the bot doesn't set it yet). The A/B of 2026-12-11
+  (`setup/ideogram-keepwords-ab.py`, 16 prompts x 3 caption seeds, same seed per pair,
+  `outputs/ideogram46-keepwords-2026-12-11/compare.html`): details kept 163/204 off -> 182/204 on (regex check;
+  bakery text and "crop top" misses are regex artifacts, kept on both). Gains are all in nudity and body prompts:
+  topless 6 -> 11/12, user's cat prompt 16 -> 23/27, nude fox 7 -> 10/12, curvy 10 -> 13/18. Neutral, text and edit
+  cases unchanged; same speed. Not airtight: with it on, the rewrite still added a lace slip dress to the nude cat
+  once, and panties beside her once. Without it, the cat got a tank top and panties, and nudity and breasts were
+  dropped. The official Magic Prompt LoRA stays on disk (needed to rebuild the merge).
 - Test tools: `setup/ideogram-magic-test.py` (timings against a running llama-server). The build folder
   `~/ideogram46/magic/` (HF folder, F16 / Q8_0 / Q6_K GGUFs, 52 GB) was deleted 2026-12-09 (user: re-download if
   needed); rebuilding = download the Qwen3-VL-8B config/tokenizer files, then rerun the merge and conversion above.
@@ -165,7 +179,17 @@ overhead per step; it already keeps a KV cache).
 
 ## Open
 
-- Delete unused `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` (802 MB; unused since Magic Prompt runs merged in llama.cpp) and leftover `~/ideogram46/dl/` metadata if not needed; `qwen3vl_8b_fp16` and the bf16 DiT/TE downloads were already removed.
-- **Tier 2 candidates (if wanted):** (1) switch `IDEO_TE` to `qwen3vl_8b_nvfp4` (or a stripped 5.15 GB text-only `nvfp4` so TE + DiT coexist on the 16 GB card at 1 MP); (2) A/B `EasyCache` (`0.35`, `start_percent=0.15` or `0.02`) across multi-prompt T2I + edits.
+- Keep `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` (needed to rebuild the merged GGUF). Delete leftover `~/ideogram46/dl/` metadata if not needed; `qwen3vl_8b_fp16` and the bf16 DiT/TE downloads were already removed.
+- **One encoder for Ideogram and Qwen-Image 2.1** (checked 2026-12-11): `qwen3vl_8b_fp8_scaled` and `qwen3vl_8b_nvfp4`
+  are both stock Qwen3-VL-8B-Instruct (norms bit-identical to Qwen's repo, fp8 bytes = requantized stock weights).
+  Same-seed A/B on `:8189` (`~/ideo-te-ab.sh`, `outputs/ideogram46-te-ab-2026-12-11/`): identical speed (1 MP 19 s,
+  2 MP 38 s, 4 MP 103 s, edit 25 s; the 7.2 GB nvfp4 TE + 8.9 GB DiT still swap), text exact on both (PORT ELARA at
+  1/4 MP, FRESH BREAD + chalkboard), same composition with seed-level detail drift (T2I 14-20 dB), edits 42.8 dB.
+  **Live since 2026-12-11 21:34 UTC (user's call): `IDEO_TE` = `qwen3vl_8b_nvfp4`** for the bot and the sidebar
+  workflows, shared with Qwen-Image 2.1. The fp8_scaled file moved to `/mnt/hdd/models/text_encoders/` (sha256 checked,
+  kept in case an edge case turns up; copy it back and set `IDEO_TE` to undo). Bot graphs checked after the switch:
+  plain T2I 19 s ("OPEN LATE" exact), Magic Prompt 40 s, edit 24 s. A stripped 5.15 GB text-only nvfp4 might let
+  TE + DiT coexist at 1 MP (untested).
+- **Tier 2 candidates (if wanted):** (2) A/B `EasyCache` (`0.35`, `start_percent=0.15` or `0.02`) across multi-prompt T2I + edits.
 - ~~FlashAttention-V100 for head_dim 256~~ done 2026-12-09 (see Attention above).
 - ~~Tier 1 sm_70 Triton FP8 + fused DiT + Magic Prompt polish~~ done 2026-12-10 (see Tier 1 above; live on both `:8188` and `:8189`).

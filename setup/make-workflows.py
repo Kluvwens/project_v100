@@ -544,7 +544,9 @@ def h3image(edit=0, prompt=None, width=1440, height=1440, ref_mp=2.0, sigma_shif
 # (LoRA on the encoder writes Ideogram's JSON caption; text to image = two generations) ran at ~5.7 tokens/s in
 # ComfyUI (~3 min); since 2026-12-09 it runs on llama.cpp (Ideogram46MagicPromptFast, ~97 tokens/s, ~15 s).
 IDEO_UNET = "ideogram_4.6_fp8_scaled.safetensors"
-IDEO_TE = "qwen3vl_8b_fp8_scaled.safetensors"
+# nvfp4 since 2026-12-11 (user's call): the same stock Qwen3-VL-8B as fp8_scaled, same speed, exact text, seed-level
+# drift (IDEOGRAM-4.6.md); shared with Qwen-Image 2.1. The fp8_scaled copy is archived in /mnt/hdd/models/text_encoders.
+IDEO_TE = "qwen3vl_8b_nvfp4.safetensors"
 IDEO_VAE = "flux2-vae.safetensors"
 IDEO_MAGIC_LORA = "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors"
 IDEO_EDIT_PROMPT = "Turn the scene into a snowy winter evening, keep the shop, its sign and the cat."
