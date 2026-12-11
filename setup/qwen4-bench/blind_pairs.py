@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blind RP pairs for two bench runs with a fresh random shuffle (key written, not printed).
+"""Blind RP pairs for two bench runs with a fresh random shuffle, sides balanced per setting (key written, not printed).
 
     python3 blind_pairs.py v10 v12 low,off 4,5 OUT_DIR     (turn indexes are 0-based; 4,5 = turns 5 and 6)
     python3 blind_pairs.py score OUT_DIR picks.json
@@ -19,10 +19,16 @@ def make(a_label, b_label, kinds, turns, out):
         tb = {(t["scene"], t["seed"]): t for t in b["transcripts"]}
         order = list(a["transcripts"])
         rng.shuffle(order)
-        for ta in order:
+        # balanced sides: each model is X in half the pairs of this setting (odd count: one extra, random)
+        a_first = [i < len(order) // 2 for i in range(len(order))]
+        if len(order) % 2:
+            a_first[-1] = rng.random() < 0.5
+        rng.shuffle(a_first)
+        for ta, af in zip(order, a_first):
             pid = f"{kind}-{ta['scene']}-{ta['seed']}"
             sides = [(a_label, ta), (b_label, tb[(ta["scene"], ta["seed"])])]
-            rng.shuffle(sides)
+            if not af:
+                sides.reverse()
             key[pid] = {"X": sides[0][0], "Y": sides[1][0]}
             lines.append(f"\n## {pid}\n")
             for i in turns:

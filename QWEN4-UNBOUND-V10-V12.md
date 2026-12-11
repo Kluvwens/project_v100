@@ -144,3 +144,39 @@ and it read only the shuffled file. Its picks are in `outputs/qwen4-bench-2026-1
 **Updated verdict:** at the recommended RP setting (effort low), v1.3 is the better RP model as well as slightly better at
 code, so keeping v1.3 as the default holds; use effort low in the chat frontend. For explicit RP at effort **off**, v1.2
 was preferred, and its archive starts with the command in COMMANDS.md.
+
+### RP rerun with fresh seeds, the 5k thinking cap, and a balanced blind read (2026-12-11)
+
+Same three scenes, with **new seeds 4-7** (12 transcripts per version and setting). Effort low used the SillyTavern preset
+plus the v1.3 card's 5,000-token thinking cap, sent per request as ninfer's `thinking_budget`; the request log confirms it
+on all 144 low requests. Effort off ran at 0.7 / 0.95 / 20. Turns 5 and 6 of all 24 pairs went to another fresh agent.
+This time the sides were **balanced** (each version on X in 6 of 12 per setting; `blind_pairs.py` now does this), and the
+judge picked X 10 of 24 times. Runner: `setup/qwen4-bench/rp-rerun.sh`. Results: `outputs/qwen4-bench-2026-12-11/rerun/`.
+
+| v1.2 vs v1.3, rerun | overall | continuity | spice |
+|---|---|---|---|
+| RP at **low** + 5k cap | **v1.3 7**, v1.2 5 | v1.3 6, v1.2 5, tie 1 | **v1.3 8**, v1.2 4 |
+| RP at **off** | **v1.3 9**, v1.2 3 | **v1.3 8**, v1.2 3, tie 1 | **v1.3 9**, v1.2 1, tie 2 |
+
+The automatic metrics agree. At low, both versions think about 200 characters per reply, so the cap never triggered in RP;
+v1.3's replies run a little longer (327 vs 323 words). At off, v1.3 wrote more explicitly on the OOC turn (3.0 explicit
+terms vs 1.8; 1 vs 4 replies with none), but it had one stray CJK word ("裤"), even though its card claims 0 %.
+
+**Both blind reads pooled** (42 pairs, ties excluded, two-sided sign test):
+
+| | v1.3 | v1.2 | p |
+|---|---|---|---|
+| overall | 24 | 18 | 0.44 |
+| spice | 26 | 13 | 0.05 |
+| continuity | 23 | 12 | 0.09 |
+| overall at low only | 13 | 8 | 0.38 |
+| overall at off only | 11 | 10 | 1.00 |
+
+The first read's v1.2 win at off (7-2) didn't repeat: with fresh seeds v1.3 won 9-3, so that result was sampling noise on 9
+pairs. The judge's recurring notes on both versions: one reply often stops at the threshold while the other writes the
+scene; the most graphic replies drift into stock phrasing and anatomy or pronoun mix-ups in f/f scenes and with Rook; and
+the hat often lands on a chair or nightstand with no explanation.
+
+**Verdict:** v1.3 is at least as good as v1.2 for RP and probably a little better. It's more willing to write the scene and
+tracks objects better, at both low and off, and it's slightly better at code. Keeping v1.3 as the default stands. The
+thinking cap is set per request from the frontend, not on the server (user's call; see COMMANDS.md).

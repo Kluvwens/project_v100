@@ -117,6 +117,13 @@ The bot starts each one on its own when a job for that card comes in. The script
 
 While the LLM is running, video and H3 jobs wait with "GPU is busy" and start once the LLM is stopped. The 16 GB card's image jobs keep running.
 
+**Qwen4 Unbound chat settings** (model card; details in `QWEN4-UNBOUND-V10-V12.md`). Send these from the frontend, e.g. as SillyTavern's additional body parameters:
+- RP, creative, chat: `"reasoning_effort": "low"`, `"thinking_budget": 5000`, temperature 0.7, top_p 0.95, top_k 20, min_p 0.05.
+- Explicit RP or fast replies: `"reasoning_effort": "none"` (= off), temperature 0.7, top_p 0.95, top_k 20.
+- Hard reasoning or code: send no `reasoning_effort` (the template's real "high"), temperature 0.6, top_p 0.95, top_k 20. ninfer turns a requested `"high"` into xhigh.
+
+The server has no thinking cap (user's call, 2026-12-11), because `--default-thinking-budget` would cap high/xhigh too. Send `thinking_budget` per request instead.
+
 The bot treats the card as busy only while `:8080/health` answers. That has two consequences:
 - **Run `/pause` before starting an LLM.** ninfer takes ~20–30 s to load, and `/health` may not answer during that time, so a video job arriving then could start ComfyUI on the same card.
 - **To give the card back, stop the tmux `=llm` session.** RustingStrata's `/api/unload` and `AUTO_UNLOAD` free the VRAM but keep `/health` answering, so jobs go on waiting. With `AUTO_UNLOAD`, the next chat request also loads the model again, even if ComfyUI has the card by then.
