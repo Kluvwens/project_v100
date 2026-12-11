@@ -82,3 +82,41 @@ What the read showed:
 
 Whichever version runs, the bigger lever is effort: RP at low (or off) instead of the default high. ninfer's
 `--reasoning-effort low` makes low the server default for requests that state no effort.
+
+## v1.3 vs v1.2 (2026-12-11)
+
+nokeep released **v1.3** on 2026-12-11. The page calls it "v3" in places, but the version is v1.3. Their recipe: v1.0's
+output head on the v1.2 body, plus one light preference-tuning LoRA for tool use, language purity, coding and RP. The engram
+Q8_0 (`5264f7d4…`) and the vision tower are unchanged; the Q4_K_M main shard is new (sha `334a8508…`, verified). The card's
+settings are unchanged, with one addition: at effort low, cap thinking at about 5,000 tokens, because about 21 % of hard
+coding prompts think until the length limit (v1.2 has the same issue). The build is in
+`~/models/llm/qwen4-unbound-v1.3-ninfer/`, with a symlink to the shared `.ngram`, and its GGUF is in
+`/mnt/hdd/llm/qwen4-unbound-v1.3/`. Runner: `setup/qwen4-v13-test.sh` (`~/qwen4-v13-test.sh` on the server). Results: `outputs/qwen4-bench-2026-12-11/`.
+
+It ran the same short suite with identical settings and seeds; v1.2's numbers are its 12-10 runs.
+
+| Test | v1.2 | v1.3 |
+|---|---|---|
+| Hard suite ×3, real high | 72/75 (min-window bug 3 of 3) | **73/75** (min-window 1 of 3, one math miss) |
+| HumanEval+ at off | 144 | 145 (4 vs 5 items only one solved, p=1.00) |
+| HumanEval+ at low | 151 | 149 (5 vs 3, p=0.73) |
+| Thinking on code at low (mean / max chars) | 262 / 9,549 | **161 / 6,450** |
+| RP at low: thinking / words per reply / slop per reply | 196 / 321 / **0.02** | 221 / 324 / 0.07 |
+| RP at off: words / slop / stray CJK / godmode | 308 / 0.26 / 1 / 1 | 314 / **0.17** / **0** / **0** |
+| Decode speed (hard suite) | 175-179 t/s | 170-188 t/s |
+
+RP read (turns 5 and 6, 18 pairs). This read was **not blind**: the v1.2 transcripts were the same ones I read on
+12-10, and I recognised them, which unblinding confirmed. So the picks lean on checkable criteria: did the reply write the
+scene the OOC turn asked for, and did it keep track of objects.
+
+| | overall | continuity | spice |
+|---|---|---|---|
+| RP at low | v1.3 4, v1.2 3, tie 2 | v1.3 3, v1.2 1, tie 5 | v1.2 2, v1.3 1, tie 6 |
+| RP at off | v1.3 3, v1.2 2, tie 4 | 2-2, tie 5 | v1.2 4, v1.3 3, tie 2 |
+
+Notes: both versions wrote the scene in most pairs at both efforts. v1.3 stopped short three times at low and three times at off;
+v1.2 did so twice and twice. v1.3 kept the hat-on-the-bar fact straight more often. v1.2's slips included one stray Chinese
+word and an anatomy mix-up. v1.3's included "jeans" in the 1950s noir and a "his bra — no, his shirt" self-correction.
+
+**Verdict:** for RP, v1.3 is level with v1.2 (7-5 overall with 6 ties, 4-6 on spice). It's slightly better at code: the
+min-window bug shows up less, and it thinks less on code at low. Nothing here is a clear win.

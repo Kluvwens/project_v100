@@ -63,7 +63,7 @@ Disk figures rechecked 22:42 server time. NVMe use went 418G → 398G after the 
 
 | Path | GB |
 |---|---:|
-| NVMe `~/models/llm/qwen4-unbound-ninfer/…q4km-vision.ninfer`: **v1.0, the default** (`start-ninfer.sh`). **Since 2026-12-10 evening this is v1.2**; v1.0's `.ninfer` moved to `/mnt/hdd/llm/qwen4-unbound-v1/` | 25.0 |
+| NVMe `~/models/llm/qwen4-unbound-ninfer/…q4km-vision.ninfer`: **v1.0, the default** (`start-ninfer.sh`). **Since 2026-12-10 evening this is v1.2**; v1.0's `.ninfer` moved to `/mnt/hdd/llm/qwen4-unbound-v1/`. **Since 2026-12-11 it is v1.3**; v1.2's `.ninfer` moved beside its GGUF in `/mnt/hdd/llm/qwen4-unbound-v1.2/`, and the v1.3 GGUF (23.2) is in `/mnt/hdd/llm/qwen4-unbound-v1.3/` | 25.0 |
 | NVMe `…/qwen4-unbound-ninfer/…ninfer.ngram` | 21.8 |
 | NVMe `~/models/llm/inkling2-unbound-ninfer/inkling2-mini-unbound-v31.ninfer` (+ dflash2 1.0) | 23.9 |
 | NVMe `~/models/llm/Qwen3.8-27B-Q4_K_M.gguf` | 17.4 |
