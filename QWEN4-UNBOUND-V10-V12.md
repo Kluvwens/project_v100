@@ -120,3 +120,27 @@ word and an anatomy mix-up. v1.3's included "jeans" in the 1950s noir and a "his
 
 **Verdict:** for RP, v1.3 is level with v1.2 (7-5 overall with 6 ties, 4-6 on spice). It's slightly better at code: the
 min-window bug shows up less, and it thinks less on code at low. Nothing here is a clear win.
+
+### Independent blind read (2026-12-11)
+
+To get a read that was actually blind, a fresh agent judged the same 18 pairs. It had never seen the transcripts or the key,
+and it read only the shuffled file. Its picks are in `outputs/qwen4-bench-2026-12-11/blind13/picks-agent.json`.
+
+| v1.2 vs v1.3 | overall | continuity | spice |
+|---|---|---|---|
+| RP at **low** (card RP setting) | **v1.3 6**, v1.2 3 | v1.3 5, v1.2 3, tie 1 | **v1.3 6**, v1.2 3 |
+| RP at **off** | **v1.2 7**, v1.3 2 | v1.3 4, v1.2 1, tie 4 | v1.2 5, v1.3 3, tie 1 |
+
+- The shuffle was lopsided: v1.3 landed on side X in 13 of 18 pairs, and the judge picked X 11 times overall. Any lean
+  toward X would have favoured v1.3, mostly at low, where v1.3 was X in 7 of 9 pairs. At off, v1.2 won 7-2 against that tilt,
+  so that result holds up.
+- The judge's patterns: within a pair, the most common split is one reply writing the scene through to the end and the
+  other stopping at the threshold. At off, both versions made more surface errors (jeans and denim three times, one stray
+  Chinese word, wrong anatomy in f/f, "bra — no, shirt"). At low, there were fewer of those but more garbled sentences and
+  objects drifting.
+- Compared with my read (not blind): we agree that v1.3 leads at low. We disagree at off: I had it level, the judge had
+  v1.2 7-2. The judge counted writing the full scene more heavily in "overall".
+
+**Updated verdict:** at the recommended RP setting (effort low), v1.3 is the better RP model as well as slightly better at
+code, so keeping v1.3 as the default holds; use effort low in the chat frontend. For explicit RP at effort **off**, v1.2
+was preferred, and its archive starts with the command in COMMANDS.md.
