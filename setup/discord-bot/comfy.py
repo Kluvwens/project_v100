@@ -7,6 +7,12 @@ import uuid
 import aiohttp
 
 
+# ComfyUI keeps its queue and history in memory, so once its port refuses connections the job is gone. A short
+# grace only covers a blip: waiting for the job's full timeout would hold the card's lane (and the bot's own
+# restart of ComfyUI, which happens when the next job starts) for half an hour or more.
+OFFLINE_GRACE = 30
+
+
 class ComfyError(Exception):
     pass
 
@@ -158,6 +164,7 @@ class Comfy:
         pid = resume[0] if resume else None
         deadline = asyncio.timeout(timeout)
         absent = 0
+        offline_since = None
         try:
             async with deadline:
                 while True:
@@ -165,6 +172,7 @@ class Comfy:
                         # Query history even if a fresh WebSocket cannot be established.
                         if pid is not None:
                             entry = await self._history(pid)
+                            offline_since = None
                             if entry:
                                 break
                             if not await self._queued(pid):
@@ -187,7 +195,7 @@ class Comfy:
                                 pid = proposed
                                 async with s.post(self.url + "/prompt", json={"prompt": graph, "client_id": cid,
                                                                            "prompt_id": pid}) as r:
-                                    if 400 <= r.status < 500:
+                                    if 400 <= r.status < 500 or r.status == 503:  # 503: v100_admission, not queued
                                         try:
                                             error = _prompt_error(await r.json(content_type=None))
                                         except (ValueError, AttributeError):
@@ -203,6 +211,12 @@ class Comfy:
                                 entry = await self._history(pid)
                                 if entry:
                                     break
+                    except aiohttp.ClientConnectorError as exc:
+                        if pid is None:
+                            raise
+                        offline_since = offline_since or time.monotonic()
+                        if time.monotonic() - offline_since >= OFFLINE_GRACE:
+                            raise ComfyError("the image server stopped before the job finished") from exc
                     except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError):
                         if pid is None:
                             raise

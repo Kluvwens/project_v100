@@ -35,6 +35,35 @@ class PromptChecks(unittest.TestCase):
                 pe.caption(chat, prompt, 2)
             self.assertEqual([call.args[3] for call in chat.call_args_list], [2, 1002, 2002])
 
+    def test_explicit_words_are_kept(self):
+        for prompt in ["nsfw, a man on a bed", "a man with his penis out", "sex on a couch", "no clothes, naked man",
+                       "a man who is not shy, naked", "a nude man, no nipples shown"]:
+            chat = Mock(return_value=response("A nude man"))
+            with self.subTest(prompt=prompt):
+                cap, reasons = pe.caption(chat, prompt, 1)
+                self.assertIn("A nude man", cap)
+                self.assertFalse(reasons)
+                self.assertNotIn("CLOTHING:", chat.call_args.args[1])
+
+    def test_negated_or_merely_suggestive(self):
+        for prompt in ["no nudity or nipples", "nobody is naked", "do not show any nudity", "a sexy man",
+                       "same-sex couple", "a man in underwear"]:
+            with self.subTest(prompt=prompt), self.assertRaises(ValueError):
+                pe.caption(Mock(return_value=response("A nude man")), prompt, 1)
+
+    def test_shirtless_and_underwear(self):
+        bare = response("A man with a bare chest, wearing blue shorts")
+        cap, reasons = pe.caption(Mock(return_value=bare), "a shirtless man on a beach", 1)
+        self.assertFalse(reasons)
+        cap, reasons = pe.caption(Mock(return_value=bare), "a boxer in the ring", 1)
+        self.assertIn("bare chest", cap)  # retried, then accepted: never a failed job
+        self.assertEqual(len(reasons), 2)
+        chat = Mock(return_value=response("A man in white underwear"))
+        cap, reasons = pe.caption(chat, "a man in white underwear", 1)
+        self.assertFalse(reasons)
+        self.assertNotIn("casual outfit", cap)
+        self.assertNotIn("CLOTHING:", chat.call_args.args[1])
+
     def test_letter_case(self):
         cap, reasons = pe.caption(Mock(return_value=response(text="openai")), 'A sign saying "OpenAI"', 1)
         self.assertIn('"text":"OpenAI"', cap)

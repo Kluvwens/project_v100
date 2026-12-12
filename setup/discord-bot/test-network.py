@@ -852,6 +852,35 @@ async def main():
            and ws.peak == 1 and ws.depth == 0 and c.cancel.await_count == 1)
     else:
         raise AssertionError("expected timeout")
+
+    # ComfyUI crashed or the server rebooted: nothing listens on its port. The job must fail soon, not at its timeout,
+    # because the bot only starts ComfyUI again when the lane's next job begins
+    refused = aiohttp.ClientConnectorError(MagicMock(), ConnectionRefusedError(111, "refused"))
+    clock = [1000.0]
+
+    async def tick(seconds, *a, **k):
+        clock[0] += seconds
+        await _sleep(0)
+
+    import comfy as comfy_module
+    c = bot.Comfy("http://unused.invalid")
+    c.session = AsyncMock(return_value=MagicMock())
+    c._history, c._queued, c.cancel = AsyncMock(side_effect=refused), AsyncMock(side_effect=refused), AsyncMock()
+    with patch.object(comfy_module, "time", types.SimpleNamespace(time=bot.time.time, monotonic=lambda: clock[0])), \
+            patch.object(asyncio, "sleep", tick):
+        try:
+            await c.run({}, timeout=1800, resume=("pid", "cid"))
+        except bot.ComfyError as e:
+            ok("a stopped ComfyUI frees the lane after the grace period",
+               "stopped before" in str(e) and comfy_module.OFFLINE_GRACE <= clock[0] - 1000 < 60)
+        else:
+            raise AssertionError("expected an offline failure")
+        clock[0] = 1000.0
+        done = {"outputs": {"save": {"images": [dict(filename="a.png", type="output")]}}}
+        c._history, c._download = AsyncMock(side_effect=[refused, refused, done]), AsyncMock(return_value=b"data")
+        ok("a short connection blip doesn't fail the job",
+           await c.run({}, timeout=1800, resume=("pid", "cid")) == [("a.png", b"data")])
+
     saved_ids = []
     async def save_ids(pid, cid):
         saved_ids.append((pid, cid))

@@ -145,15 +145,25 @@ PHOTO_SAID = r"\b(photo\w*|snapshot|dslr|iphone|35mm)\b"
 STYLE_ASKED = (r"\b(anime|manga|cel[- ]?shad\w*|cartoon\w*|comic|3d|cgi|render\w*|pixar|blender|poster|logo|cover|"
                r"flyer|painting|painted|watercolou?r|oil|sketch\w*|drawing|pixel|vector|ink|style)\b")
 ILLUS_SAID = r"\b(illustrat\w*|painting|painted|digital art|artwork)\b"
-# Require direct references to nudity. Words such as striped, cumulus and bare trees
-# must not disable the clothing checks. A request for underwear is not consent to nudity.
-NUDE_ASKED = (r"\b(nude|nudity|naked|topless|bottomless|undressed|unclothed|nakedness|"
-              r"bare (?:breasts|chest|body)|nipples?|genitals?)\b")
-NUDE_NEGATED = (r"\b(?:no|not|never|without|avoid|exclude|don't|do not)\b(?:\W+\w+){0,4}\W+(?:" + NUDE_ASKED + r")")
-NUDE_SAID = NUDE_ASKED
+# Require direct references to nudity or sex. Words such as striped, cumulus, sexy and bare trees must not disable
+# the clothing checks, but a prompt that is explicit without saying "nude" (nsfw, sex, named anatomy) must: the user's
+# words are binding, and the guard would otherwise dress the subject or fail the job.
+NUDE_SAID = r"\b(nude|nudity|naked|nakedness|topless|bottomless|undressed|unclothed|bare breasts|nipples?|genitals?)\b"
+NUDE_ASKED = (r"(?:" + NUDE_SAID + r"|\b(nsfw|undress(?:es|ing)?|stripping|striptease|(?:bare|exposed) (?:chest|body|"
+              r"breasts?|boobs?|tits?|ass|butt)|pussy|vaginas?|vulvas?|penis(?:es)?|cocks?|dicks?|genitalia|"
+              r"(?<!same-)sex|fuck(?:s|ed|ing)?|cum|cumming|cumshot)\b)")
+# "no nudity", "nobody is naked"; not "no clothes, naked" (only these words may stand between the two)
+NUDE_NEGATED = (r"\b(?:no|not|never|without|avoid|exclude|nobody|don't|do not)(?:\s+(?:any|a|an|the|be|being|is|are|one|"
+                r"person|people|show|showing|include|depict|visible|explicit|full|partial)){0,4}\s+(?:" + NUDE_ASKED + r")"
+                r"(?:\s+or\s+(?:" + NUDE_ASKED + r"))*")
+# not nudity on its own ("a shirtless man"): worth a retry, never worth failing the job
+BARE_SAID = r"\bbare (?:chest|body)\b"
+SHIRTLESS_ASKED = r"\b(shirtless|bare[- ]chested|no shirt|without a shirt)\b"
+UNDERWEAR = r"\b(lingerie|underwear|undergarments?|panties|thong|bra|briefs|boxers|jockstrap)\b"
 GARMENT = (r"\b(wear(?:s|ing)?|dressed|clothe[sd]|outfit|shirt|t-shirt|blouse|dress|sundress|gown|trousers|pants|"
            r"jeans|jacket|top|bikini|swimsuit|coat|sweater|suit|spacesuit|cardigan|shorts|robe|apron|tunic|overalls|"
-           r"leggings|sarong|kimono|vest|hoodie|skirt|uniform|armou?r|tank|leotard|singlet)\b")
+           r"leggings|sarong|kimono|vest|hoodie|skirt|uniform|armou?r|tank|leotard|singlet|lingerie|"
+           r"underwear|undergarments?|panties|thong|bra|briefs|boxers|jockstrap)\b")
 # a person or anthro character, named in the first words of an element (pigeons "near the man's feet" don't count)
 PERSON = r"^(?:\W*\w+\W+){0,5}?\W*(woman|women|man|men|girl|boy|lady|guy|person|people|anthro\w*|humanoid|elderly)\b"
 CLEAR_ASKED = r"\b(transparent|transparency|alpha|cut[- ]?out|png|sticker|no background|isolated|without (a )?background)\b"
@@ -200,10 +210,12 @@ def _t2i_once(chat, prompt, width, height, seed, last):
     user = "TARGET IMAGE ASPECT RATIO: %s (width:height).\nUser idea: %s" % (ratio, prompt)
     styled = re.search(PHOTO_ASKED, prompt, re.I) or re.search(STYLE_ASKED, prompt, re.I)
     intent = re.sub(r'"[^"]*"|“[^”]*”', "", prompt)
-    nude_asked = re.search(NUDE_ASKED, intent, re.I) and not re.search(NUDE_NEGATED, intent, re.I)
+    # only the negated mention itself is dropped: "no clothes, nude" and "not shy, naked" still ask for it
+    nude_asked = re.search(NUDE_ASKED, re.sub(NUDE_NEGATED, "", intent, flags=re.I), re.I)
     user += ("\nMEDIUM: take it from the user idea." if styled else
              "\nMEDIUM: " + ILLUS + "; name it in high_level_description.")
-    if not nude_asked:
+    # underwear is no request for nudity (the guard below still applies), but the hint would dress it over
+    if not nude_asked and not re.search(UNDERWEAR, intent, re.I):
         user += ("\nCLOTHING: nobody is nude. Every person and anthro character wears clothes: name each garment "
                  "with its color in their desc.")
     anthro = re.search(ANTHRO_ASKED, prompt, re.I)
@@ -256,6 +268,8 @@ def _t2i_once(chat, prompt, width, height, seed, last):
     if not nude_asked:
         if re.search(NUDE_SAID, body, re.I):
             raise ValueError("nudity the prompt did not ask for")
+        if not last and re.search(BARE_SAID, body, re.I) and not re.search(SHIRTLESS_ASKED, intent, re.I):
+            raise ValueError("bare skin the prompt did not ask for")
         for e in comp["elements"]:
             if e["type"] == "obj" and re.search(PERSON, e["desc"], re.I) and not re.search(GARMENT, e["desc"], re.I):
                 if not last:

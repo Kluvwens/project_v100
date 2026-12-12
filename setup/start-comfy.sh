@@ -48,16 +48,17 @@ if [[ $LANE == big ]] && { tmux has-session -t =llm 2>/dev/null || tmux has-sess
     echo "LLM owns the 32 GB card" >&2
     exit 1
 fi
-if [[ ${V100_ENSURE:-0} == 1 ]]; then
-    # A failed /system_stats probe does not authorize a restart.
-    if tmux has-session -t "=$NAME" 2>/dev/null; then
+if tmux has-session -t "=$NAME" 2>/dev/null; then
+    if [[ ${V100_ENSURE:-0} == 1 ]]; then
+        # A failed /system_stats probe does not authorize a restart.
         curl -fsS -m 3 -o /dev/null "http://127.0.0.1:$PORT/system_stats"
         exit $?
     fi
-    listeners=$(ss -Htln "sport = :$PORT") || exit 1
-    [[ -z $listeners ]] || exit 1
-else
     gpu_stop_idle "$LANE" "$PORT" "$NAME" || exit 1
+else
+    # Nothing to interrupt. Jobs waiting in the bot are no reason to refuse: they need this ComfyUI.
+    listeners=$(ss -Htln "sport = :$PORT") || exit 1
+    [[ -z $listeners ]] || { echo "Port $PORT still in use" >&2; exit 1; }
 fi
 if [[ $LANE == small ]]; then
     # make-workflows.py writes each lane directly. Preserve edits to existing local workflows.

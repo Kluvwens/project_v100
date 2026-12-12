@@ -32,7 +32,7 @@ sys.path.insert(0, str(home))
 from qwen_artifact import verify
 verify(model, f"v1.{version[1]}" if version else None)
 files.append(home/"qwen_artifact.py")
-sig =sig = {"model": str(model), "bytes": model.stat().st_size, "mtime": model.stat().st_mtime_ns,
+sig = {"model": str(model), "bytes": model.stat().st_size, "mtime": model.stat().st_mtime_ns,
        "scripts": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
        "settings": {k: os.getenv(k) for k in "LITE AIME_EFFORTS DRAFT CTX KV VISION BIN PREFILL_CHUNK NGRAM_RAM".split()}}
 manifest = out/"run.json"

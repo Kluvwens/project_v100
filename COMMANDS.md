@@ -105,6 +105,7 @@ The bot starts each one on its own when a job for that card comes in. The script
 | Start or restart ComfyUI (32 GB card) | `ssh alara@v100.local "bash ~/start-comfy.sh"` |
 | Start or restart ComfyUI (16 GB card) | `ssh alara@v100.local "bash ~/start-comfy16.sh"` |
 | Stop idle ComfyUI after installing the [handoff guard](ROLLOUT.md) | `ssh alara@v100.local "bash ~/stop-comfy.sh"` or `ssh alara@v100.local "CARD=16 bash ~/stop-comfy.sh"` |
+| ComfyUI hangs: process alive but not answering, so the start and stop scripts refuse and the bot won't restart it | `ssh alara@v100.local "tmux kill-session -t =comfy; sleep 3; bash ~/start-comfy.sh"` (16 GB card: `=comfy16` and `start-comfy16.sh`). Ends the job it was running. |
 | Start the LLM — `llama-volta` (`Qwen3.8-27B`, ~50 t/s) | `ssh alara@v100.local "bash ~/start-llm.sh"` |
 | Start the LLM — `RustingStrata` (`Qwen4-35B-A3B` GGUF, ~103–127 t/s, vision + `/api/unload`) | `ssh alara@v100.local "bash ~/start-strata.sh"` |
 | Start the LLM — `ninfer-v100` (`Qwen4-35B-A3B` Unbound **v1.3** `.ninfer`, the default since 2026-12-11, ~170–190 t/s, 23 s load, vision + `O_DIRECT` NVMe) | `ssh alara@v100.local "bash ~/start-ninfer.sh"` |
