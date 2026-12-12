@@ -13,9 +13,9 @@ The operator did not want the scripts to behave differently. These went back to 
 
 Kept: the bot's queue, privacy and reconnect fixes, the fan controller changes, the caption truncation and cancel checks, the Ideogram cache fix and the verified backup transfer. The bot still treats a tmux session named `llm` or `benchllm` as a busy card, which also covers model loading. Lines below that mention the admission guard or locks describe the first deployment.
 
-## Deeper review on December 12, not deployed yet
+## Deeper review on December 12
 
-Everything left of the audit's changes was compared with the version before it. Fixed in the checkout:
+Everything left of the audit's changes was compared with the version before it. Fixed, and deployed at 05:22 UTC:
 
 - **Reference videos:** 23.976 fps clips got a doubled first frame and ran one frame late. Clips with a damaged part were rejected, they are used up to that part again.
 - **Jobs after downtime:** a job whose deadline passed while the bot was down was cancelled after 0.1 seconds. It gets at least a minute again.
@@ -28,7 +28,7 @@ Everything left of the audit's changes was compared with the version before it. 
 
 Kept on purpose: pause, resume and the character adapter are owner-only (the README always said so, guild admins could use them before). Fans go to 100 % when the controller stops reporting RPM or one of a card's two temperatures is missing.
 
-Offline suites: 139 bot, 11 caption and 7 fan checks. To deploy: `discord-bot/{bot,comfy,media,test-network}.py`, `fancurve/{fancurve,fanctl}.py` and `ideogram_magic_fast/prompt_enhancer.py`, then restart the bot, the fan service and both ComfyUIs.
+Offline suites: 139 bot, 11 caption and 7 fan checks. Live after the restart: a small non-GPU job on both ComfyUIs, following up a finished job, a 23.976 fps clip frame for frame, a caption with the same text quoted twice, and setting an unconfigured fan port. The Discord commands, the damaged queue file and the umask after a reboot were only tested offline. Previous files are in `~/v100-deep-1212/before/` on the server.
 
 ## Verified on the server
 
