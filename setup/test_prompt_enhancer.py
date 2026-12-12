@@ -28,12 +28,18 @@ def response(description="A man wearing a shirt", title="A painted illustration"
 
 
 class PromptChecks(unittest.TestCase):
+    def retried_then_used(self, prompt):
+        """The guard asks for two more captions, then takes the last one as it is: it never fails the job."""
+        chat = Mock(return_value=response("A nude man wearing a hat"))
+        cap, reasons = pe.caption(chat, prompt, 2)
+        self.assertEqual([call.args[3] for call in chat.call_args_list], [2, 1002, 2002])
+        self.assertEqual(reasons, ["nudity the prompt did not ask for"] * 2)
+        self.assertIn("A nude man", cap)
+
     def test_no_implicit_opt_in(self):
         for prompt in ["striped shirt", "cumulus clouds", "bare branches", "no nudity", "not naked", "a comic strip"]:
-            chat = Mock(return_value=response("A nude man"))
-            with self.subTest(prompt=prompt), self.assertRaises(ValueError):
-                pe.caption(chat, prompt, 2)
-            self.assertEqual([call.args[3] for call in chat.call_args_list], [2, 1002, 2002])
+            with self.subTest(prompt=prompt):
+                self.retried_then_used(prompt)
 
     def test_explicit_words_are_kept(self):
         for prompt in ["nsfw, a man on a bed", "a man with his penis out", "sex on a couch", "no clothes, naked man",
@@ -48,8 +54,13 @@ class PromptChecks(unittest.TestCase):
     def test_negated_or_merely_suggestive(self):
         for prompt in ["no nudity or nipples", "nobody is naked", "do not show any nudity", "a sexy man",
                        "same-sex couple", "a man in underwear"]:
-            with self.subTest(prompt=prompt), self.assertRaises(ValueError):
-                pe.caption(Mock(return_value=response("A nude man")), prompt, 1)
+            with self.subTest(prompt=prompt):
+                self.retried_then_used(prompt)
+
+    def test_anthro_without_species_is_no_blocker(self):
+        cap, reasons = pe.caption(Mock(return_value=response("An anthro in a red coat")), "an anthro in the park", 1)
+        self.assertEqual(len(reasons), 2)
+        self.assertIn("An anthro in a red coat", cap)
 
     def test_shirtless_and_underwear(self):
         bare = response("A man with a bare chest, wearing blue shorts")

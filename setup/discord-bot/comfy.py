@@ -195,7 +195,7 @@ class Comfy:
                                 pid = proposed
                                 async with s.post(self.url + "/prompt", json={"prompt": graph, "client_id": cid,
                                                                            "prompt_id": pid}) as r:
-                                    if 400 <= r.status < 500 or r.status == 503:  # 503: v100_admission, not queued
+                                    if 400 <= r.status < 500:
                                         try:
                                             error = _prompt_error(await r.json(content_type=None))
                                         except (ValueError, AttributeError):

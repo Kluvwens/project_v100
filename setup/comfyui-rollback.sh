@@ -5,7 +5,9 @@
 #   ~/comfyui-rollback.sh <commit> <frontend> <templates> <embedded-docs> <comfy-kitchen> <comfy-aimdo>
 # Only ComfyUI's own git checkout and its pinned pip packages change. Custom nodes (v100_fp16, h3attn build),
 # models, workflows and the bot live outside the checkout and are left alone. Check the bot queue is empty first
-# Pause submissions and drain both lanes before running. Both instances share one environment.
+# (both ComfyUIs: :8188 and :8189). Restarts the 32 GB card's ComfyUI; restart the 16 GB one with
+# `bash ~/start-comfy16.sh` (kill tmux -t =comfy16 first) or let the bot start it.
+#
 # Older points:
 #   43fe2cb06 1.61.13 0.11.127 0.5.18 0.2.42 0.6.2 (v0.47+, 2026-12-07 .. 12-09). Can't load Ideogram 4.6: take the
 #     ideogram46 models out of the bot/workflows before rolling back that far.
@@ -26,29 +28,10 @@ AIMDO=${6:-0.6.2}
 cd ~/ComfyUI
 # input/ and output/ are symlinks to /srv/comfyui-input and /mnt/hdd/comfyui-output (since 2026-11-11 / 11-26), so
 # their tracked placeholders (input/example.png, output/_output_images_will_be_put_here) always show as deleted
-git diff --quiet HEAD -- . ':(exclude)input' ':(exclude)output' ||
-    { echo "Check tracked ComfyUI changes before rollback"; exit 1; }
-target=$(git rev-parse --verify --end-of-options "$COMMIT^{commit}")
-source "$HOME/gpu-handoff.sh"
-gpu_lock big
-exec 8>"$HOME/.v100-small.lock"
-flock -n 8
-for session in llm benchllm; do
-    if tmux has-session -t "=$session" 2>/dev/null; then echo "Stop $session first"; exit 1; fi
-done
-for lane in big small; do
-    port=8188; session=comfy
-    if [[ $lane == small ]]; then port=8189; session=comfy16; fi
-    mode=stopped
-    if tmux has-session -t "=$session" 2>/dev/null; then mode=running; fi
-    gpu_idle "$lane" "$port" "$mode"
-done
-gpu_stop_idle small 8189 comfy16
-gpu_stop_idle big 8188 comfy
-git checkout -q --detach "$target"
+git status --short --untracked-files=no -- . ':(exclude)input' ':(exclude)output' | grep -q . &&
+    { echo "ComfyUI has local edits to tracked files; not touching it"; exit 1; }
+git checkout -q "$COMMIT"
 venv/bin/pip install -q "comfyui-frontend-package==$FRONTEND" "comfyui-workflow-templates==$TEMPLATES" \
     "comfyui-embedded-docs==$DOCS" "comfy-kitchen==$KITCHEN" "comfy-aimdo==$AIMDO"
 git log -1 --format="ComfyUI now at %h (%cd)" --date=short
-exec 8>&- 9>&-
-env -u CARD V100_ENSURE=1 bash ~/start-comfy.sh
-CARD=16 V100_ENSURE=1 bash ~/start-comfy.sh
+bash ~/start-comfy.sh

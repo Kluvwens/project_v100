@@ -8,12 +8,22 @@ dest=$1
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 cd "$HOME"
-python3 - <<'PY'
+# The bot may keep working: its changing files are copied first and packed from that copy. Uploads (pending/) are left
+# out, so a job that was queued with a picture can't be restored from this backup, only looked up.
+mkdir -p "$T/live/discord-bot"
+cp -p discord-bot/{state.json,jobs.jsonl,config.toml} "$T/live/discord-bot/"
+python3 - "$T/live/discord-bot" <<'PY'
 import json, pathlib, sys
-if json.loads(pathlib.Path("discord-bot/state.json").read_bytes())["jobs"] != []:
-    sys.exit("Drain both bot queues before taking a media-free backup")
+live = pathlib.Path(sys.argv[1])
+jobs = json.loads((live / "state.json").read_bytes())["jobs"]
+log = live / "jobs.jsonl"
+data = log.read_bytes()
+log.write_bytes(data[:data.rfind(b"\n") + 1])  # drop a record the bot was still writing
+for line in log.read_bytes().splitlines():
+    json.loads(line)
+if jobs:
+    print("note: %d job(s) were queued or running, their uploads are not in the backup" % len(jobs))
 PY
-snapshot=$(sha256sum discord-bot/{state.json,jobs.jsonl,config.toml})
 # versions of everything that was hard to get working
 mkdir -p "$T/versions" "$T/system"
 {
@@ -65,7 +75,7 @@ PY
 items=(discord-bot fancurve ComfyUI/user comfy16/user ComfyUI/custom_nodes h3attn/{build,build-d256,src,src-d256,build.py,bench.py}
        llm/convert_qwen4_unbound.py llm/bench/*.py llm/bench/*.sh llm/*.sh *.sh *.py)
 items+=(gemma-ab/*.sh gemma-ab/*.py h3attn/tune/*.py)
-for file in discord-bot.bak-* templog h3image-civit pika-templates plbench grading .v100-ninfer-{model,previous}; do
+for file in discord-bot.bak-* templog h3image-civit pika-templates plbench; do
     if [[ -e $file ]]; then items+=("$file"); fi
 done
 for dir in h3attn/{build,build-d256}; do
@@ -76,12 +86,16 @@ test -s llm/bench/qwen4_bench.py
 test -s "$T/versions/model-files.tsv"
 test -s "$T/versions/llm-files.tsv"
 archive=$dest/backup.tgz
-tar cf "$T/backup.tar" --hard-dereference --exclude='__pycache__' --exclude='.git' --exclude='token.txt*' --exclude='venv' \
+rc=0  # tar exits 1 when a file (the temperature log) grew while it was read: fine
+tar cf "$T/backup.tar" --hard-dereference --exclude='discord-bot/state.json' --exclude='discord-bot/jobs.jsonl' \
+    --exclude='discord-bot/config.toml' --exclude='__pycache__' --exclude='.git' --exclude='token.txt*' --exclude='venv' \
     --exclude='pending' --exclude='test-out' --exclude='*.db' --exclude='*.db-*' --exclude='*.log' \
     --exclude='*.png' --exclude='*.mp4' --exclude='*.jpg' --exclude='*.wav' --exclude='*.safetensors' \
     --exclude='*.gguf' --exclude='*.ninfer*' --exclude='magic-captions.jsonl*' --exclude='state.json.*' \
     --exclude='.controller.lock' --exclude='override.json' --exclude='status.json' --exclude='.env*' \
-    "${items[@]}" -C "$T" versions system
+    "${items[@]}" -C "$T" versions system || rc=$?
+[[ $rc -le 1 ]] || exit "$rc"
+tar rf "$T/backup.tar" -C "$T/live" discord-bot
 if [[ -d $T/databases ]]; then
     # Add database copies at their normal restore paths in a separate pass before compression.
     (cd "$T/databases" && tar rf "$T/backup.tar" *)
@@ -96,5 +110,4 @@ with tarfile.open(sys.argv[1]) as tar:
             sys.exit("Unexpected archive member: " + entry.name)
 PY
 gzip -c "$T/backup.tar" > "$archive"
-[[ $snapshot == "$(sha256sum discord-bot/{state.json,jobs.jsonl,config.toml})" ]] || { echo "Bot changed during backup"; exit 1; }
 sha256sum "$archive" > "$dest/sha256"

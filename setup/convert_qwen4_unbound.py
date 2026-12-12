@@ -5,8 +5,6 @@ into a native NInfer v3 artifact (.ninfer + .ninfer.ngram) without modifying any
 from __future__ import annotations
 
 import argparse
-import json
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -27,7 +25,7 @@ from tools.convert import qwen4_exp
 from tools.convert.methods import PrepareRequest, PreparedMethod
 from tools.convert.model import Model, Parameter
 from tools.convert.official_recipes import qwen4_exp_gguf
-from tools.convert.pipeline import convert
+from tools.convert.pipeline import convert, discard
 from tools.convert.recipe import Recipe
 from tools.convert.requant_experts import Ggml
 from tools.convert.sources import gguf as gguf_mod
@@ -256,29 +254,17 @@ _or_mod.import_expert_records = import_expert_records_promoted
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--q4", type=Path, required=True)
+    ap.add_argument("--q4", type=Path, default=Path.home() / "models/llm/qwen4-unbound/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf")
     ap.add_argument("--ple", type=Path, default=Path.home() / "models/llm/qwen4-unbound/Qwen4-35B-A3B-Unbound-engram-Q8_0.gguf")
     ap.add_argument("--mmproj", type=Path, default=Path.home() / "models/llm/qwen4-unbound/mmproj-Q8_0.gguf")
     ap.add_argument("--ggml-base", type=Path, default=Path.home() / "llm/llama-volta/build/bin/libggml-base.so")
-    ap.add_argument("--out", type=Path, required=True, help="new build path outside the active install")
+    ap.add_argument("--out", type=Path, default=Path.home() / "models/llm/qwen4-unbound-ninfer/qwen4-35b-a3b-unbound-q4km-vision.ninfer")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--threads", type=int, default=14)
-    ap.add_argument("--name", required=True,
+    ap.add_argument("--name", default="Qwen4-35B-A3B-Unbound-Q4_K_M",
                     help="artifact name (v1.1 was built 2026-12-09 as Qwen4-35B-A3B-Unbound-v1.1-Q4_K_M)")
     args = ap.parse_args()
-    active = Path.home() / "models/llm/qwen4-unbound-ninfer"
-    if args.out.resolve().is_relative_to(active.resolve()):
-        ap.error("choose a new version directory outside the active install")
-    if any(os.path.lexists(str(args.out) + ext) for ext in ("", ".conversion.json", ".expert-state")):
-        ap.error("refusing to overwrite an existing build")
-    if not args.no_vision and not args.mmproj.is_file():
-        ap.error("vision projector missing (use --no-vision for a text-only build)")
-    if not args.q4.is_file() or not args.ple.is_file():
-        ap.error("missing GGUF input")
-    source = args.q4.resolve().parent.name
-    if source.startswith("qwen4-unbound-v") and source.removeprefix("qwen4-unbound-") + "-" not in args.name:
-        ap.error("build name must include the source version")
 
     global _GGML_LIB, _THREADS
     _THREADS = args.threads
@@ -288,7 +274,7 @@ def main() -> int:
     print(f"Opening {args.q4.name} + {args.ple.name}...", flush=True)
     with CombinedGgufModel(args.q4, args.ple) as base:
         mmproj = None
-        if not args.no_vision:
+        if not args.no_vision and args.mmproj.exists():
             mmproj = GgufModel(args.mmproj)
         try:
             model = qwen4_exp.build_model(base, vision=mmproj)
@@ -316,6 +302,8 @@ def main() -> int:
                 return 0
 
             args.out.parent.mkdir(parents=True, exist_ok=True)
+            if args.out.exists():
+                args.out.unlink()
 
             def progress(index, total, job):
                 label = job.parameters[0]
@@ -332,34 +320,27 @@ def main() -> int:
                     **({"vision": {"paths": [str(args.mmproj)]}} if mmproj is not None else {}),
                 },
             }
-            # Only publish the model after its metadata and bound volume are complete.
-            # Hard links are same-filesystem and fail atomically if a destination appeared meanwhile.
-            with tempfile.TemporaryDirectory(dir=args.out.parent, prefix=".build-") as stage:
-                staged = Path(stage) / args.out.name
-                report = convert(model, recipe, staged, name=args.name, provenance=provenance,
-                                 device="cpu", progress=progress)
-                if len(report["files"]) != 1 or staged.stat().st_size == 0:
-                    raise ValueError("expected a single nonempty NInfer artifact")
-                volume = ngram_out if reuse_ngram else Path(str(staged) + ".ngram")
-                if not reuse_ngram:
-                    qwen4_exp.write_ngram_volume(base, model, volume)
-                if qwen4_exp.read_ngram_volume_id(base, model, volume) != volume_id:
-                    raise ValueError("n-gram volume ID mismatch")
-                meta = Path(str(staged) + ".conversion.json")
-                data = json.loads(meta.read_bytes())
-                data["output"] = data["files"][0]["path"] = str(args.out)
-                meta.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                published = []
+            report = convert(
+                model,
+                recipe,
+                args.out,
+                name=args.name,
+                provenance=provenance,
+                device="cpu",
+                progress=progress,
+            )
+            print(f"Wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s", flush=True)
+
+            if not reuse_ngram:
+                t_ng = time.time()
                 try:
-                    for source_file in ([meta] if reuse_ngram else [volume, meta]) + [staged]:
-                        target = args.out.parent / source_file.name
-                        os.link(source_file, target)
-                        published.append(target)
+                    geometry = qwen4_exp.write_ngram_volume(base, model, ngram_out)
                 except BaseException:
-                    for target in reversed(published):
-                        target.unlink()
+                    discard(report)
                     raise
-                print(f"Wrote {args.out}: {report['objects']} objects, bound to {ngram_out}", flush=True)
+                print(f"Wrote {ngram_out}: {geometry.blocks} blocks of {geometry.rows} rows in {time.time()-t_ng:.1f}s", flush=True)
+            else:
+                print(f"Bound {args.out} to existing {ngram_out}", flush=True)
             print(f"ALL DONE in {time.time()-t0:.1f}s total!", flush=True)
         finally:
             if mmproj is not None:

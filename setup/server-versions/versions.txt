@@ -1,4 +1,4 @@
-backup taken: 2026-12-12 04:22:05 UTC
+backup taken: 2026-12-12 05:07:22 UTC
 kernel: 7.0.0-44-generic
 os: Ubuntu 24.04.5 LTS
 nvidia driver: 580.196.07
@@ -8,5 +8,5 @@ python: Python 3.12.3
 comfyui: 96489a738 2026-12-09 ComfyUI v0.48.0
 comfyui local edits: 2
 llama.cpp fork: 7be506e43 2026-11-26
-custom nodes: ComfyUI-Anima-Ref-Adapter ComfyUI-SnapRef ComfyUI-SPEED-Sampler H3-ImageSigmaFix h3_single_frame ideogram_magic_fast v100_admission v100_fp16 websocket_image_save.py
+custom nodes: ComfyUI-Anima-Ref-Adapter ComfyUI-SnapRef ComfyUI-SPEED-Sampler H3-ImageSigmaFix h3_single_frame ideogram_magic_fast v100_fp16 websocket_image_save.py
 h3attn build: h3_flash_v100.so

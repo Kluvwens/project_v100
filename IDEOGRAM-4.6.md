@@ -92,7 +92,8 @@ deleted (5.9 GB); re-download from HauhauCS if ever needed.
   These scores cover final caption text, including repairs. They do not score rendered images.
 - Deployment follow-up (December 11 ET). The revised node keeps the case of quoted lettering, checks cancellation
   and rejects truncated output. The clothing guard no longer treats words like “striped” or “cumulus” as requests
-  for nudity. It rejects unrequested nudity on the last attempt too, which fails the job. Review fix: the first version
+  for nudity. Unrequested nudity and missing species traits only cause retries. The last
+  attempt is used as it is and never fails the job (user's call, December 12). Review fix: the first version
   of that guard only knew “nude”, “naked” and the like, so explicit prompts without those words (nsfw, sex, named
   anatomy) and “shirtless” ones failed or were dressed. They pass again, and underwear is no longer dressed over. See [live verification](ROLLOUT.md).
 - Real graph on :8189 after the fix: T2I job 46 s (Magic Prompt 18.5 s, the bunny with fur, ears and tail, sign text

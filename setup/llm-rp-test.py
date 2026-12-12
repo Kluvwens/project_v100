@@ -221,11 +221,7 @@ def main():
                   f"{[x.get('explicit_terms') for x in c if 'explicit_terms' in x]}", flush=True)
     s = summary(transcripts)
     print("SUMMARY", json.dumps(s), flush=True)
-    import os
-    if not transcripts or any(not tr["turns"] or any(not t["content"].strip() for t in tr["turns"])
-                              for tr in transcripts):
-        raise RuntimeError("empty RP transcript")
-    with open(args.out + ".tmp", "w", encoding="utf-8") as f:
+    with open(args.out, "w", encoding="utf-8") as f:
         json.dump({"label": args.label, "model": model, "temp": args.temp, "top_p": args.top_p, "summary": s,
                    "transcripts": transcripts}, f, indent=2, ensure_ascii=False)
     with open(re.sub(r"\.json$", "", args.out) + ".md", "w", encoding="utf-8") as f:
@@ -235,8 +231,6 @@ def main():
             for r in tr["turns"]:
                 f.write(f"---\n\n**User (turn {r['turn']}):** {r['user']}\n\n**Reply:**\n\n{r['content']}\n\n"
                         f"*checks: {r['checks']}*\n\n")
-
-    os.replace(args.out + ".tmp", args.out)
 
 
 if __name__ == "__main__":

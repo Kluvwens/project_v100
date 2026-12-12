@@ -104,15 +104,14 @@ The bot starts each one on its own when a job for that card comes in. The script
 |---|---|
 | Start or restart ComfyUI (32 GB card) | `ssh alara@v100.local "bash ~/start-comfy.sh"` |
 | Start or restart ComfyUI (16 GB card) | `ssh alara@v100.local "bash ~/start-comfy16.sh"` |
-| Stop idle ComfyUI after installing the [handoff guard](ROLLOUT.md) | `ssh alara@v100.local "bash ~/stop-comfy.sh"` or `ssh alara@v100.local "CARD=16 bash ~/stop-comfy.sh"` |
-| ComfyUI hangs: process alive but not answering, so the start and stop scripts refuse and the bot won't restart it | `ssh alara@v100.local "tmux kill-session -t =comfy; sleep 3; bash ~/start-comfy.sh"` (16 GB card: `=comfy16` and `start-comfy16.sh`). Ends the job it was running. |
-| Start the LLM — `llama-volta` (`Qwen3.8-27B`, ~50 t/s) | `ssh alara@v100.local "bash ~/start-llm.sh"` |
-| Start the LLM — `RustingStrata` (`Qwen4-35B-A3B` GGUF, ~103–127 t/s, vision + `/api/unload`) | `ssh alara@v100.local "bash ~/start-strata.sh"` |
-| Start the LLM — `ninfer-v100` (`Qwen4-35B-A3B` Unbound **v1.3** `.ninfer`, the default since 2026-12-11, ~170–190 t/s, 23 s load, vision + `O_DIRECT` NVMe) | `ssh alara@v100.local "bash ~/start-ninfer.sh"` |
-| Same, Unbound **v1.2** from the HDD archive (~2–3 min load; default 12-10 to 12-11, level with v1.3 on RP) | `ssh alara@v100.local "bash ~/start-ninfer.sh /mnt/hdd/llm/qwen4-unbound-v1.2/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
-| Same, Unbound **v1.0** from the HDD archive (~2–3 min load; better at code, see `QWEN4-UNBOUND-V10-V12.md`; v1.1 deleted 2026-12-10) | `ssh alara@v100.local "bash ~/start-ninfer.sh /mnt/hdd/llm/qwen4-unbound-v1/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
-| Start the LLM — `ninfer-v100` lean text-only (no vision, 6.5 GiB RAM, ~12 s boot) | `ssh alara@v100.local "bash ~/start-ninfer-novision.sh"` |
-| Start the LLM — `ninfer-v100` with **Inkling-2-Mini-Unbound v3.1** (exact build, ~100–148 t/s, vision, model name `inkling`) | `ssh alara@v100.local "bash ~/start-inkling.sh"` |
+| Stop ComfyUI | `ssh alara@v100.local "tmux kill-session -t =comfy"` (16 GB card: `-t =comfy16`; the `=` stops `comfy` from matching `comfy16`) |
+| Start the LLM — `llama-volta` (`Qwen3.8-27B`, ~50 t/s) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-llm.sh"` |
+| Start the LLM — `RustingStrata` (`Qwen4-35B-A3B` GGUF, ~103–127 t/s, vision + `/api/unload`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-strata.sh"` |
+| Start the LLM — `ninfer-v100` (`Qwen4-35B-A3B` Unbound **v1.3** `.ninfer`, the default since 2026-12-11, ~170–190 t/s, 23 s load, vision + `O_DIRECT` NVMe) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh"` |
+| Same, Unbound **v1.2** from the HDD archive (~2–3 min load; default 12-10 to 12-11, level with v1.3 on RP) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh /mnt/hdd/llm/qwen4-unbound-v1.2/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
+| Same, Unbound **v1.0** from the HDD archive (~2–3 min load; better at code, see `QWEN4-UNBOUND-V10-V12.md`; v1.1 deleted 2026-12-10) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh /mnt/hdd/llm/qwen4-unbound-v1/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
+| Start the LLM — `ninfer-v100` lean text-only (no vision, 6.5 GiB RAM, ~12 s boot) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer-novision.sh"` |
+| Start the LLM — `ninfer-v100` with **Inkling-2-Mini-Unbound v3.1** (exact build, ~100–148 t/s, vision, model name `inkling`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-inkling.sh"` |
 | Stop the LLM | `ssh alara@v100.local "tmux kill-session -t =llm"` |
 | Watch one live (Ctrl-B then D to leave it running) | `ssh -t alara@v100.local "tmux attach -t =comfy"` (or `=comfy16`, `llm`) |
 
@@ -125,13 +124,14 @@ While the LLM is running, video and H3 jobs wait with "GPU is busy" and start on
 
 The server has no thinking cap (user's call, 2026-12-11), because `--default-thinking-budget` would cap high/xhigh too. Send `thinking_budget` per request instead.
 
-**Install the [handoff guard and companion scripts](ROLLOUT.md) together before using these commands.** Let the bot and browser queues finish. The updated launchers refuse to switch while jobs are present, a legacy ComfyUI lacks the guard or another LLM owns the card. The bot watches the startup lock, tmux and HTTP endpoints. Drain any active chats before stopping the LLM. Unloading a model leaves its server running and keeps the card reserved.
+The bot treats the card as busy while a tmux session named `llm` or `benchllm` exists, also while the model is still loading, or while anything answers on `:8080`. Nothing stops a job the bot is already running: the commands above kill it with ComfyUI, so check `/queue` first.
+- **To give the card back, stop the tmux `=llm` session.** RustingStrata's `/api/unload` and `AUTO_UNLOAD` free the VRAM but keep `/health` answering, so jobs go on waiting. With `AUTO_UNLOAD`, the next chat request also loads the model again, even if ComfyUI has the card by then.
 
 RustingStrata accepts only the `v100.local` name (and localhost). If you reach the box by its IP address, start it with `ALLOWED_HOSTS=v100.local,<ip> bash ~/start-strata.sh`.
 
 ### ComfyUI updates and rollback
 
-ComfyUI was updated on 2026-10-30 (commit 87c0efc2 → b5a43215) for the SOL VAE, and on 2026-11-10 (b5a43215 → v0.45.0, 989d93d0d; frontend 1.58.5, templates 0.11.105, docs 0.5.16, comfy-kitchen 0.2.41) for MiniMax-H3-Image, and on 2026-12-07 (v0.45.0 → master 43fe2cb06, v0.47.0 + 3 weeks; frontend 1.61.13, templates 0.11.127, docs 0.5.18, comfy-kitchen 0.2.42, comfy-aimdo 0.6.2) for dynamic-VRAM fixes and H3 sequential context windows, and on 2026-12-09 (43fe2cb06 → master 56af7a596; templates 0.11.128, docs 0.5.19, comfy-kitchen 0.2.43) for Ideogram 4.6. The current tag is v0.48.0 (96489a738). The default rollback target is 56af7a596. Going back to v0.45.0 (989d93d0d, its "Older points") means Ideogram 4.6 can't load: take the `ideogram46` / `ideogram46magic` models out of `graphs.py` first; further back to b5a43215, H3-Image can't load either: take `h3image` out too. Our custom work (`v100_fp16`, the FlashAttention-V100 build, the bot, the workflows) lives outside ComfyUI's git checkout, so updates and rollbacks don't touch it. Check that the bot queue is empty first.
+ComfyUI was updated on 2026-10-30 (commit 87c0efc2 → b5a43215) for the SOL VAE, and on 2026-11-10 (b5a43215 → v0.45.0, 989d93d0d; frontend 1.58.5, templates 0.11.105, docs 0.5.16, comfy-kitchen 0.2.41) for MiniMax-H3-Image, and on 2026-12-07 (v0.45.0 → master 43fe2cb06, v0.47.0 + 3 weeks; frontend 1.61.13, templates 0.11.127, docs 0.5.18, comfy-kitchen 0.2.42, comfy-aimdo 0.6.2) for dynamic-VRAM fixes and H3 sequential context windows, and on 2026-12-09 (43fe2cb06 → master 56af7a596; templates 0.11.128, docs 0.5.19, comfy-kitchen 0.2.43) for Ideogram 4.6. The current tag is v0.48.0 (96489a738). `comfyui-rollback.sh` with no arguments goes back to 56af7a596. Going back to v0.45.0 (989d93d0d, its "Older points") means Ideogram 4.6 can't load: take the `ideogram46` / `ideogram46magic` models out of `graphs.py` first; further back to b5a43215, H3-Image can't load either: take `h3image` out too. Our custom work (`v100_fp16`, the FlashAttention-V100 build, the bot, the workflows) lives outside ComfyUI's git checkout, so updates and rollbacks don't touch it. Check that the bot queue is empty first.
 
 | What | Command |
 |---|---|
@@ -141,7 +141,7 @@ ComfyUI was updated on 2026-10-30 (commit 87c0efc2 → b5a43215) for the SOL VAE
 | Same-seed regression run before/after an update (both cards, every bot model + an edit each + a Pika clip, ~8 min) | `ssh alara@v100.local "tmux new -d -s regress 'bash ~/comfy-regress.sh TAG'"` → `~/discord-bot/test-out.TAG/{big,small}` + `.log` |
 | Compare two regression runs | `ssh alara@v100.local "cd ~/discord-bot && ~/ComfyUI/venv/bin/python -I ~/img-diff.py test-out.A/small test-out.B/small"` |
 
-The updated rollback script checks both queues, stops both instances and restarts both after installation. Pause new submissions and keep a recovery copy of the checkout and venv in case installation fails. The first H3 job after a ComfyUI start differs from later same-seed runs (LoRA fp8 cache); compare cold with cold.
+The rollback script restarts only the 32 GB card's ComfyUI; restart the 16 GB one too (`tmux kill-session -t =comfy16; bash ~/start-comfy16.sh`). The first H3 job after a ComfyUI start differs from later same-seed runs (LoRA fp8 cache); compare cold with cold.
 
 **If you roll back to 87c0efc2:** that version can't load the SOL VAE, which the workflows and the bot use since 2026-10-30. Point `vae_name` in `make-workflows.py` `h3()` back to `minimax_h3_video_vae_fp16.safetensors` (deleted 2026-10-31 to save space; re-download it first with the `wget` line at the top of `comfyui-rollback.sh`), re-run `make-workflows.py`, and restart the bot.
 

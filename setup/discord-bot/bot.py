@@ -686,27 +686,20 @@ async def submit(interaction, kind, params, uploads=(), ack=""):
 # --- worker -----------------------------------------------------------------------------------------------------
 
 async def gpu_busy(lane):
-    """Check the launcher lock, big-card tmux sessions and configured HTTP endpoints. gpu_busy_urls are for
-    the big card (start-llm.sh runs there), small_gpu_busy_urls for the small one."""
-    if os.name == "posix":
-        import fcntl
-        with open(os.path.expanduser(f"~/.v100-{lane}.lock"), "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            if lane == "big":
-                proc = await asyncio.create_subprocess_exec(
-                    "tmux", "list-sessions", "-F", "#{session_name}",
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-                try:
-                    sessions, _ = await asyncio.wait_for(proc.communicate(), 3)
-                except TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-                    return True
-                if {b"llm", b"benchllm"}.intersection(sessions.splitlines()):
-                    return True
+    """True while an LLM has the card: its tmux session exists (also while it is still loading) or a configured URL
+    answers. gpu_busy_urls are for the big card (start-llm.sh runs there), small_gpu_busy_urls for the small one."""
+    if os.name == "posix" and lane == "big":
+        proc = await asyncio.create_subprocess_exec(
+            "tmux", "list-sessions", "-F", "#{session_name}",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            sessions, _ = await asyncio.wait_for(proc.communicate(), 3)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return True
+        if {b"llm", b"benchllm"}.intersection(sessions.splitlines()):
+            return True
     s = await comfies[lane].session()
     for url in COMFY_CFG.get("gpu_busy_urls" if lane == "big" else "small_gpu_busy_urls", []):
         try:
@@ -725,8 +718,7 @@ async def start_comfy(lane):
     if not script or not os.path.exists(script):
         return False
     log.info("starting the %s ComfyUI with %s", lane, script)
-    proc = await asyncio.create_subprocess_exec("bash", script, env={**os.environ, "V100_ENSURE": "1"},
-                                                stdout=asyncio.subprocess.PIPE,
+    proc = await asyncio.create_subprocess_exec("bash", script, stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.STDOUT)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), 240)

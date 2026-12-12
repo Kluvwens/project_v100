@@ -17,8 +17,8 @@ default and ignored enable_thinking). Without thinking, rules buried in the long
 MEDIUM / CLOTHING / ANTHRO hints go into every text-to-image request too.
 Guards retry on seed + 1000 (3 tries): bad JSON, JSON leaked into a string, a quoted string missing, nudity not
 asked for, an unasked transparent background, a person or anthro with no garment named, an anthro with no species
-traits. Unrequested nudity or absent species traits still fail on the last attempt. Other checks can repair
-missing text, clothing, medium or background. Quoted lettering keeps its exact capitalization. Edits use the official prompt plus the binding-words rule; EDIT_LOOK / EDIT_HINTS /
+traits. Nudity and species traits only cause retries: the last try is used as it is, they never fail the job (user's
+call, 2026-12-12). Other checks can repair missing text, clothing, medium or background. Quoted lettering keeps its exact capitalization. Edits use the official prompt plus the binding-words rule; EDIT_LOOK / EDIT_HINTS /
 EDIT_GUARDS stay off (they did not help Qwen3-VL: 94/99 vs 95/99, more JSON breaks).
 Output is post-processed like ComfyUI's Ideogram46MagicPrompt (aspect_ratio / target_canvas and bbox dropped).
 """
@@ -156,7 +156,7 @@ NUDE_ASKED = (r"(?:" + NUDE_SAID + r"|\b(nsfw|undress(?:es|ing)?|stripping|strip
 NUDE_NEGATED = (r"\b(?:no|not|never|without|avoid|exclude|nobody|don't|do not)(?:\s+(?:any|a|an|the|be|being|is|are|one|"
                 r"person|people|show|showing|include|depict|visible|explicit|full|partial)){0,4}\s+(?:" + NUDE_ASKED + r")"
                 r"(?:\s+or\s+(?:" + NUDE_ASKED + r"))*")
-# not nudity on its own ("a shirtless man"): worth a retry, never worth failing the job
+# not nudity on its own ("a shirtless man")
 BARE_SAID = r"\bbare (?:chest|body)\b"
 SHIRTLESS_ASKED = r"\b(shirtless|bare[- ]chested|no shirt|without a shirt)\b"
 UNDERWEAR = r"\b(lingerie|underwear|undergarments?|panties|thong|bra|briefs|boxers|jockstrap)\b"
@@ -261,12 +261,12 @@ def _t2i_once(chat, prompt, width, height, seed, last):
         cap["high_level_description"] = "Detailed digital illustration with painted shading. " + re.sub(
             PHOTO_SAID, "illustration", cap["high_level_description"], flags=re.I)
         comp["background"] = re.sub(PHOTO_SAID, "illustration", comp.get("background", ""), flags=re.I)
-    if anthro:
+    if anthro and not last:
         for e in comp["elements"]:
             if e["type"] == "obj" and re.search(r"\banthro", e["desc"], re.I) and not re.search(SPECIES_SAID, e["desc"], re.I):
                 raise ValueError("an anthro character with no species traits")
     if not nude_asked:
-        if re.search(NUDE_SAID, body, re.I):
+        if not last and re.search(NUDE_SAID, body, re.I):
             raise ValueError("nudity the prompt did not ask for")
         if not last and re.search(BARE_SAID, body, re.I) and not re.search(SHIRTLESS_ASKED, intent, re.I):
             raise ValueError("bare skin the prompt did not ask for")
