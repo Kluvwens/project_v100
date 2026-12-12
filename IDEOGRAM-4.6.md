@@ -75,8 +75,82 @@ portrait, "OPEN LATE" neon sign): 21 s, text exact.
 The LoRA itself costs nothing; the slowness is ComfyUI's decode loop (fp8 dequantized for every token, Python
 overhead per step; it already keeps a KV cache).
 
-**Since 2026-12-09 23:13 UTC Magic Prompt runs on llama.cpp** (custom node `setup/ideogram_magic_fast`,
-`Ideogram46MagicPromptFast`): fox astronaut T2I job 46 s (was 248 s), edit 39 s.
+**Since 2026-12-12 ~03:00 UTC the bot's Magic Prompt runs our enhancer on an abliterated Qwen3-VL-8B Instruct**
+(user: "switch, and get rid of gemma"). The node's `backend` is `qwen3vl` (default) or `qwen-magic` (the old merged
+LoRA GGUF, HDD). The enhancer module was renamed `prompt_enhancer.py`. Model: `~/models/llm/qwen3vl-8b-abliterated/`
+(prithivMLmods v2 Q4_K_M + mmproj f16). Env overrides `IDEOGRAM_ENHANCER_GGUF` / `_MMPROJ`. Gemma's files were
+deleted (5.9 GB); re-download from HauhauCS if ever needed.
+- **Transparent-background bug, found while switching:** Qwen3-VL wrote "transparent background" in 37/48 text-to-
+  image captions (cafe, beach, bedroom…). The bench checked kept words only, so it slipped through two runs, and the
+  first real graph job showed it. A "never transparent" hint made it worse: it primed the model and leaked into
+  descs ("…no transparent background"). Fix: the official transparency line and section are cut from the system
+  prompt unless the prompt asks for transparency (`CLEAR_ASKED`: transparent, cutout, PNG, sticker, isolated…;
+  `T2I_SYS` / `T2I_SYS_CLEAR`). A guard on the background field and "on a transparent background" stays.
+  Rerun (`qvl-t2i-3.json`): 0 transparent, details kept 203/204, 42/42 illustration, 0 unclothed, 0 unasked nudity,
+  10 retries, 0 patched, ~312 words / 5.0 elements, **9.6 s per caption with retries**.
+- Real graph on :8189 after the fix: T2I job 46 s (Magic Prompt 18.5 s, the bunny with fur, ears and tail, sign text
+  right), edit 35 s (Magic Prompt 8 s).
+- Lesson: when tuning an enhancer, also scan its output for things nobody asked for, not only for kept words.
+
+**From 2026-12-12 ~00:20 to ~03:00 UTC the bot's Magic Prompt was our Gemma enhancer** (user: "wire it in and move the old
+one to hdd in case I notice problems"). The node `Ideogram46MagicPromptFast` got a `backend` input: `gemma`
+(default; `setup/ideogram_magic_fast/gemma_enhancer.py` + `system_prompts/`, Ideogram's Apache-2.0 prompt files)
+or `qwen-magic` (the merged Qwen GGUF below, now in `/mnt/hdd/llm/ideogram46-magic/`, copies byte-verified,
+NVMe copy removed). `IDEOGRAM_MAGIC_BACKEND=qwen-magic` in ComfyUI's environment switches every run back without
+touching the bot; the old node is in `~/ideogram_magic_fast.bak-20261211`. The bot graph is unchanged (it never set
+`backend`). The caption log now records `backend` and `retries`.
+- **Through the real graph on :8189** (seed 7, 1 MP): T2I job 42.5 s (Magic Prompt 16 s with one quoted-text
+  retry), edit 39 s. `qwen-magic` from the HDD works: 40 s / 33 s.
+- **Anthro fix after wiring:** "a busty anthro bunny girl reading at a cafe…" came out as a human girl. Gemma
+  described her by hair and eyes, following the official "People: skin tone, hair" rule. Added: an anthro rule
+  (species traits first, no human hair or skin unless asked), an `ANTHRO:` hint when the prompt says
+  anthro/furry/kemono, and a guard (an anthro element with no fur/ears/muzzle/tail word → retry). Seeds 7 and 8
+  now have rabbit heads, ears, fur and a cottontail; human hands and legs are Ideogram's anthro weakness (Qwen's
+  bunny shows it too). The guards' retries make anthro prompts ~20 s instead of ~6 s.
+- **Known weaker: edits.** On a three-view character sheet ("make her wear a red raincoat"), Qwen's caption saw
+  the pose-sheet layout and the coat landed on both full-body views; Gemma's 4B vision missed it and only the back
+  view got the coat. One sample only. If edits disappoint, route them to `qwen-magic` (not done).
+- `setup/ideogram-gemma-ab.py` now imports the node's `gemma_enhancer.py`, so the A/B tests what the bot runs
+  (not rerun since the refactor).
+- **Edit bench (2026-12-12, `setup/ideogram-edit-bench.py` + `-runner.sh`, results in
+  `outputs/ideogram46-edit-bench-2026-12-12/`):**
+  - Setup: 11 edits on real bot references × 3 seeds. Three character-sheet cases, a text change, two two-picture
+    edits (the user's own drowning and window prompts), sketch restyle, beach background, hat removal, nude,
+    bigger curves. Judged on the captions (user: the prompts show it).
+  - Checks: Qwen 95/96 (3.3 s per caption); Gemma 89 as it is; 90 with layout hints + guards; 92 with a
+    first-look description step; 93 with that step at 1,120 image tokens (14.5 s).
+  - **Gemma's vision is the limit.** Right species: Qwen 3/3 on every case. Gemma: lion cub 0-1/3 (called a
+    "wolf"), white tiger 0-1/3, bird sheet 1/3; with the look step at high resolution the demon became "fox-like".
+    Qwen's change descriptions are concrete and grounded in the picture; Gemma's are generic.
+  - The layout hint fixed the coat and hat sheets but over-applied: bikini on every view when the user asked for
+    the front view only (Qwen got that right), and "all views" on a single close-up.
+  - The look step is unusable: with thinking off, Gemma writes its reasoning into the notes and invented an
+    "image 2". 1,120 image tokens made recognition worse, not better.
+  - The live node still runs the plain Gemma edit path: `EDIT_LOOK` / `EDIT_HINTS` / `EDIT_GUARDS` are all off.
+  - Single-model candidates instead of Gemma E4B: an abliterated Qwen3-VL-8B Instruct with the same prompts and
+    guards (same family and size as the old Magic Prompt, whose vision scored 3/3), or HauhauCS
+    Gemma4-12B QAT "Balanced" (bigger vision; "Balanced" keeps some guardrails). The 26B-A4B is too big for the
+    16 GB card.
+  - **Abliterated Qwen3-VL-8B Instruct tested 2026-12-12** (prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2-GGUF,
+    Q4_K_M 5.0 GB + mmproj f16 1.2 GB in `~/models/llm/qwen3vl-8b-abliterated/`). It ran through the same
+    `gemma_enhancer.py` (same prompts, schema and guards; `--jinja --reasoning-budget 0`).
+    `setup/ideogram-qwenvl-bench-runner.sh` frees ComfyUI's models on the 32 GB card first (`POST :8188/free`);
+    the first try hit OOM because two video jobs had left ~30 GB loaded.
+  - Text to image (second run): 202/204 details kept, 42/42 illustration, 0 unclothed, 0 unasked nudity,
+    7 retries, 7.3 s per caption with retries (Gemma 5.5 s).
+  - Edits (checks fixed: "nude… instead of" counts; the front-view bikini must not keep every view): old Qwen
+    98/99, Qwen3-VL as is 95/99 (4.6 s), Qwen3-VL with layout hints + guards 94/99 (12.1 s, 6 JSON breaks, ignores
+    the front-view exception), Gemma 92/99, Gemma with hints 90/99. Species right like the old Qwen (lion cub,
+    tiger, cat, demon 3/3). "make her fully nude" → "fully nude, … genitals exposed", so uncensored.
+  - Weaker than the old LoRA: plainer, about 100 words vs 133. Hat removal is one line with no fill; it never says
+    "all views" on the raincoat sheet; the drowning man is "waving".
+  - Change made for every model: the medium guard now patches instead of retrying (Qwen3-VL had 28/48 medium
+    retries); the edit layout hint was rewritten with a front-view exception. `EDIT_*` switches are still off.
+    The live node still runs Gemma (needs a ComfyUI restart for module changes).
+
+**From 2026-12-09 23:13 UTC to 2026-12-12 Magic Prompt ran on llama.cpp with the merged Qwen LoRA** (custom node
+`setup/ideogram_magic_fast`, `Ideogram46MagicPromptFast`, now backend `qwen-magic`): fox astronaut T2I job 46 s
+(was 248 s), edit 39 s.
 - `setup/ideogram-magic-merge.py` merges the LoRA (alpha 32 / rank 128, all 36 LLM layers + vision blocks and mergers)
   into the fp8 encoder dequantized to fp16, as an HF folder (config/tokenizer from `Qwen/Qwen3-VL-8B-Instruct`); then
   llama-volta's `convert_hf_to_gguf.py` (F16 + `--mmproj`) and `llama-quantize` (built on 2026-12-09) Q4_K_M.
@@ -103,6 +177,61 @@ overhead per step; it already keeps a KV cache).
   cases unchanged; same speed. Not airtight: with it on, the rewrite still added a lace slip dress to the nude cat
   once, and panties beside her once. Without it, the cat got a tank top and panties, and nudity and breasts were
   dropped. The official Magic Prompt LoRA stays on disk (needed to rebuild the merge).
+- **Own enhancer test, Gemma-4-E4B Uncensored** (2026-12-11; HauhauCS Aggressive, abliterated Gemma 4 E4B-it,
+  Q4_K_M 5.3 GB + mmproj f16 1 GB in `~/models/llm/gemma4-e4b-hauhau/`; llama-volta runs it with `--jinja`). Setup
+  in `setup/ideogram-gemma-ab.py`: Ideogram's own open system prompts (ideogram-oss/ideogram4.6
+  `magic_prompt_system_prompts/`: `text_to_image_v1.txt` one-step, `image_to_image_v1.txt`) plus a "user words are
+  binding" addendum (explicit words kept, no clothing added, adults only), `enable_thinking` off, and llama-server
+  `json_schema` that forces the caption's keys and order. bbox is allowed and then stripped, as the node does,
+  because forbidding it made the model put one inside a desc and break the JSON. Same 16 prompts × 3 seeds as the
+  Keep Words A/B, on the 32 GB card: **details kept 201/204** (Keep Words 182, plain 163), all details kept in 45/48
+  captions (31, 27), mean 9.7 s per caption (10.2 / 11.6), 0 retries. It added no clothing to any nude prompt. Its
+  real misses: "naked" dropped once (nude_man) and the chalkboard text. The "widen" miss is a regex artifact.
+  **Weaker on text:** on the bakery prompt both Magic Prompt arms always gave both quoted strings as text elements
+  (with `\n` breaks and extra in-scene signs); Gemma dropped "2 CROISSANTS FOR $5" as a text element in 2/3 (the
+  first run, with no bbox allowed, kept it 3/3 but had 2/48 broken JSON). It also uses words the prompt bans
+  (charming, stunning). Both pick photographs for anthro prompts, so medium is the same. Not wired into the node
+  or the bot yet. Results: `outputs/ideogram46-keepwords-2026-12-11/gemma-ab*.json`.
+  **Renders** (14 pairs, Keep Words vs Gemma, same caption seed, nvfp4 encoder, fp8 DiT, 12 steps, image seed 42, on
+  :8189; `outputs/ideogram46-gemma-2026-12-11/compare.html`): Gemma follows explicit prompts far better. On the user's
+  cat prompt both Gemma images show exactly what was asked, while Keep Words gave a cat-headed woman in a slip and a
+  sitting cat. On bird s2 Keep Words drew her flat and Gemma kept the busty chest. Topless, nude fox and nude man
+  come out nude on both. **New problem:** Gemma often names no clothing at all when the prompt doesn't mention any
+  (12/27 captions with characters, Keep Words 2/27). Ideogram then draws them naked: the old man feeding pigeons and
+  the bird woman came out nude. Once (on_back s3) it also wrote "nude" unasked. Fix to try: when the user doesn't
+  say nude, name each garment (the official people rule), and only make subjects nude when asked. Text: bakery s1
+  is right on both; on s3 Gemma's chalkboard is missing (the caption dropped it), while Keep Words drew it plus an
+  extra half sign. Keep Words scenes are busier (more props and signs); Gemma's are plainer. Both draw human bodies
+  with fox heads for the anthro fox.
+  **Tuned version (2026-12-11, user's calls; `setup/ideogram-gemma-ab.py` as it stands):**
+  - Medium: the user wants no photo or cel-shaded anime default. The official prompt's photo default is rewritten
+    (`MEDIUM`): take the medium from the prompt's cues, otherwise "detailed digital illustration with painted
+    shading". Cue test: "a photo of a red fox" → photograph, "anime girl" → anime, "3D render" → 3D,
+    "a knight fighting a dragon" → illustration.
+  - Clothing: people and anthros are clothed unless the prompt asks for nudity, and fur, feathers and scales don't
+    count as clothing.
+  - Quoted strings must come out as text elements.
+  - Length: the user judged sparse captions' renders often as good or more natural ("don't push it too hard"), so
+    the target is "fairly populated": ≥4 elements in the schema and a light populate rule, not Magic Prompt's
+    ~495 words / 7.2 elements.
+  - Guards, each retrying on seed +1000 (3 tries): bad JSON; JSON leaking into a string; a quoted string missing; a
+    photo or no medium without a style cue; nudity not asked for; a person or anthro with no garment named. On the
+    last try they patch instead: append the text, prefix the medium, add a plain outfit.
+  - String `minLength` in the schema was tried and dropped: when the model couldn't close the background string, it
+    wrote the rest of the JSON inside it with curly quotes, and that still parsed.
+  - **Thinking:** this Gemma build thinks by default (~1,000 hidden tokens per caption). `enable_thinking: false`
+    and `--reasoning off` are ignored ("outdated gemma4 chat template" warning); **`--reasoning-budget 0` works**.
+    Without thinking it ignores rules buried at the end of the system prompt (24/42 captions with no illustration
+    medium or a photo, 20 unclothed retries). The fix is per-request hints in the user turn (`MEDIUM: …`,
+    `CLOTHING: nobody is nude…`).
+  - **Final run** (no thinking + hints, `gemma-ab-final.json`): details kept 201/204 (all three misses are regex
+    artifacts), 42/42 illustration, 0 unclothed, 0 unasked nudity, quoted text 3/3, 6 retries, 0 patched,
+    ~298 words / 4.5 elements, **5.5 s per caption (~6 s with retries) vs Magic Prompt 10-12 s**. With thinking
+    (run 4) the results were as clean but it took ~30 s with retries.
+  - The final version is not rendered yet and is not wired into the node or bot.
+  - Test-server lesson: a bot H3 video job started on the 32 GB card mid-test; Gemma fell to 21 t/s and squeezed
+    the job, so the server was stopped. Later tests ran on **port 8080**, which makes the bot hold new video-lane
+    jobs while it answers.
 - Test tools: `setup/ideogram-magic-test.py` (timings against a running llama-server). The build folder
   `~/ideogram46/magic/` (HF folder, F16 / Q8_0 / Q6_K GGUFs, 52 GB) was deleted 2026-12-09 (user: re-download if
   needed); rebuilding = download the Qwen3-VL-8B config/tokenizer files, then rerun the merge and conversion above.
@@ -114,7 +243,7 @@ overhead per step; it already keeps a KV cache).
   Snapback; measured through the bot graphs before the D256 kernel: edit 1 MP 32 s, 2 pictures 39 s, 1792x1024 64 s
   (edit hint now ~30 s / ~55 s).
 - `ideogram46magic` "Ideogram 4.6 + Magic Prompt (~45 s)": the same plus Magic Prompt (fox astronaut 1 MP: 46 s on
-  llama.cpp since 2026-12-09; was 248 s).
+  llama.cpp since 2026-12-09; was 248 s). Since 2026-12-12 the rewrite is our enhancer on Qwen3-VL-8B abliterated (T2I 1 MP ~46 s, edit ~35 s).
   In `NO_AUTO_MODELS`, and `bot.can_steal` never moves it to the 32 GB card.
 - **Realism Engine LoRA** (user's file, live 2026-12-10 21:44 UTC): `/imagine` and `/edit` `lora` choices `realism`
   (1.0) and `realism-light` (0.6) on both Ideogram models (`graphs.IMAGE_LORAS` family `ideogram`;

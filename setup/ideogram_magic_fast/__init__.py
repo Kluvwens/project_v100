@@ -1,5 +1,12 @@
 """Ideogram 4.6 Magic Prompt on llama.cpp (v100 project, IDEOGRAM-4.6.md "Magic Prompt").
 
+backend "qwen3vl" (default since 2026-12-12): our own enhancer, prompt_enhancer.py, on an abliterated Qwen3-VL-8B
+Instruct (prithivMLmods v2, Q4_K_M + mmproj f16): illustration unless the prompt cues a medium, explicit words kept,
+clothed unless nudity is asked; ~7 s a T2I caption, ~5 s an edit. (2026-12-11 it ran on Gemma-4-E4B Uncensored,
+dropped 2026-12-12: its vision misread edit references.)
+backend "qwen-magic": the official Magic Prompt LoRA merged into Qwen3-VL-8B, as below; its GGUFs were archived to
+/mnt/hdd/llm/ideogram46-magic on 2026-12-11 (slower first load from the HDD), kept in case the enhancer shows problems.
+
 ComfyUI's own Ideogram46MagicPrompt decodes Qwen3-VL-8B + the Magic Prompt LoRA at ~5.7 tokens/s on a V100 (fp8
 weights are dequantized for every token), ~4 min per text-to-image job. This node runs the same model with the LoRA
 merged in (setup/ideogram-magic-merge.py, Q4_K_M GGUF, ~97 tokens/s) on a llama-server it starts for the job, on the
@@ -13,8 +20,9 @@ keep_words loads ausboss's Keep Words LoRA on top (setup/ideogram-keepwords-gguf
 dropping details the user wrote (mostly bodies). Every run appends the prompt, the raw generations (T2I: the brief,
 then the caption) and the final caption to IDEOGRAM_MAGIC_LOG (JSON lines; the bot's seed matches jobs.jsonl).
 
-Paths: IDEOGRAM_MAGIC_GGUF, IDEOGRAM_MAGIC_MMPROJ, IDEOGRAM_MAGIC_KEEPWORDS, IDEOGRAM_MAGIC_SERVER,
-IDEOGRAM_MAGIC_LOG override the defaults below.
+Paths: IDEOGRAM_MAGIC_GGUF, IDEOGRAM_MAGIC_MMPROJ, IDEOGRAM_MAGIC_KEEPWORDS, IDEOGRAM_ENHANCER_GGUF,
+IDEOGRAM_ENHANCER_MMPROJ, IDEOGRAM_MAGIC_SERVER, IDEOGRAM_MAGIC_LOG override the defaults below; IDEOGRAM_MAGIC_BACKEND
+overrides the backend for every run (qwen3vl / qwen-magic).
 """
 import base64
 import json
@@ -36,10 +44,17 @@ import comfy.model_management
 from comfy_api.latest import ComfyExtension, io
 from comfy_extras import nodes_ideogram4 as ideo
 
-_DIR = os.path.expanduser("~/models/llm/ideogram46-magic")
+from . import prompt_enhancer
+
+_DIR = "/mnt/hdd/llm/ideogram46-magic"  # archived 2026-12-11; was ~/models/llm/ideogram46-magic
 GGUF = os.environ.get("IDEOGRAM_MAGIC_GGUF", os.path.join(_DIR, "magic-q4_k_m.gguf"))
 MMPROJ = os.environ.get("IDEOGRAM_MAGIC_MMPROJ", os.path.join(_DIR, "magic-mmproj-f16.gguf"))
 KEEPWORDS = os.environ.get("IDEOGRAM_MAGIC_KEEPWORDS", os.path.join(_DIR, "keepwords-lora-f32.gguf"))
+_EDIR = os.path.expanduser("~/models/llm/qwen3vl-8b-abliterated")
+ENHANCER = os.environ.get("IDEOGRAM_ENHANCER_GGUF", os.path.join(_EDIR, "Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf"))
+ENHANCER_MMPROJ = os.environ.get("IDEOGRAM_ENHANCER_MMPROJ",
+                                 os.path.join(_EDIR, "Qwen3-VL-8B-Instruct-abliterated-v2.mmproj-f16.gguf"))
+BACKENDS = ["qwen3vl", "qwen-magic"]
 SERVER = os.environ.get("IDEOGRAM_MAGIC_SERVER", os.path.expanduser("~/llm/llama-volta/build/bin/llama-server"))
 LOG = os.environ.get("IDEOGRAM_MAGIC_LOG", os.path.expanduser("~/discord-bot/magic-captions.jsonl"))
 log = logging.getLogger("ideogram_magic_fast")
@@ -62,18 +77,22 @@ def _post(url, body, timeout=600):
 class LlamaServer:
     """One llama-server for one node run."""
 
-    def __init__(self, vision, ctx, keep_words=False):
-        for path in (SERVER, GGUF) + ((MMPROJ,) if vision else ()) + ((KEEPWORDS,) if keep_words else ()):
+    def __init__(self, vision, ctx, keep_words=False, backend="qwen-magic"):
+        enhancer = backend == "qwen3vl"
+        model, mmproj = (ENHANCER, ENHANCER_MMPROJ) if enhancer else (GGUF, MMPROJ)
+        for path in (SERVER, model) + ((mmproj,) if vision else ()) + ((KEEPWORDS,) if keep_words else ()):
             if not os.path.exists(path):
                 raise FileNotFoundError("Ideogram Magic Prompt (fast): missing %s" % path)
         self.port = _free_port()
         self.url = "http://127.0.0.1:%d" % self.port
         self.log = tempfile.NamedTemporaryFile("w+", prefix="ideogram-magic-", suffix=".log", delete=False)
-        cmd = [SERVER, "-m", GGUF, "-ngl", "99", "-c", str(ctx), "-np", "1", "-fa", "on", "--no-warmup",
+        cmd = [SERVER, "-m", model, "-ngl", "99", "-c", str(ctx), "-np", "1", "-fa", "on", "--no-warmup",
                "--host", "127.0.0.1", "--port", str(self.port), "--no-webui"]
+        if enhancer:  # chat template + JSON schema; budget 0 keeps any thinking off (Gemma ignored enable_thinking)
+            cmd += ["--jinja", "--reasoning-budget", "0"]
         if vision:
-            cmd += ["--mmproj", MMPROJ]
-        if keep_words:
+            cmd += ["--mmproj", mmproj]
+        if keep_words and not enhancer:
             cmd += ["--lora", KEEPWORDS]
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
 
@@ -153,6 +172,28 @@ class LlamaClip:
         return out
 
 
+class EnhancerChat:
+    """chat(system, content, schema, seed) for prompt_enhancer: one chat request with the caption's JSON schema."""
+
+    def __init__(self, server, max_length, temperature, top_k, top_p):
+        self.server, self.outputs = server, []
+        self.sampling = {"max_tokens": min(max_length, 4096), "temperature": temperature, "top_k": top_k,
+                         "top_p": top_p, "min_p": 0.0, "repeat_penalty": 1.0}
+
+    def __call__(self, system, content, schema, seed):
+        t0 = time.time()
+        body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+                "seed": seed % (2 ** 32), **self.sampling}
+        if schema is not None:  # None: free text (the edit's first look at the pictures)
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "caption", "schema": schema}}
+        r = _post(self.server.url + "/v1/chat/completions", body)
+        out = r["choices"][0]["message"]["content"]
+        log.info("Ideogram Magic Prompt (Qwen3-VL): %d tokens in %.1f s",
+                 r.get("usage", {}).get("completion_tokens", 0), time.time() - t0)
+        self.outputs.append(out)
+        return out
+
+
 class Ideogram46MagicPromptFast(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -160,10 +201,14 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
             node_id="Ideogram46MagicPromptFast",
             display_name="Ideogram 4.6 Magic Prompt (llama.cpp)",
             category="text",
-            description="Ideogram 4.6 Magic Prompt on a llama-server with the LoRA merged into Qwen3-VL-8B (Q4_K_M): "
-                        "~15 s instead of ~4 min on a V100. Unloads ComfyUI's models first; no clip or LoRA input.",
+            description="Ideogram 4.6 prompt rewrite on a per-job llama-server. qwen3vl (default): our enhancer on an "
+                        "abliterated Qwen3-VL-8B, ~7 s. qwen-magic: the official Magic Prompt LoRA merged into "
+                        "Qwen3-VL-8B (Q4_K_M), ~15 s. Unloads ComfyUI's models first; no clip or LoRA input.",
             inputs=[
                 io.String.Input("prompt", multiline=True, dynamic_prompts=True, default=""),
+                io.Combo.Input("backend", options=BACKENDS, default="qwen3vl", optional=True,
+                               tooltip="qwen3vl: own enhancer (illustration unless the prompt names a medium, keeps "
+                                       "explicit words). qwen-magic: the official Magic Prompt (GGUF on the HDD)."),
                 io.Int.Input("width", min=16, max=16384, step=16, optional=True, force_input=True),
                 io.Int.Input("height", min=16, max=16384, step=16, optional=True, force_input=True),
                 io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
@@ -172,7 +217,7 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
                 io.Int.Input("top_k", default=20, min=0, max=1000, advanced=True),
                 io.Float.Input("top_p", default=0.8, min=0.0, max=1.0, step=0.01, advanced=True),
                 io.Boolean.Input("keep_words", default=False, optional=True,
-                                 tooltip="Keep Words LoRA on top: keeps details the prompt names (bodies, nudity)."),
+                                 tooltip="qwen-magic only: Keep Words LoRA on top, keeps details the prompt names."),
                 io.Autogrow.Input("images", optional=True, template=io.Autogrow.TemplateNames(
                     io.Image.Input("image"), names=[f"image{i}" for i in range(1, 51)], min=0),
                     tooltip="Reference images, the first is the image being edited."),
@@ -182,33 +227,49 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
 
     @classmethod
     def execute(cls, prompt, seed, width=None, height=None, max_length=8192, temperature=0.7, top_k=20, top_p=0.8,
-                keep_words=False, images: io.Autogrow.Type = None) -> io.NodeOutput:
-        n_images = sum(b.shape[0] for b in (images or {}).values() if b is not None)
+                keep_words=False, backend="qwen3vl", images: io.Autogrow.Type = None) -> io.NodeOutput:
+        backend = os.environ.get("IDEOGRAM_MAGIC_BACKEND") or backend
+        if backend not in BACKENDS:
+            raise ValueError("Ideogram Magic Prompt: unknown backend %r" % backend)
+        refs = [b[i:i + 1] for b in (images or {}).values() if b is not None for i in range(b.shape[0])]
+        n_images = len(refs)
         comfy.model_management.unload_all_models()
         comfy.model_management.soft_empty_cache()
-        # prompt + output (capped at 8192 for text), plus up to 1024 vision tokens per picture (<= 1024 px, 32 px/patch)
-        ctx = min(2048 + max_length, 8192) + 1100 * n_images
-        server = LlamaServer(vision=n_images > 0, ctx=ctx, keep_words=keep_words)
-        clip, out, t0 = LlamaClip(server), None, time.time()
+        if backend == "qwen3vl":
+            # the system prompt is ~7k tokens, a caption ~0.5-1.5k; up to 1024 vision tokens per picture (<= 1024 px)
+            ctx = 12288 + 1100 * n_images
+        else:
+            # prompt + output (capped at 8192 for text), plus up to 1024 vision tokens per picture (<= 1024 px)
+            ctx = min(2048 + max_length, 8192) + 1100 * n_images
+        server = LlamaServer(vision=n_images > 0, ctx=ctx, keep_words=keep_words, backend=backend)
+        out, why, t0 = None, [], time.time()
+        clip = (EnhancerChat(server, max_length, temperature, top_k, top_p) if backend == "qwen3vl" else LlamaClip(server))
         try:
-            log.info("Ideogram Magic Prompt (fast): llama-server up in %.1f s", server.wait())
-            out = ideo.Ideogram46MagicPrompt.execute(clip, prompt, seed, width=width, height=height,
-                                                     max_length=max_length, temperature=temperature, top_k=top_k,
-                                                     top_p=top_p, images=images)
+            log.info("Ideogram Magic Prompt (%s): llama-server up in %.1f s", backend, server.wait())
+            if backend == "qwen3vl":
+                cap, why = prompt_enhancer.caption(clip, prompt, seed, width=width, height=height, images=refs)
+                if why:
+                    log.info("Ideogram Magic Prompt (Qwen3-VL): retried %d time(s): %s", len(why), why)
+                out = io.NodeOutput(cap)
+            else:
+                out = ideo.Ideogram46MagicPrompt.execute(clip, prompt, seed, width=width, height=height,
+                                                         max_length=max_length, temperature=temperature, top_k=top_k,
+                                                         top_p=top_p, images=images)
             return out
         finally:
             server.stop()
-            _log_caption(prompt, seed, n_images, keep_words, clip.outputs, out.result[0] if out else None, time.time() - t0)
+            _log_caption(prompt, seed, n_images, keep_words, backend, clip.outputs, why,
+                         out.result[0] if out else None, time.time() - t0)
 
 
-def _log_caption(prompt, seed, n_images, keep_words, raw, caption, seconds):
+def _log_caption(prompt, seed, n_images, keep_words, backend, raw, retries, caption, seconds):
     if not LOG:
         return
     try:
         with open(LOG, "a") as f:
             f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "seed": seed,
-                                "prompt": prompt, "images": n_images, "keep_words": keep_words,
-                                "seconds": round(seconds, 1), "raw": raw, "caption": caption},
+                                "prompt": prompt, "images": n_images, "backend": backend, "keep_words": keep_words,
+                                "seconds": round(seconds, 1), "retries": retries, "raw": raw, "caption": caption},
                                ensure_ascii=False) + "\n")
     except OSError as e:
         log.warning("Ideogram Magic Prompt (fast): caption log %s: %s", LOG, e)
