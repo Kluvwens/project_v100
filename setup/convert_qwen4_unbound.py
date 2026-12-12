@@ -264,7 +264,11 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=14)
     ap.add_argument("--name", default="Qwen4-35B-A3B-Unbound-Q4_K_M",
                     help="artifact name (v1.1 was built 2026-12-09 as Qwen4-35B-A3B-Unbound-v1.1-Q4_K_M)")
+    ap.add_argument("--overwrite", action="store_true", help="replace the model at --out if there is one")
     args = ap.parse_args()
+    # the defaults point at the model start-ninfer.sh serves, and the old file is deleted before the new one is built
+    if args.out.exists() and not (args.overwrite or args.dry_run):
+        ap.error(f"{args.out} already exists. Use another --out, or --overwrite to replace it.")
 
     global _GGML_LIB, _THREADS
     _THREADS = args.threads
