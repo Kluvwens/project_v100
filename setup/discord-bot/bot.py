@@ -226,7 +226,8 @@ def describe(job):
     style = " + Style Transfer" if p.get("style") else ""
     q = " · high (12 steps)" if p.get("quality") == "high" and p.get("style") else ""
     lora = f" + {graphs.VIDEO_LORAS[p['lora']][0].split(' (')[0]}" if p.get("lora") in graphs.VIDEO_LORAS else ""
-    return f"Pika H3 Flex{style}{lora} video · {p['seconds']} s · {p['shape']}{q}{extra} · seed {p['seed']}"
+    magic = " + Magic Prompt" if graphs.video_magic(p) else ""
+    return f"Pika H3 Flex{style}{lora}{magic} video · {p['seconds']} s · {p['shape']}{q}{extra} · seed {p['seed']}"
 
 
 def job_timing(job):
@@ -1515,6 +1516,7 @@ VIDEO_QUALITY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs
 VIDEO_QUALITY_HELP = "With `style` only: normal (6 steps, ~2-3 min) or high (12 steps, ~4 min, keeps brushwork)"
 HIGH_NEEDS_STYLE = "\n-# `quality: high` only applies to `style` transfer, so this ran at the normal 6 steps."
 VIDEO_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.VIDEO_LORAS.items()]
+MAGIC_HELP = "Rewrite my short prompt in H3's own format first, sees your pictures (default: off; not with style)"
 VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none): Mystic XXX, NSFW Anime, HMNSFW Realism, Furry, Frieren"
 MAX_MB = {"image": 20, "video": 100, "audio": 50}
 REF_SECONDS = 15        # Pika's limit for all reference videos together, and for all reference audio together
@@ -1547,12 +1549,13 @@ def file_name(a, ext):
                        style="Style reference picture or short video (copies art style; not with start/end image)",
                        quality=VIDEO_QUALITY_HELP,
                        lora=VIDEO_LORA_HELP,
+                       magic_prompt=MAGIC_HELP,
                        seed="Reuse a seed to get the same video again")
 @app_commands.choices(shape=VIDEO_SHAPE_CHOICES, quality=VIDEO_QUALITY_CHOICES, lora=VIDEO_LORA_CHOICES)
 async def video(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000], seconds: int = 5,
                 shape: str | None = None, start_image: discord.Attachment | None = None,
                 end_image: discord.Attachment | None = None, style: discord.Attachment | None = None,
-                quality: str = "normal", lora: str | None = None,
+                quality: str = "normal", lora: str | None = None, magic_prompt: bool = False,
                 seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
     allowed = [c.value for c in seconds_choices(interaction.user)]
     if seconds not in allowed:
@@ -1565,6 +1568,8 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
                                          "with `start_image` / `end_image` — pick one.")
     params = {"prompt": prompt, "seconds": seconds, "shape": shape, "quality": quality, "lora": lora, "seed": seed}
     uploads, orientation, ack = [], None, ""
+    if magic_prompt:
+        params["magic_prompt"] = True
     if style and not refusal(interaction, "video", prompt):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
@@ -1599,6 +1604,9 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
             uploads.append((key, file_name(a, ".png"), png))
     if quality == "high" and not params.get("style"):
         params["quality"], ack = "normal", ack + HIGH_NEEDS_STYLE
+    if magic_prompt and not graphs.video_magic(params):
+        ack += ("\n-# `magic_prompt` was skipped: " +
+                ("it doesn't work with `style`." if params.get("style") else "your prompt is already in H3's format."))
     params["shape"] = shape or orientation or "landscape"
     await submit(interaction, "video", params, uploads, ack)
 
@@ -2239,6 +2247,8 @@ async def show_help(interaction: discord.Interaction):
         "minutes, and there's a daily limit. `lora` adds an extra LoRA on top of Pika (Mystic XXX, NSFW Anime, "
         "HMNSFW Realism, Furry, Frieren), in /video_ref too. On /imagine and /edit, `lora` adds the Furry Enhancer to the "
         "Qwen 2.1 models.\n"
+        "Short idea? Set `magic_prompt` to True: it looks at your start/end image and writes the scene, camera and sound "
+        "out in the format the video model likes (not with `style`).\n"
         "**/video_ref** makes a clip from up to 5 references: pictures (characters, places, objects), "
         f"{LIMITS.get('max_ref_videos', 1)} video and up to 3 sounds (voice, music), plus an optional `style` "
         "picture/video (assigned `<Picture 1>` or `<Video 1>`) with `quality: high` (12 steps). They get names in "

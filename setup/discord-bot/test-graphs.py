@@ -1,6 +1,6 @@
 # Run the bot's graphs straight through ComfyUI, without Discord, and save the results to test-out/.
 #   venv/bin/python test-graphs.py              every image model at fast quality, plus hi-res and full
-#   [SECONDS=5|10|20 SHAPE=…] [LORA=mystic|nsfwanime|…] venv/bin/python test-graphs.py video [start] [end]  one 5 s portrait Pika clip, from
+#   [SECONDS=5|10|20 SHAPE=…] [PROMPT=…] [MAGIC=1 for magic_prompt] [LORA=mystic|nsfwanime|…] venv/bin/python test-graphs.py video [start] [end]  one 5 s portrait Pika clip, from
 #                                               start/end images (LORA: a graphs.VIDEO_LORAS key, also for ref)
 #   [REF_PIXELS=n SEED=n TAG=x] venv/bin/python test-graphs.py ref FILE...  one 5 s Pika reference clip (pictures, videos, sounds
 #                                               by extension, shrunk with media.py like the bot does)
@@ -77,8 +77,10 @@ async def main():
     try:
         if sys.argv[1:2] == ["video"]:
             args = sys.argv[2:]
-            p = {"prompt": "The camera slowly pushes in as the fox adventurer turns and walks along the cliff "
-                           "path, cloak blowing in the wind. Audio: wind, footsteps on gravel, distant birds.",
+            p = {"prompt": os.environ.get("PROMPT") or
+                 "The camera slowly pushes in as the fox adventurer turns and walks along the cliff "
+                 "path, cloak blowing in the wind. Audio: wind, footsteps on gravel, distant birds.",
+                 "magic_prompt": bool(os.environ.get("MAGIC")),
                  "seconds": int(os.environ.get("SECONDS", 5)), "shape": os.environ.get("SHAPE", "portrait"), "quality": os.environ.get("QUALITY", "normal"),
                  "seed": int(os.environ.get("SEED", 42)), "lora": os.environ.get("LORA")}
             if os.environ.get("STYLE"):
@@ -95,7 +97,7 @@ async def main():
             name = "pika-" + p["shape"] + (f"-{p['seconds']}s" if p["seconds"] != 5 else "") + ("-style" if p.get("style") else "") + \
                 (f"-{p['quality']}" if p["quality"] != "normal" else "") + \
                 "".join(f"-{k[:-6]}" for k in ("first_frame", "last_frame") if k in p) + \
-                (f"-{p['lora']}" if p["lora"] else "")
+                (f"-{p['lora']}" if p["lora"] else "") + ("-magic" if p["magic_prompt"] else "")
             await run(c, name, graphs.video(p), 3600)
         elif sys.argv[1:2] == ["imagine"]:
             p = {"prompt": sys.argv[3], "model": sys.argv[2], "shape": sys.argv[4] if len(sys.argv) > 4 else "square",

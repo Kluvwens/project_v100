@@ -541,30 +541,47 @@ def image(p, anima_prefix=""):
     return _api(g), "; ".join(notes) or None
 
 
-def h3_prompt(p):
+H3_WRITTEN = re.compile(r"integrated_multimodal_description|overall_soundscape|detailed_description|\[Shot \d|"
+                        r"aligns with|fully referenced", re.I)  # already in H3's own format: Magic Prompt leaves it alone
+
+
+def h3_align(p, last_shot="[Shot 1]"):
     """The H3/Pika guides want a start/end-image prompt to open with a line saying where each picture sits in the
-    clip (the text encoder only labels them <Picture 1>, <Picture 2>). Added unless the user wrote one."""
-    prompt, first, last = p["prompt"], p.get("first_frame"), p.get("last_frame")
-    if p.get("refs") or not (first or last) or re.search(r"aligns with|fully referenced", prompt, re.I):
-        return prompt
+    clip (the text encoder only labels them <Picture 1>, <Picture 2>). "" without such images."""
+    first, last = p.get("first_frame"), p.get("last_frame")
+    if p.get("refs") or not (first or last):
+        return ""
     end = f"{VIDEO_FRAMES[p['seconds']] / 24:.2f}"  # 24 fps
     if first and last:
-        line = ("How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) aligns with "
-                f"the 0.00-second mark of the target video; <Picture 2> (from [Shot 1]) aligns with the {end}-second "
+        return ("How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) aligns with "
+                f"the 0.00-second mark of the target video; <Picture 2> (from {last_shot}) aligns with the {end}-second "
                 "mark of the target video.")
-    elif first:
-        line = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
-    else:
-        line = ("How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) aligns with "
-                f"the {end}-second mark of the target video.")
-    return f"{line}\n\n{prompt}"
+    if first:
+        return "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+    return (f"How the reference pictures align with the target video — <Picture 1> (from {last_shot}) aligns with "
+            f"the {end}-second mark of the target video.")
+
+
+def h3_prompt(p):
+    """The prompt with its picture line, unless the user wrote one."""
+    line = h3_align(p)
+    if not line or re.search(r"aligns with|fully referenced", p["prompt"], re.I):
+        return p["prompt"]
+    return f"{line}\n\n{p['prompt']}"
+
+
+def video_magic(p):
+    """Whether /video's magic_prompt applies: not with references or a style (other format), nor on a prompt that
+    is already in H3's format."""
+    return bool(p.get("magic_prompt")) and not p.get("refs") and not p.get("style") and not H3_WRITTEN.search(p["prompt"])
 
 
 def video(p):
     """p: prompt, seconds, shape, seed, lora (a VIDEO_LORAS key or None), quality ('normal' = 6 steps or
     'high' = 12 steps res_multistep/beta), style (True if refs[0] is a style reference for Ashmotv H3 Style
     Transfer LoRA), and either first_frame / last_frame (ComfyUI input names or None) or refs
-    ([{kind: image|video|audio, file, sound}], sound = WAV of a reference video's soundtrack) -> API graph
+    ([{kind: image|video|audio, file, sound}], sound = WAV of a reference video's soundtrack), magic_prompt (rewrite
+    the prompt first, see video_magic) -> API graph
     (Pika H3 Flex; jobs logged with the old H3 8-step get Pika too, the 8-step LoRA is gone)."""
     refs = p.get("refs")
     high = p.get("quality") == "high" and p.get("style")  # 12 steps is a style-transfer option only (user, 2026-12-05)
@@ -594,6 +611,12 @@ def video(p):
             g[f"{key}_fit"] = {"class_type": "ImageScale", "inputs": {
                 "image": [key, 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"}}
             g["cond"]["inputs"][f"{key}_frame"] = [f"{key}_fit", 0]
+    if video_magic(p):  # setup/ideogram_magic_fast H3MagicPrompt; it sees the pictures as H3 gets them
+        g["magic"] = {"class_type": "H3MagicPrompt", "inputs": {
+            "prompt": p["prompt"], "seconds": p["seconds"], "width": w, "height": h, "seed": p["seed"],
+            "align": h3_align(p, "[Shot LAST]"),
+            **{f"{key}_frame": [f"{key}_fit", 0] for key in ("first", "last") if p.get(f"{key}_frame")}}}
+        g["cond"]["inputs"]["prompt"] = ["magic", 0]
     count = {"image": 0, "video": 0, "audio": 0}
     for i, r in enumerate(refs or []):
         k, n = r["kind"], count[r["kind"]]

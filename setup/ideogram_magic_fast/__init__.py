@@ -1,4 +1,5 @@
-"""Ideogram 4.6 Magic Prompt on llama.cpp (v100 project, IDEOGRAM-4.6.md "Magic Prompt").
+"""Ideogram 4.6 Magic Prompt on llama.cpp (v100 project, IDEOGRAM-4.6.md "Magic Prompt"), and H3MagicPrompt, the same
+for MiniMax H3 video prompts (video_enhancer.py, VIDEO-ENHANCER.md).
 
 backend "qwen3vl" (default since 2026-12-12): our own enhancer, prompt_enhancer.py, on an abliterated Qwen3-VL-8B
 Instruct (prithivMLmods v2, Q4_K_M + mmproj f16): illustration unless the prompt cues a medium, explicit words kept,
@@ -46,7 +47,7 @@ import comfy.model_management
 from comfy_api.latest import ComfyExtension, io
 from comfy_extras import nodes_ideogram4 as ideo
 
-from . import prompt_enhancer
+from . import prompt_enhancer, video_enhancer
 
 _DIR = "/mnt/hdd/llm/ideogram46-magic"  # archived 2026-12-11; was ~/models/llm/ideogram46-magic
 GGUF = os.environ.get("IDEOGRAM_MAGIC_GGUF", os.path.join(_DIR, "magic-q4_k_m.gguf"))
@@ -295,6 +296,57 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
                          out.result[0] if out else None, time.time() - t0)
 
 
+class H3MagicPrompt(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="H3MagicPrompt",
+            display_name="MiniMax H3 Magic Prompt (llama.cpp)",
+            category="text",
+            description="Rewrites a short idea, with the start / end image, into MiniMax H3's structured video prompt "
+                        "(Qwen3-VL-8B on a per-job llama-server). If it fails, the prompt goes through unchanged.",
+            inputs=[
+                io.String.Input("prompt", multiline=True, default=""),
+                io.Int.Input("seconds", default=5, min=1, max=60),
+                io.Int.Input("width", default=864, min=16, max=16384, step=16),
+                io.Int.Input("height", default=480, min=16, max=16384, step=16),
+                io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
+                io.String.Input("align", default="", optional=True, advanced=True,
+                                tooltip="First line for start / end images; [Shot LAST] becomes the final shot's number."),
+                io.Image.Input("first_frame", optional=True),
+                io.Image.Input("last_frame", optional=True),
+            ],
+            outputs=[io.String.Output(display_name="prompt")],
+        )
+
+    @classmethod
+    def execute(cls, prompt, seconds, width, height, seed, align="", first_frame=None, last_frame=None) -> io.NodeOutput:
+        n_images = sum(f is not None for f in (first_frame, last_frame))
+        comfy.model_management.unload_all_models()
+        comfy.model_management.soft_empty_cache()
+        text, why, outputs, server, t0 = None, [], [], None, time.time()
+        try:
+            server = LlamaServer(vision=n_images > 0, ctx=8192 + 1100 * n_images, backend="qwen3vl")
+            log.info("H3 Magic Prompt: llama-server up in %.1f s", server.wait())
+            chat = EnhancerChat(server, 2048, 0.7, 20, 0.8)
+            outputs = chat.outputs
+            text, why, used = video_enhancer.enhance(
+                chat, prompt, seed, seconds, width, height, align=align,
+                first=None if first_frame is None else first_frame[:1], last=None if last_frame is None else last_frame[:1])
+            log.info("H3 Magic Prompt: %s in %.1f s%s", "done" if used else "no usable rewrite, prompt unchanged",
+                     time.time() - t0, "; tries with problems: %s" % why if why else "")
+        except Exception as e:  # a cancelled job raises a BaseException and passes through
+            log.exception("H3 Magic Prompt failed, prompt unchanged")
+            why = why + ["failed: %s" % str(e)[:200]]
+            line = align.replace(video_enhancer.LAST_SHOT, "[Shot 1]")
+            text = (line + "\n\n" if line else "") + prompt
+        finally:
+            if server:
+                server.stop()
+            _log_caption(prompt, seed, n_images, False, "h3-video", outputs, why, text, time.time() - t0)
+        return io.NodeOutput(text)
+
+
 def _log_caption(prompt, seed, n_images, keep_words, backend, raw, retries, caption, seconds):
     if not LOG:
         return
@@ -311,7 +363,7 @@ def _log_caption(prompt, seed, n_images, keep_words, backend, raw, retries, capt
 class IdeogramMagicFastExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [Ideogram46MagicPromptFast]
+        return [Ideogram46MagicPromptFast, H3MagicPrompt]
 
 
 async def comfy_entrypoint() -> IdeogramMagicFastExtension:

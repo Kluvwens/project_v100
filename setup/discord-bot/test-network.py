@@ -1101,6 +1101,21 @@ async def main():
            and log_of(j.id)[0]["outcome"] == "done")
         bot.running.clear()
 
+    v = {"prompt": "the dog runs closer", "seconds": 5, "shape": "landscape", "seed": 7, "first_frame": "a.png", "last_frame": "b.png"}
+    plain, magic = bot.graphs.video(v), bot.graphs.video({**v, "magic_prompt": True})
+    ok("without magic_prompt the video graph has no rewrite",
+       not any(n["class_type"] == "H3MagicPrompt" for n in plain.values())
+       and plain["cond"]["inputs"]["prompt"].endswith("\n\nthe dog runs closer"))
+    node = magic.get("magic", {}).get("inputs", {})
+    ok("magic_prompt rewrites the plain prompt, sees both cropped pictures and places the end image in the last shot",
+       magic["cond"]["inputs"]["prompt"] == ["magic", 0] and node["prompt"] == "the dog runs closer"
+       and node["first_frame"] == ["first_fit", 0] and node["last_frame"] == ["last_fit", 0]
+       and "<Picture 2> (from [Shot LAST])" in node["align"])
+    ok("magic_prompt leaves H3-format prompts, styles and references alone",
+       not bot.graphs.video_magic({**v, "magic_prompt": True, "prompt": "[Shot 1] A dog."})
+       and not bot.graphs.video_magic({**v, "magic_prompt": True, "style": True})
+       and not bot.graphs.video_magic({**v, "magic_prompt": True, "refs": [{}]}))
+
     print(f"\nall {len(passed)} checks passed")
 
 
