@@ -15,17 +15,17 @@ Blocks (python3 qwen4_bench.py BLOCK --label L):
   longctx  facts and a 3-part trail hidden in ~32k / ~64k / ~120k-token logs
 Results: ~/llm/bench/out/<label>/<block>-<effort>.jsonl (resumable: finished ids are skipped).
 Between items the script steps aside for the Discord bot: when a big-lane job is queued it stops the LLM, waits for
-the bot to finish, then restarts the LLM with $BENCH_START.
+the bot to finish, then restarts the LLM with BENCH_MODEL and BENCH_ARGS.
 """
 import argparse
 import json
 import os
 import random
 import re
-import resource
+from pathlib import Path
+import hashlib
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +34,9 @@ URL = "http://127.0.0.1:8080"
 HOME = os.path.expanduser("~")
 DATA = f"{HOME}/llm/bench/data"
 STATE = f"{HOME}/discord-bot/state.json"
-CODE_PY = f"{HOME}/ComfyUI/venv/bin/python"  # has numpy, which the EvalPlus tests import
+# Source checkout: setup/qwen4-bench. Server: ~/llm/bench, grader next to ~/llm-qual-eval.py.
+sys.path.extend([str(Path(__file__).resolve().parents[1]), HOME])
+import grade_sandbox
 LIMIT = 0
 
 SAMPLER = {
@@ -52,10 +54,8 @@ def log(*a):
 
 # ---------------------------------------------------------------- bot courtesy
 def big_jobs():
-    try:
-        return [j for j in json.load(open(STATE)).get("jobs", []) if j.get("lane") == "big"]
-    except Exception:
-        return []
+    with open(STATE) as f:
+        return [j for j in json.load(f)["jobs"] if j.get("lane", "big") == "big"]
 
 
 def healthy():
@@ -70,17 +70,19 @@ def maybe_yield():
     if not big_jobs():
         return
     log(f"bot has {len(big_jobs())} big-lane job(s): stopping the LLM until they finish")
-    subprocess.run(["tmux", "kill-session", "-t", "=llm"], check=False)
+    owner = subprocess.check_output(["tmux", "show-environment", "-t", "=llm", "V100_RUN_ID"], text=True)
+    if owner.strip() != "V100_RUN_ID=" + os.environ["V100_RUN_ID"]:
+        raise RuntimeError("refusing to stop another session")
+    subprocess.run(["tmux", "kill-session", "-t", "=llm"], check=True)
     while big_jobs():
         time.sleep(20)
     time.sleep(90)  # let the bot deliver and settle
     while big_jobs():
         time.sleep(20)
-    subprocess.run(["tmux", "kill-session", "-t", "=comfy"], check=False)
-    time.sleep(3)
-    subprocess.run(os.environ["BENCH_START"], shell=True, check=True)
-    while not healthy():
-        time.sleep(5)
+    subprocess.run(["bash", os.path.expanduser("~/start-ninfer.sh"), os.environ["BENCH_MODEL"]],
+                   env={**os.environ, "EXTRA_ARGS": os.environ["BENCH_ARGS"]}, check=True)
+    if not healthy():
+        raise RuntimeError("ninfer failed readiness check")
     log("LLM back")
 
 
@@ -105,8 +107,8 @@ def chat(messages, effort, max_tokens=None, seed=1, **override):
         except Exception as e:
             log(f"request failed ({e}); retry {attempt + 1}")
             time.sleep(10)
-            while not healthy():
-                time.sleep(10)
+            if not healthy():
+                raise RuntimeError("ninfer offline after failed request") from e
     else:
         raise RuntimeError("request failed 3 times")
     m = d["choices"][0]["message"]
@@ -130,9 +132,32 @@ def load(name):
 def run_items(path, items, fn):
     if LIMIT:
         items = items[:LIMIT]
+    expected = [it["id"] for it in items]
+    if not expected or len(set(expected)) != len(expected):
+        raise ValueError("missing or duplicate dataset IDs")
+    manifest = Path(path + ".manifest.json")
+    model = os.environ.get("BENCH_MODEL")
+    if not model:
+        raise ValueError("set BENCH_MODEL to the served artifact for reproducible runs")
+    signature = {"model": str(Path(model).resolve()), "model_bytes": os.stat(model).st_size,
+                 "model_mtime": os.stat(model).st_mtime_ns, "sampler": SAMPLER,
+                 "dataset": hashlib.sha256(json.dumps(items, sort_keys=True, default=lambda _: None).encode()).hexdigest(),
+                 "script": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "ids": expected}
+    if manifest.exists():
+        if json.loads(manifest.read_text()) != signature:
+            raise ValueError(f"run inputs changed for {path}, choose a fresh label")
+    elif os.path.exists(path):
+        raise ValueError(f"unverified existing output {path}, choose a fresh label")
+    else:
+        with manifest.open("x") as f:
+            json.dump(signature, f)
     done = set()
     if os.path.exists(path):
-        done = {json.loads(l)["id"] for l in open(path, encoding="utf-8")}
+        with open(path, encoding="utf-8") as f:
+            rows = [json.loads(line)["id"] for line in f]
+        done = set(rows)
+        if len(done) != len(rows) or not done.issubset(expected):
+            raise ValueError("duplicate or unexpected result IDs")
     todo = [it for it in items if it["id"] not in done]
     log(f"{os.path.basename(path)}: {len(done)} done, {len(todo)} to go")
     with open(path, "a", encoding="utf-8") as f:
@@ -211,27 +236,19 @@ def extract_code(text, entry_point):
     return blocks[-1] if blocks else text
 
 
-def limit():
-    resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
-
-
 def grade_code(it, code):
     prog = it["prompt"] + "\n    pass\n\n" + code + "\n\n" + it["test"] + f"\n\ncheck({it['entry_point']})\n"
-    with tempfile.TemporaryDirectory() as d:
-        p = os.path.join(d, "t.py")
-        open(p, "w", encoding="utf-8").write(prog)
-        try:
-            r = subprocess.run([CODE_PY, "-I", p], cwd=d, capture_output=True, text=True, timeout=120,
-                               preexec_fn=limit)
-            return r.returncode == 0, (r.stderr or "")[-400:]
-        except subprocess.TimeoutExpired:
-            return False, "timeout"
+    [(message, ok)] = grade_sandbox.grade("humaneval", prog, seconds=120)
+    return ok, "" if ok else message[:400]
 
 
 def block_code(out, effort):
-    pool = ThreadPoolExecutor(6)
+    grade_sandbox.check_runtime()
     path = f"{out}/code-{effort}.jsonl"
-    items = {it["id"]: it for it in load("humaneval")}
+    dataset = load("humaneval")
+    items = {it["id"]: it for it in dataset}
+    if len(items) != len(dataset):
+        raise ValueError("duplicate HumanEval ID")
 
     def fn(it):
         prompt = ("Complete the following Python function. Reply with the complete function, including its signature "
@@ -243,13 +260,15 @@ def block_code(out, effort):
     # grade everything that has no grade yet (CPU only)
     recs = [json.loads(l) for l in open(path, encoding="utf-8")]
     todo = [r for r in recs if "correct" not in r]
-    futs = {r["id"]: pool.submit(grade_code, items[r["id"]], r["code"]) for r in todo}
-    for r in recs:
-        if r["id"] in futs:
-            r["correct"], r["err"] = futs[r["id"]].result()
-    with open(path, "w", encoding="utf-8") as f:
+    with ThreadPoolExecutor(3) as pool:
+        futs = {r["id"]: pool.submit(grade_code, items[r["id"]], r["code"]) for r in todo}
+        for r in recs:
+            if r["id"] in futs:
+                r["correct"], r["err"] = futs[r["id"]].result()
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
         for r in recs:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    os.replace(path + ".tmp", path)
     log(f"code-{effort}: {sum(r['correct'] for r in recs)}/{len(recs)}")
 
 

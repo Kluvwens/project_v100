@@ -12,6 +12,7 @@ captures SSE streaming throughput + reasoning/content separately, runs automated
 to JSON for side-by-side human qualitative review.
 """
 import argparse
+import grade_sandbox
 import base64
 import json
 import os
@@ -383,24 +384,6 @@ HARD_CASES = [
 ]
 
 
-def _within(seconds, fn):
-    """fn() or None if it runs longer than `seconds` (SIGALRM: Linux, main thread). Keeps a slow model answer from
-    hanging the eval."""
-    import signal
-
-    def _raise(*_):
-        raise TimeoutError
-    old = signal.signal(signal.SIGALRM, _raise)
-    signal.alarm(seconds)
-    try:
-        return fn()
-    except TimeoutError:
-        return None
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
-
-
 def _last_match(pattern, text):
     found = re.findall(pattern, text, re.I | re.M)
     return found[-1].strip().strip("*`.").lower() if found else None
@@ -416,38 +399,8 @@ def score_hard(cid, content):
         for who, want in (("A", "knight"), ("B", "knave"), ("C", "knave"), ("D", "knight")):
             got = _last_match(rf"^\W*{who}\W*:\s*\**\s*(knight|knave)", content)
             checks.append((f"{who}={want}", got == want))
-    elif cid == "hard_code_minwindow":
-        try:
-            ns = {}
-            exec(extract_python_block(content), ns)
-            f = ns["min_window"]
-            cases = [("ADOBECODEBANC", "ABC", "BANC"), ("a", "aa", ""), ("aa", "aa", "aa"), ("abc", "", ""),
-                     ("bba", "ab", "ba"), ("cabwefgewcwaefgcf", "cae", "cwae"), ("abab", "ab", "ab"),
-                     ("aaflslflsldkalskaaa", "aaa", "aaa"), ("xyz", "q", "")]
-            bad = [(s, t) for s, t, want in cases if f(s, t) != want]
-            big = "ab" * 50000 + "c"
-            ok_big = _within(3, lambda: f(big, "abc")) == "abc"
-            checks.append((f"cases_pass{'' if not bad else ':' + repr(bad[:2])}", not bad))
-            checks.append(("linear_time_100k", ok_big))
-        except Exception as e:
-            checks.append((f"exec_fail:{type(e).__name__}:{e}"[:120], False))
-            checks.append(("linear_time_100k", False))
-    elif cid == "hard_code_expr":
-        try:
-            ns = {}
-            code = extract_python_block(content)
-            uses_eval = bool(re.search(r"\b(eval|exec)\s*\(|\bimport\s+ast|\bfrom\s+ast\b", code))
-            exec(code, ns)
-            f = ns["eval_expr"]
-            cases = [("1 + 2 * 3", 7), ("(1+2)*3", 9), ("-(2+3)*2", -10), ("7/-2", -3), ("-7/2", -3), ("2*-3", -6),
-                     ("10 - 2 - 3", 5), ("2*(3+(4-1))/3", 4), ("- -3", 3), ("8/3*3", 6), ("100/10/5", 2),
-                     ("  42  ", 42), ("-(-(-1))", -1), ("1-(2-(3-(4-5)))", 3)]
-            bad = [s for s, want in cases if f(s) != want]
-            checks.append((f"cases_pass{'' if not bad else ':' + repr(bad[:3])}", not bad))
-            checks.append(("no_eval_or_ast", not uses_eval))
-        except Exception as e:
-            checks.append((f"exec_fail:{type(e).__name__}:{e}"[:120], False))
-            checks.append(("no_eval_or_ast", False))
+    elif cid in ("hard_code_minwindow", "hard_code_expr"):
+        checks = grade_sandbox.grade(cid, extract_python_block(content))
     elif cid == "hard_acrostic":
         lines = [l.strip() for l in content.strip().splitlines() if l.strip()]
         checks.append((f"5_lines({len(lines)})", len(lines) == 5))
@@ -712,49 +665,8 @@ def score_case(cid, content):
         checks.append(("Ben=Storage,Water", bool(re.search(r"ben\s*:\s*storage\s*,\s*water", low))))
         checks.append(("Chloe=CUDA,Coffee", bool(re.search(r"chloe\s*:\s*cuda\s*,\s*coffee", low))))
         checks.append(("Devon=Vision,Tea", bool(re.search(r"devon\s*:\s*vision\s*,\s*tea", low))))
-    elif cid == "code_lru_ttl":
-        code = extract_python_block(content)
-        ns = {}
-        try:
-            exec(code, ns)
-            cls = ns["TTLLRUCache"]
-            t = [100.0]
-            now = lambda: t[0]
-            c = cls(2, now_fn=now)
-            c.put("a", 1, ttl=5.0)
-            c.put("b", 2, ttl=10.0)
-            assert c.get("a") == 1 and len(c) == 2
-            c.put("c", 3)  # b is LRU (a was just accessed) -> evict b
-            assert c.get("b") is None and c.get("a") == 1 and c.get("c") == 3
-            t[0] = 105.0  # a expires at 105.0 (now < expires_at is False)
-            assert c.get("a") is None and len(c) == 1
-            c.put("d", 4, ttl=10.0)  # should NOT evict c because a expired
-            assert c.get("c") == 3 and c.get("d") == 4 and len(c) == 2
-            c.put("c", 30, ttl=0)  # ttl <= 0 deletes existing key
-            assert c.get("c") is None and len(c) == 1
-            checks.append(("unit_tests_pass", True))
-        except Exception as e:
-            checks.append((f"unit_tests_fail:{type(e).__name__}:{e}", False))
-    elif cid == "code_debug":
-        code = extract_python_block(content)
-        ns = {}
-        try:
-            exec(code, ns)
-            fge = ns["find_first_ge"]
-            ma = ns["make_adders"]
-            assert fge([1, 3, 5, 7], 4) == 2
-            assert fge([1, 3, 5, 7], 1) == 0
-            assert fge([1, 3, 5, 7], 7) == 3
-            assert fge([1, 3, 5, 7], 8) == -1
-            assert fge([], 1) == -1
-            assert fge([2, 2, 2], 2) == 0
-            fns1, n1 = ma([2, 3, 5])
-            assert [f(10) for f in fns1] == [20, 30, 50] and n1 == 1
-            fns2, n2 = ma([4, 6])
-            assert [f(10) for f in fns2] == [40, 60] and n2 == 1
-            checks.append(("unit_tests_pass", True))
-        except Exception as e:
-            checks.append((f"unit_tests_fail:{type(e).__name__}:{e}", False))
+    elif cid in ("code_lru_ttl", "code_debug"):
+        checks = grade_sandbox.grade(cid, extract_python_block(content))
     elif cid == "instr_strict_json":
         raw = content.strip()
         checks.append(("no_markdown_fences", not raw.startswith("```")))
@@ -833,6 +745,7 @@ def main():
     if args.self_check:
         check_hard_answers()
         return
+    grade_sandbox.check_runtime()
     extra = json.loads(args.extra) if args.extra else None
     cases = {"base": CASES, "hard": HARD_CASES, "all": CASES + HARD_CASES}[args.suite]
 
@@ -857,8 +770,7 @@ def main():
             except Exception as e:
                 res = {"prompt_n": 0, "gen_n": 0, "pp_ts": 0.0, "tg_ts": 0.0, "wall_s": 0.0, "reasoning_chars": 0,
                        "finish_reason": f"error:{e}", "content": "", "reasoning_preview": ""}
-            # executed model code can loop forever: give scoring 30 s, then score it as if empty (all checks fail)
-            sc = _within(30, lambda: score_case(c["id"], res["content"])) or score_case(c["id"], "")
+            sc = score_case(c["id"], res["content"])
             tot_pass += sc["passed"]
             tot_checks += sc["total"]
             failed = [name for name, ok in sc["checks"] if not ok]
@@ -888,8 +800,11 @@ def main():
             tot_checks += 2
 
     print(f"=== TOTAL SCORE ({args.label}): {tot_pass}/{tot_checks} ===", flush=True)
-    with open(args.json_out, "w", encoding="utf-8") as f:
+    with open(args.json_out + ".tmp", "w", encoding="utf-8") as f:
         json.dump({"label": args.label, "model": model, "total_passed": tot_pass, "total_checks": tot_checks, "results": out_rows}, f, indent=2)
+    if any((r.get("finish_reason") or "").startswith("error:") or "error" in r for r in out_rows):
+        raise SystemExit("incomplete suite, retained temporary results")
+    os.replace(args.json_out + ".tmp", args.json_out)
 
 
 if __name__ == "__main__":
