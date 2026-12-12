@@ -30,6 +30,17 @@ Kept on purpose: pause, resume and the character adapter are owner-only (the REA
 
 Offline suites: 139 bot, 11 caption and 7 fan checks. Live after the restart: a small non-GPU job on both ComfyUIs, following up a finished job, a 23.976 fps clip frame for frame, a caption with the same text quoted twice, and setting an unconfigured fan port. The Discord commands, the damaged queue file and the umask after a reboot were only tested offline. Previous files are in `~/v100-deep-1212/before/` on the server.
 
+## Third audit on December 12
+
+Four findings of the [audit of December 12](AUDIT-2026-12-12.md) were fixed and deployed at 06:07 UTC. The others were left: they need a hand-edited state file, a song without audio or similar.
+
+- **`/cancel`:** a running job left `state.json` before ComfyUI had confirmed the cancel, so a restart at that moment lost track of it. It now stays, marked as cancelled, until it ends. It isn't posted. A job cancelled before it was sent is still dropped at once.
+- **ComfyUI errors:** a 5xx answer to a new job fails it at once with the error. Since the first deployment it took 12 seconds and hid the reason.
+- **Fan failsafe:** cron waits 90 seconds without a status update again, not 10, and a clock set back no longer triggers it.
+- **Captions:** a photo among the objects of a scene no longer doubles the illustration prefix.
+
+Offline suites: 144 bot, 12 caption and 8 fan checks. Live after the restart: both ComfyUIs and the bot up without errors, the fan status healthy and one caption in 18 seconds. The four cases themselves were only tested offline. Previous files are in `~/v100-neon-1212/before/` on the server.
+
 ## Verified on the server
 
 - Both ComfyUI lanes started with the admission guard and Qwen3-VL as the default caption backend. The locked lanes returned HTTP 503 to an empty submission. Four stale Magic Prompt workflows were regenerated. All 48 generated workflows on each lane match the current schema.
