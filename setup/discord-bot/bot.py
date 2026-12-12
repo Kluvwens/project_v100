@@ -389,19 +389,31 @@ def save_state():
             log.warning("pending cleanup: %s", exc)
 
 
+def read_state():
+    """The saved queue. A damaged state.json must not keep the bot offline (systemd would restart it forever): keep
+    the file for a look and go on with the previous save, or with an empty queue if that one is damaged too."""
+    for path in (STATE, STATE + ".previous"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                state = json.load(f)
+            if not isinstance(state.get("jobs"), list):
+                raise ValueError("no job list")
+            return state
+        except FileNotFoundError:
+            if path == STATE:
+                return {}  # first start
+        except (ValueError, AttributeError) as exc:
+            kept = f"{path}.damaged-{uuid.uuid4().hex}"
+            os.replace(path, kept)
+            log.error("%s is damaged (%s), kept as %s", path, exc, kept)
+    return {}
+
+
 async def restore(client):
     """Put the jobs saved by the previous bot process back in the queue. The one that was running goes first;
     if ComfyUI already has it, run_job waits for it instead of queueing it again."""
     global next_id, paused, char_adapter
-    try:
-        with open(STATE, encoding="utf-8") as f:
-            state = json.load(f)
-        if not isinstance(state.get("jobs"), list):
-            raise ValueError("invalid saved jobs")
-    except FileNotFoundError:
-        state = {}
-    except (ValueError, AttributeError) as exc:
-        raise RuntimeError(f"Damaged {STATE}, refusing to overwrite it. Inspect {STATE}.previous") from exc
+    state = read_state()
     repair_log_tail()
     # job numbers keep counting across restarts, so the Again button can find a job in jobs.jsonl by number
     records = logged_jobs()
@@ -458,8 +470,6 @@ async def restore(client):
                   prompt_id=rec.get("prompt_id"), client_id=rec.get("client_id"), created=rec["created"])
         job.request_id = rec.get("request_id") or job.request_id
         # a job already sent to ComfyUI must be followed on that card; state.json from before the lanes = the big one
-        if job.prompt_id and rec.get("lane", "big") not in comfies:
-            raise RuntimeError(f"saved job #{job.id} needs the missing {rec['lane']} lane")
         if rec.get("lane") in comfies:
             job.lane = rec["lane"]
         elif not job.prompt_id:
@@ -718,7 +728,8 @@ async def start_comfy(lane):
     if not script or not os.path.exists(script):
         return False
     log.info("starting the %s ComfyUI with %s", lane, script)
-    proc = await asyncio.create_subprocess_exec("bash", script, stdout=asyncio.subprocess.PIPE,
+    # the bot's private umask must not reach ComfyUI's files, nor the tmux server if this is what starts it
+    proc = await asyncio.create_subprocess_exec("bash", script, umask=0o022, stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.STDOUT)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), 240)
@@ -864,7 +875,8 @@ async def run_job(job):
             # references add tokens (a reference video ~3.5x per step)
             timeout = TIMEOUTS["video"][job.params["seconds"]] * (2 if job.params.get("refs") else 1)
         if resume:
-            timeout = max(0.1, timeout - max(0, time.time() - job.started))
+            # at least a minute: the bot may have been down past the deadline while ComfyUI worked on it
+            timeout = max(60, timeout - max(0, time.time() - job.started))
         files = await comfy.run(graph, on_queued, on_progress, timeout, resume, timing=job.comfy_timing,
                                 on_submitting=on_submitting)
     except Interrupted:
@@ -1805,22 +1817,25 @@ async def song(interaction: discord.Interaction, style: app_commands.Range[str, 
 
 @bot.tree.command(name="queue", description="See what's running and waiting")
 async def show_queue(interaction: discord.Interaction):
+    def visible(j):  # only the caller sees the reply: show them this channel and their own jobs, the owner everything
+        return j.channel.id == interaction.channel.id or j.user.id == interaction.user.id or owner_only(interaction)
+
     sections = []
     for lane in comfies:
         lines = []
         job = running.get(lane)
-        if job and job.channel.id != interaction.channel.id:
+        if job and not visible(job):
             lines.append("▶️ Busy in another channel")
         elif job:
             elapsed = int(time.time() - job.started) if job.started else 0
             lines.append(f"▶️ **#{job.id}** {job.user.display_name} · {job.kind} · {job.phase} · "
                          f"{elapsed // 60}:{elapsed % 60:02d}")
         waiting = [j for j in queue if lane_of(j) == lane]
-        hidden = sum(j.channel.id != interaction.channel.id for j in waiting)
+        hidden = sum(not visible(j) for j in waiting)
         if hidden:
             lines.append(f"{hidden} waiting elsewhere")
         for i, j in enumerate(waiting, 1):
-            if j.channel.id != interaction.channel.id:
+            if not visible(j):
                 continue
             lines.append(f"{i}. **#{j.id}** {j.user.display_name} · {j.kind} · {safe(clip(j.params['prompt'], 60))}")
         if len(comfies) > 1:
@@ -1835,8 +1850,9 @@ async def show_queue(interaction: discord.Interaction):
 @app_commands.describe(job="Job number, like 12 for #12")
 async def cancel(interaction: discord.Interaction, job: int | None = None):
     mine = [j for j in sorted(active() + queue, key=lambda j: j.id)
-            if (j.channel.id == interaction.channel.id or owner_only(interaction))
-            and ((job is None and j.user.id == interaction.user.id) or j.id == job)]
+            if (job is None and j.user.id == interaction.user.id)
+            or (j.id == job and (interaction.user.id == j.user.id or j.channel.id == interaction.channel.id
+                                 or owner_only(interaction)))]
     target = mine[-1] if mine else None
     if not target:
         return await interaction.response.send_message("No job of yours to cancel.", ephemeral=True)
@@ -1847,8 +1863,8 @@ async def cancel(interaction: discord.Interaction, job: int | None = None):
         return await answer(interaction, "That job already finished.")
     if target.finalizing:
         return await answer(interaction, "That job is already finishing.")
-    if target.cancelled:
-        return await answer(interaction, f"Already cancelling #{target.id}.")
+    if target.cancelled and not target.prompt_id:
+        return await answer(interaction, f"Already cancelling #{target.id}.")  # else ask ComfyUI again below
     if target in queue:
         if target.prompt_id:
             # A restored job can already be running remotely. Keep its state durable
@@ -1875,7 +1891,7 @@ async def cancel(interaction: discord.Interaction, job: int | None = None):
         try:
             await comfies[target.lane].cancel(target.prompt_id)
         except (ComfyError, *NET_ERRORS):
-            return await answer(interaction, f"Couldn't confirm cancellation of #{target.id}.")
+            return await answer(interaction, f"Couldn't confirm cancellation of #{target.id}. Try again in a moment.")
     await answer(interaction, f"Cancelling #{target.id}.")
 
 

@@ -240,7 +240,7 @@ def _t2i_once(chat, prompt, width, height, seed, last):
                                   "ground, walls or sky, in scene-wide natural light.")
     comp["elements"] = [{k: e[k] for k in [*ideo.ELEMENT_KEYS, *e] if k in e and k != "bbox"}
                         for e in comp.get("elements", [])]
-    requested = quoted(prompt)
+    requested = list(dict.fromkeys(quoted(prompt)))  # the same text quoted twice is one request
     for e in comp["elements"]:
         if e["type"] == "text":
             actual = e.get("text", "")

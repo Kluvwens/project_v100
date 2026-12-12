@@ -173,7 +173,7 @@ def on_signal(signum, frame):
 def validate_config(config):
     ports = set()
     for key in ("interval_s", "down_hold_s", "down_step", "stall_rpm", "stall_s", "override_max_temp"):
-        if not math.isfinite(config[key]) or config[key] <= 0:
+        if not math.isfinite(config[key]) or config[key] < 0 or (config[key] == 0 and key != "down_hold_s"):
             raise ValueError(f"invalid {key}")
     if not config["cards"]:
         raise ValueError("missing cards")
@@ -189,13 +189,13 @@ def validate_config(config):
     return ports
 
 
-def manual_override(now, ports):
+def manual_override(now):
     try:
         ov = load_json(OVERRIDE)
         if not ov or not math.isfinite(ov["until"]) or ov["until"] <= now:
             return None
         for key, d in ov["duty"].items():
-            if (key != "all" and int(key) not in ports) or type(d) is not int or not 0 <= d <= 100:
+            if (key != "all" and not 1 <= int(key) <= arctic.NUM) or type(d) is not int or not 0 <= d <= 100:
                 raise ValueError("invalid port or duty")
         return ov
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
@@ -224,9 +224,6 @@ def main():
                 if m != cfg_mtime:
                     new = load_json(CONFIG)
                     ports = validate_config(new)
-                    if cfg and ({k: (c["uuid"], c["channels"]) for k, c in new["cards"].items()} !=
-                                {k: (c["uuid"], c["channels"]) for k, c in cfg["cards"].items()}):
-                        raise ValueError("restart required for wiring changes")
                     cfg, cfg_mtime = new, m
                     all_fan_channels = ports
                     log("config loaded: " + ", ".join(
@@ -250,7 +247,7 @@ def main():
                 log("nvidia-smi failed: %r" % e)
                 temps = {}
 
-            ov = manual_override(time.time(), all_fan_channels)
+            ov = manual_override(time.time())
             hottest = max((temps.get(c["uuid"], {}).get("max") or 999 for c in cfg["cards"].values()), default=999)
             ov_active = bool(ov and rpm) and hottest <= cfg["override_max_temp"]
 

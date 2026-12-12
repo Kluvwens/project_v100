@@ -229,7 +229,7 @@ class Comfy:
                     await self.cancel(pid)
                 except (aiohttp.ClientError, TimeoutError, ComfyError):
                     raise ComfyError("timed out, cancellation could not be confirmed") from exc
-            raise ComfyError(f"timed out after {timeout:g} seconds") from exc
+            raise ComfyError(f"timed out after {max(1, round(timeout / 60))} min") from exc
 
         timing.done()
         if not entry:

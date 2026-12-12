@@ -39,8 +39,8 @@ def fan_ports():
 def write_override(duty, minutes, why, ports=None):
     if not 0 <= duty <= 100 or not math.isfinite(minutes) or minutes <= 0:
         raise ValueError("expected duty 0..100 and a positive finite duration")
-    if ports and not set(ports).issubset(fan_ports()):
-        raise ValueError("select configured fan ports only")
+    if ports and not all(1 <= p <= arctic.NUM for p in ports):  # any port: a new fan is tried out before it's configured
+        raise ValueError("fan ports are 1..%d" % arctic.NUM)
     ov = {"duty": {str(p): duty for p in ports} if ports else {"all": duty},
           "until": time.time() + minutes * 60, "why": why}
     tmp = OVERRIDE + ".tmp"

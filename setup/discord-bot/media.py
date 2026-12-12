@@ -116,6 +116,7 @@ def video(data, max_frames, max_pixels):
         def emit(frame, until):
             # A frame is visible from its PTS until the next PTS. A future frame
             # must not replace an earlier one when expanding low-rate footage.
+            # Times round to the nearest output frame: 23.976 fps film then stays one to one.
             nonlocal n
             until = min(max_frames, until)
             if n >= until:
@@ -144,7 +145,7 @@ def video(data, max_frames, max_pixels):
                     out.width, out.height, out.pix_fmt = w, h, "yuv420p"
                 elapsed = frame.time - start if frame.time is not None else end
                 if previous is not None:
-                    emit(previous, math.ceil(elapsed * FPS - 1e-6))
+                    emit(previous, math.floor(elapsed * FPS + 0.5))
                     if n >= max_frames:
                         break
                 duration = (float(frame.duration * frame.time_base)
@@ -155,7 +156,9 @@ def video(data, max_frames, max_pixels):
                 raise MediaError("has no frames.")
             emit(previous, round(end * FPS))
         except av.FFmpegError as exc:
-            raise MediaError("couldn't be decoded. Try an MP4 or WebM file.") from exc
+            if previous is None:
+                raise MediaError("couldn't be decoded. Try an MP4 or WebM file.") from exc
+            emit(previous, round(end * FPS))  # damaged further on: use the part before it
         for p in out.encode():
             dst.mux(p)
     seconds = n / FPS

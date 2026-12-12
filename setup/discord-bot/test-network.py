@@ -698,8 +698,45 @@ async def main():
     await bot.show_queue.callback(a)
     ok("queue hides other channels and fits every page",
        fits(pages(a)) and "private" not in "".join(pages(a)) and len(pages(a)) > 1)
+    owner = interaction_for(uid=next(iter(bot.ADMIN_IDS)), channel=1)
+    await bot.show_queue.callback(owner)
+    ok("...the owner sees every job", "private marker" in "".join(pages(owner)) and "private user" in "".join(pages(owner)))
+    mine = interaction_for(uid=bot.queue[0].user.id, channel=999)
+    await bot.show_queue.callback(mine)
+    ok("...and everyone their own jobs from anywhere", "private marker" in "".join(pages(mine)))
     bot.queue.clear()
     bot.running.clear()
+
+    j = make_job(160)
+    bot.queue.append(j)
+    other = interaction_for(uid=5, channel=999)
+    other.response.defer = AsyncMock()
+    await bot.cancel.callback(other, j.id)
+    ok("a stranger elsewhere can't cancel a job", j in bot.queue and not j.cancelled)
+    mine = interaction_for(uid=j.user.id, channel=999)
+    mine.response.defer = AsyncMock()
+    mine.response.is_done = lambda: True
+    await bot.cancel.callback(mine, j.id)
+    ok("your own job can be cancelled from another channel", j not in bot.queue and j.cancelled)
+    j = make_job(161)
+    j.prompt_id, bot.running["small"], j.lane = "slow", j, "small"
+    server = MagicMock()
+    server.cancel = AsyncMock(side_effect=[TimeoutError(), None])
+    with patch.dict(bot.comfies, {"small": server}):
+        await bot.cancel.callback(mine, j.id)
+        await bot.cancel.callback(mine, j.id)
+    ok("an unconfirmed cancel can be repeated", server.cancel.await_count == 2 and "Cancelling #161" in pages(mine)[-1])
+    bot.running.clear()
+
+    good = {"next_id": 900, "paused": False, "jobs": []}
+    for current, previous, want in ((b"", json.dumps(good).encode(), good), (b'{"jobs"', b"\x00\x00", {}), (b"[]", None, {})):
+        with tempfile.TemporaryDirectory() as d, patch.object(bot, "STATE", os.path.join(d, "state.json")):
+            Path(bot.STATE).write_bytes(current)
+            if previous is not None:
+                Path(bot.STATE + ".previous").write_bytes(previous)
+            ok(f"damaged state {current!r}: goes on and keeps the file", bot.read_state() == want
+               and any(p.read_bytes() == current for p in Path(d).glob("state.json.damaged-*")))
+
     a = interaction_for()
     gate = asyncio.Event()
 
@@ -768,6 +805,46 @@ async def main():
             ok(f"rerun stays in the original channel #{num}", submit.await_count == 1)
     ok("no edit button without a delivered attachment",
        all(type(c).__name__ != "EditThis" for c in bot.result_view(j, has_media=False).children))
+
+    # film rate: one output frame per source frame; a clip damaged further on is used up to there
+    from fractions import Fraction
+    from PIL import Image
+    buf = io.BytesIO()
+    with av.open(buf, "w", format="mp4") as v:
+        stream = v.add_stream("libx264", rate=Fraction(24000, 1001))
+        stream.width = stream.height = 64
+        stream.pix_fmt, stream.gop_size, stream.options = "yuv420p", 12, {"crf": "5"}
+        for i in range(96):
+            for p in stream.encode(av.VideoFrame.from_image(Image.new("L", (64, 64), 20 + 2 * i).convert("RGB"))):
+                v.mux(p)
+        for p in stream.encode():
+            v.mux(p)
+
+    def grays(data):
+        with av.open(io.BytesIO(data)) as v:
+            return [f.to_image().convert("L").getpixel((32, 32)) for f in v.decode(video=0)]
+    shown = grays(bot.media.video(buf.getvalue(), 240, 10 ** 6)[0])
+    ok("23.976 fps stays frame for frame", len(shown) == 96
+       and all(abs(x - y) <= 1 for x, y in zip(shown, grays(buf.getvalue()))))
+    real_open = av.open
+
+    class Damaged:
+        """A source whose decoder fails after 60 frames."""
+        def __init__(self, src):
+            self.src, self.streams = src, src.streams
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            self.src.close()
+        def decode(self, stream):
+            for i, frame in enumerate(self.src.decode(stream)):
+                if i == 60:
+                    raise av.error.InvalidDataError(1, "damaged")
+                yield frame
+    with patch.object(bot.media.av, "open", lambda f, *a, **k: real_open(f, *a, **k) if a else Damaged(real_open(f))), \
+            patch.object(bot.media, "_wav", return_value=None):
+        part = bot.media.video(buf.getvalue(), 240, 10 ** 6)[0]
+    ok("a clip damaged further on is used up to there", len(grays(part)) == 60)
 
     for rate in (12, 24, 30, 60):
         buf = io.BytesIO()
@@ -934,8 +1011,19 @@ async def main():
     c.run = AsyncMock(return_value=[("image.png", b"data")])
     with patch.dict(bot.comfies, {"big": c}), patch.object(bot.graphs, "image", side_effect=AssertionError):
         await bot.run_job(j)
+    late = make_job(198)
+    late.prompt_id, late.client_id, late.started = "already-sent", "client", bot.time.time() - 10 ** 6
+    with patch.dict(bot.comfies, {"big": c}):
+        await bot.run_job(late)
+    ok("a job followed up long after its deadline still gets a minute", c.run.await_args.args[3] >= 60)
+    c.run.reset_mock()
+    with patch.dict(bot.comfies, {"big": c}), patch.object(bot.graphs, "image", side_effect=AssertionError):
+        j = make_job(199)
+        j.prompt_id, j.client_id = "already-sent", "client"
+        await bot.run_job(j)
     ok("resume follows existing prompt without rebuilding the graph or uploading files",
-       c.run.await_args.args[4] == ("already-sent", "client") and log_of(194)[0]["outcome"] == "done")
+       c.run.await_args.args[4] == ("already-sent", "client") and log_of(199)[0]["outcome"] == "done"
+       and log_of(194)[0]["outcome"] == "done")
 
     j = make_job(195)
     j.prompt_id, j.client_id = "restored", "client"

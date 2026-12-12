@@ -13,6 +13,23 @@ The operator did not want the scripts to behave differently. These went back to 
 
 Kept: the bot's queue, privacy and reconnect fixes, the fan controller changes, the caption truncation and cancel checks, the Ideogram cache fix and the verified backup transfer. The bot still treats a tmux session named `llm` or `benchllm` as a busy card, which also covers model loading. Lines below that mention the admission guard or locks describe the first deployment.
 
+## Deeper review on December 12, not deployed yet
+
+Everything left of the audit's changes was compared with the version before it. Fixed in the checkout:
+
+- **Reference videos:** 23.976 fps clips got a doubled first frame and ran one frame late. Clips with a damaged part were rejected, they are used up to that part again.
+- **Jobs after downtime:** a job whose deadline passed while the bot was down was cancelled after 0.1 seconds. It gets at least a minute again.
+- **`/cancel`:** works for your own jobs from any channel again, and can be repeated if ComfyUI didn't answer the first time.
+- **`/queue`:** shows your own jobs from any channel, and everything to the owner. Others' jobs in other channels stay hidden.
+- **Damaged `state.json`:** kept the bot offline in a restart loop. The bot now sets the file aside and uses the previous save. A saved job for a card that is no longer configured had the same effect.
+- **File permissions:** ComfyUI and tmux inherited the bot's private umask when the bot started them first after a reboot.
+- **Fans:** ports can be rewired in `fancurve.json` without a restart, and `fanctl.py set` accepts ports that aren't configured yet.
+- **Captions:** the same text quoted twice in different case than the caption caused needless retries.
+
+Kept on purpose: pause, resume and the character adapter are owner-only (the README always said so, guild admins could use them before). Fans go to 100 % when the controller stops reporting RPM or one of a card's two temperatures is missing.
+
+Offline suites: 139 bot, 11 caption and 7 fan checks. To deploy: `discord-bot/{bot,comfy,media,test-network}.py`, `fancurve/{fancurve,fanctl}.py` and `ideogram_magic_fast/prompt_enhancer.py`, then restart the bot, the fan service and both ComfyUIs.
+
 ## Verified on the server
 
 - Both ComfyUI lanes started with the admission guard and Qwen3-VL as the default caption backend. The locked lanes returned HTTP 503 to an empty submission. Four stale Magic Prompt workflows were regenerated. All 48 generated workflows on each lane match the current schema.

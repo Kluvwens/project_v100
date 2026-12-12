@@ -65,6 +65,24 @@ class FanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fan.validate_config(cfg)
 
+    def test_any_port_by_hand_and_live_rewiring(self):
+        with patch.object(fanctl, "OVERRIDE", fanctl.OVERRIDE + ".test"):
+            try:
+                fanctl.write_override(40, 1, "test", [3])  # not in fancurve.json yet
+                ov = fan.load_json(fanctl.OVERRIDE)
+                with patch.object(fan, "OVERRIDE", fanctl.OVERRIDE):
+                    self.assertEqual(fan.manual_override(ov["until"] - 30), ov)
+            finally:
+                fanctl.clear_override()
+        new = fan.load_json(fan.CONFIG)
+        new["cards"]["16GB"]["channels"], new["down_hold_s"] = [3, 4], 0
+        configs, stat = iter([fan.load_json(fan.CONFIG), new]), iter([1, 2])
+        with patch.object(fan, "load_json", lambda _: next(configs)), \
+                patch.object(fan.os, "stat", lambda _: SimpleNamespace(st_mtime=next(stat))):
+            rows, _ = self.run_loop([0, 0])
+        self.assertEqual([r["cards"]["16GB"]["channels"] for r in rows], [[6, 7], [3, 4]])
+        self.assertEqual([rows[1]["duty"][p - 1] for p in (3, 4, 6, 7)], [30, 30, 0, 0])
+
     def test_heartbeat_without_feedback(self):
         rows, _ = self.run_loop([0, 11])
         with patch.object(fanctl, "time", SimpleNamespace(time=lambda: 102, monotonic=lambda: 102)):
