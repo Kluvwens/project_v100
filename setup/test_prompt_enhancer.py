@@ -79,8 +79,18 @@ class PromptChecks(unittest.TestCase):
     def test_truncation(self):
         for r in [{"choices": [{"finish_reason": "length"}]}, {"truncated": True}, {"stop_type": "limit"}]:
             with patch.object(node.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(r).encode())):
-                with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                with self.assertRaisesRegex(ValueError, "Incomplete"):
                     node._post("http://localhost", {})
+
+    def test_truncation_is_retried(self):
+        def reply(reason):
+            return io.BytesIO(json.dumps({"choices": [{"finish_reason": reason, "message": {"content": response()}}]}).encode())
+        chat = node.EnhancerChat(types.SimpleNamespace(url="http://localhost"), 4096, 0.7, 20, 0.8)
+        with patch.object(node.urllib.request, "urlopen", side_effect=[reply("length"), reply("stop")]) as post:
+            cap, reasons = pe.caption(chat, "a park", 7)
+        self.assertIn("painted illustration", cap)
+        self.assertEqual([json.loads(c.args[0].data)["seed"] for c in post.call_args_list], [7, 1007])
+        self.assertIn("Incomplete", reasons[0])
 
     def test_cancel_cleans_up(self):
         with patch.object(node, "LlamaServer") as server, patch.object(node, "LOG", ""):

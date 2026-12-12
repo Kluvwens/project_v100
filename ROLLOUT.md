@@ -18,15 +18,19 @@
 - [The YuE2 check](setup/check-yue2.py) ran in a separate GPU process with the installed checkpoint. Eight comparisons covered one and two chunks, guidance scales 1 and 2, budget exhaustion and forced early stops. Maximum relative RMS error against stock acoustic conditioning for the same tokens was 0.001626. The test shortened the context in memory to move the boundary to eight tokens. Full-length audio and listening quality remain untested.
 - The bot restarted while both lanes were idle, logged in and reported no startup errors. The latest local snapshot is `server-backup/2026-12-11_232204_b3dabfc2` with 613 readable job records. Use this snapshot or the checkout for the current release. The V100 directory `~/v100-review-1211-2304/` contains the five-file manifest and the preceding bot files in `before/discord-bot/`. To revert only this follow-up, drain the queues, restore the five Python files listed in that manifest together and restart the bot. Keep live state and credentials in place.
 
-## Review fixes, not yet deployed
+## Review fixes
 
-A second review on December 11 (ET) found regressions in the deployed files. They are fixed in the checkout only:
+A second review on December 11 (ET) found regressions in the deployed files. These three were deployed at 04:53 UTC on December 12. Previous versions are in `~/v100-fixes-1211/before/` on the server:
 
 - `discord-bot/comfy.py`: with ComfyUI gone (crash, reboot, power cut) the bot retried a refused connection until the job's full timeout, 30 minutes or more, and held the card's queue. It now gives up after 30 seconds and the next job starts ComfyUI again.
 - `ideogram_magic_fast/prompt_enhancer.py`: explicit prompts without the word "nude" and "shirtless" prompts failed or were dressed.
 - `start-comfy.sh`: refused to start a stopped ComfyUI while the bot had jobs waiting for it.
 
-Offline suites after the fixes: 128 bot, 9 caption, 6 fan and 4 maintenance checks. To deploy, copy the three files while both queues are empty, then restart both ComfyUIs and the bot.
+Both ComfyUIs and the bot restarted without errors. Live, a "shirtless" caption that the earlier guard would have rejected completed in 12 seconds. The offline failure cases (dead ComfyUI, stopped ComfyUI with waiting jobs) were not repeated on the live services.
+
+**Not deployed yet:** `ideogram_magic_fast/__init__.py`. A caption that ran to the token limit (1 of 16 live test captions) failed the job instead of being retried on the next seed. To deploy, copy the file while both queues are empty and restart both ComfyUIs. The bot can keep running. The test files and a typo fix in `qwen4-bench/bench-common.sh` also differ from the server's copies, with no effect there.
+
+Offline suites after the fixes: 128 bot, 10 caption, 6 fan and 4 maintenance checks.
 
 The remaining sections describe recovery and future installations. No reinstall is required on this host.
 

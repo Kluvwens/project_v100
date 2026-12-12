@@ -96,7 +96,9 @@ def _post(url, body, timeout=600):
     reason = r["choices"][0].get("finish_reason") if "choices" in r else r.get("stop_type")
     log.info("Caption finish reason %s", reason)
     if reason in ("length", "limit") or r.get("stopped_limit") or r.get("truncated"):
-        raise RuntimeError("Incomplete caption. Shorten the prompt or raise the output limit.")
+        # ValueError: prompt_enhancer.caption retries those on the next seed. A caption that runs on to the token
+        # limit is usually a one-off of its seed (1 of 16 live on 2026-12-12, fine on the retry seed).
+        raise ValueError("Incomplete caption. Shorten the prompt or raise the output limit.")
     return r
 
 
