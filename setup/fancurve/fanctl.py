@@ -8,6 +8,7 @@
   fanctl.py failsafe               (cron) 100 % on every port if the service's status.json is stale
 """
 import json
+import math
 import os
 import sys
 import time
@@ -25,7 +26,7 @@ def status():
     try:
         with open(STATUS) as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
 
@@ -36,6 +37,10 @@ def fan_ports():
 
 
 def write_override(duty, minutes, why, ports=None):
+    if not 0 <= duty <= 100 or not math.isfinite(minutes) or minutes <= 0:
+        raise ValueError("expected duty 0..100 and a positive finite duration")
+    if ports and not set(ports).issubset(fan_ports()):
+        raise ValueError("select configured fan ports only")
     ov = {"duty": {str(p): duty for p in ports} if ports else {"all": duty},
           "until": time.time() + minutes * 60, "why": why}
     tmp = OVERRIDE + ".tmp"
@@ -61,8 +66,8 @@ def show():
     for name, c in st["cards"].items():
         t = c["temp"] or {}
         rpm = st["rpm"]
-        print("%-5s GPU %s C  HBM %s C  -> curve %s%%  duty %d%%  rpm %s" % (
-            name, t.get("gpu"), t.get("hbm"), c["target"], c["duty"],
+        print("%-5s GPU %s C  HBM %s C  -> curve %s%%  duty %s%%  rpm %s" % (
+            name, t.get("gpu"), t.get("hbm"), c["target"], "/".join(map(str, c.get("duties", [c["duty"]]))),
             " ".join("%d:%d" % (ch, rpm[ch - 1]) for ch in c["channels"]) if rpm else "?"))
     if st.get("override"):
         o = st["override"]
@@ -101,13 +106,25 @@ def sweep(settle):
         clear_override()
 
 
-def failsafe():
-    st = status()
-    if st and time.time() - st["time"] < STALE_S:
+def healthy(st):
+    try:
+        age = time.monotonic() - st["monotonic"]
+        return (0 <= age < STALE_S and 0 <= time.time() - st["time"] < STALE_S
+                and 0 <= st["feedback_age"] < 10 - age and len(st["rpm"]) == arctic.NUM
+                and all(type(v) is int and v >= 0 for v in st["rpm"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def failsafe(force=False):
+    if not force and healthy(status()):
         return
     ctl = arctic.Controller()
-    ctl.set([100] * arctic.NUM)
-    print("%s fancurve status stale or missing: all fans set to 100%%" % time.strftime("%F %T"))
+    try:
+        ctl.set([100] * arctic.NUM)
+    finally:
+        ctl.close()
+    print("%s fan failsafe: all fans set to 100%%" % time.strftime("%F %T"))
 
 
 def main():
@@ -127,6 +144,10 @@ def main():
         print("back to the curve")
     elif cmd == "sweep":
         sweep(float(a[1]) if len(a) > 1 else 12)
+    elif cmd == "stop-post":
+        from fancurve import system_stopping
+        if not system_stopping():
+            failsafe(force=True)
     elif cmd == "failsafe":
         failsafe()
     else:

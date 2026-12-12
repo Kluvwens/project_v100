@@ -20,6 +20,7 @@ fanctl.py: manual duty until a time, ignored above override_max_temp), status.js
 """
 import ctypes as C
 import json
+import math
 import os
 import signal
 import socket
@@ -73,23 +74,24 @@ class _NvmlField(C.Structure):
 
 
 _nvml = None
+_nvml_retry = 0
 _nvml_devs = {}
 
 
 def _read_temps_nvml(uuids):
     """In-process NVML temperature poll (<0.2 ms, avoids 43,200 nvidia-smi subprocess forks/day)."""
-    global _nvml
-    if _nvml is False:
+    global _nvml, _nvml_retry
+    if time.monotonic() < _nvml_retry:
         return None
     if _nvml is None:
         try:
             lib = C.CDLL("libnvidia-ml.so.1")
             if lib.nvmlInit_v2() != 0:
-                _nvml = False
+                _nvml_retry = time.monotonic() + 60
                 return None
             _nvml = lib
         except OSError:
-            _nvml = False
+            _nvml_retry = time.monotonic() + 60
             return None
     temps = {}
     for uuid in uuids:
@@ -108,7 +110,7 @@ def _read_temps_nvml(uuids):
             if 0 < hv < 150:
                 hbm = int(hv)
         vals = [v for v in (gpu, hbm) if v is not None]
-        if vals:
+        if len(vals) == 2:
             temps[uuid] = {"gpu": gpu, "hbm": hbm, "max": max(vals)}
         else:
             _nvml_devs.pop(uuid, None)
@@ -123,14 +125,14 @@ def read_temps(uuids=()):
             return nv
     out = subprocess.run(
         ["/usr/bin/nvidia-smi", "--query-gpu=uuid,temperature.gpu,temperature.memory",
-         "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=8).stdout
+         "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=8, check=True).stdout
     temps = {}
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) != 3:
             continue
         vals = [int(p) for p in parts[1:] if p.isdigit()]
-        if vals:
+        if len(vals) == 2 and all(0 < v < 150 for v in vals):
             temps[parts[0]] = {"gpu": int(parts[1]) if parts[1].isdigit() else None,
                                "hbm": int(parts[2]) if parts[2].isdigit() else None,
                                "max": max(vals)}
@@ -168,6 +170,39 @@ def on_signal(signum, frame):
     raise Stop()
 
 
+def validate_config(config):
+    ports = set()
+    for key in ("interval_s", "down_hold_s", "down_step", "stall_rpm", "stall_s", "override_max_temp"):
+        if not math.isfinite(config[key]) or config[key] <= 0:
+            raise ValueError(f"invalid {key}")
+    if not config["cards"]:
+        raise ValueError("missing cards")
+    for card in config["cards"].values():
+        curve = card["curve"]
+        if (not curve or any(t >= u or d > e for (t, d), (u, e) in zip(curve, curve[1:]))
+                or not all(math.isfinite(t) and 0 <= d <= 100 for t, d in curve) or not card["channels"]):
+            raise ValueError("invalid fan curve or channels")
+        for port in card["channels"]:
+            if type(port) is not int or not 1 <= port <= arctic.NUM or port in ports:
+                raise ValueError("invalid or duplicate fan port")
+            ports.add(port)
+    return ports
+
+
+def manual_override(now, ports):
+    try:
+        ov = load_json(OVERRIDE)
+        if not ov or not math.isfinite(ov["until"]) or ov["until"] <= now:
+            return None
+        for key, d in ov["duty"].items():
+            if (key != "all" and int(key) not in ports) or type(d) is not int or not 0 <= d <= 100:
+                raise ValueError("invalid port or duty")
+        return ov
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        log("ignoring bad override: %s" % exc)
+        return None
+
+
 def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
@@ -183,15 +218,17 @@ def main():
     all_fan_channels = set()
     try:
         while True:
-            now = time.time()
+            now = time.monotonic()
             try:
                 m = os.stat(CONFIG).st_mtime
                 if m != cfg_mtime:
                     new = load_json(CONFIG)
-                    for c in new["cards"].values():
-                        assert c["curve"] == sorted(c["curve"]) and all(1 <= ch <= 10 for ch in c["channels"])
+                    ports = validate_config(new)
+                    if cfg and ({k: (c["uuid"], c["channels"]) for k, c in new["cards"].items()} !=
+                                {k: (c["uuid"], c["channels"]) for k, c in cfg["cards"].items()}):
+                        raise ValueError("restart required for wiring changes")
                     cfg, cfg_mtime = new, m
-                    all_fan_channels = {ch for c in cfg["cards"].values() for ch in c["channels"]}
+                    all_fan_channels = ports
                     log("config loaded: " + ", ".join(
                         "%s ports %s curve %s" % (k, c["channels"], c["curve"]) for k, c in cfg["cards"].items()))
             except Exception as e:
@@ -203,8 +240,9 @@ def main():
                 ctl = arctic.Controller()
                 sent = None
                 log("controller opened at %s" % ctl.path)
+                ctl.wait_status(timeout=2)
             ctl.poll(0)
-            rpm = ctl.rpm if ctl.rpm and now - ctl.status_time < 10 else None
+            rpm = ctl.rpm if ctl.rpm and time.monotonic() - ctl.status_time < 10 else None
 
             try:
                 temps = read_temps([c["uuid"] for c in cfg["cards"].values()])
@@ -212,17 +250,15 @@ def main():
                 log("nvidia-smi failed: %r" % e)
                 temps = {}
 
-            ov = load_json(OVERRIDE)
-            if ov and ov.get("until", 0) < now:
-                ov = None
+            ov = manual_override(time.time(), all_fan_channels)
             hottest = max((temps.get(c["uuid"], {}).get("max") or 999 for c in cfg["cards"].values()), default=999)
-            ov_active = bool(ov) and hottest <= cfg["override_max_temp"]
+            ov_active = bool(ov and rpm) and hottest <= cfg["override_max_temp"]
 
             duties = [0] * arctic.NUM
             cards_st = {}
             for name, c in cfg["cards"].items():
                 t = temps.get(c["uuid"])
-                target = 100.0 if t is None else interp(c["curve"], t["max"])
+                target = 100.0 if t is None or not rpm else interp(c["curve"], t["max"])
                 d = cur.get(name, target)   # fresh start: straight to the curve
                 if target >= d:
                     d = target
@@ -260,15 +296,24 @@ def main():
                     else:
                         duties[int(ch) - 1] = int(v)
 
-            if duties != sent or now - sent_time >= RESEND_S:
+            # The controller can reset independently. Allow a complete report interval after a write.
+            drift = rpm and sent is not None and ctl.status_time > sent_time + 1 and ctl.duty != sent
+            if drift:
+                log("controller duty mismatch, reapplying target")
+            if drift or duties != sent or now - sent_time >= RESEND_S:
                 if duties != sent:
                     log("duty %s%s" % (" ".join("%d:%d" % (i + 1, d) for i, d in enumerate(duties) if d or
                                                  (sent and sent[i])),
                                        " (override: %s)" % ov.get("why", "") if ov_active else ""))
                 ctl.set(duties)
-                sent, sent_time = duties, now
+                sent, sent_time = duties, time.monotonic()
 
-            write_status({"time": now, "cards": cards_st, "duty": sent, "rpm": rpm,
+            for card in cards_st.values():
+                card["duties"] = [sent[ch - 1] for ch in card["channels"]]
+                card["duty"] = max(card["duties"])  # legacy single-value summaries
+            write_status({"time": time.time(), "monotonic": now,
+                          "feedback_age": time.monotonic() - ctl.status_time if rpm else None,
+                          "reported_duty": ctl.duty if rpm else None, "cards": cards_st, "duty": sent, "rpm": rpm,
                           "override": ov if ov_active else None})
             if not ready:
                 notify("READY=1")
