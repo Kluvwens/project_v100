@@ -1,34 +1,50 @@
-# Copy the V100 server's small, irreplaceable state to this PC: server-backup\<date>\ in the project folder.
-# Run from anywhere:   powershell -ExecutionPolicy Bypass -File E:\desktop\ClaudeProjects\project_v100\setup\backup-server.ps1
-#
-# What it takes (about 10 MB): the bot's config, job log and old code backups, the temperature log, ComfyUI's
-# settings and sidebar workflows, the custom nodes, the built attention kernel, every script in the server's home
-# folder, the systemd units, and version lists (pip freeze of both venvs, ComfyUI commit, driver, installed model
-# files). What it leaves: models, venvs, outputs, and the Discord token. See backup-collect.sh.
-# It also refreshes setup\server-versions\, which is in git, so "git diff" shows what changed on the server.
+# Copy a drained V100 snapshot to a fresh private staging directory and verify before publishing.
 param([string]$Server = "alara@v100.local")
 $ErrorActionPreference = "Stop"
 $setup = $PSScriptRoot
-$root = Split-Path -Parent $setup
-$dest = Join-Path $root ("server-backup\" + (Get-Date -Format "yyyy-MM-dd_HHmm"))
-$tgz = Join-Path $root "server-backup\v100-backup.tgz"
-New-Item -ItemType Directory -Force $dest | Out-Null
+$root = Join-Path (Split-Path -Parent $setup) "server-backup"
+$name = (Get-Date -Format "yyyy-MM-dd_HHmmss") + "_" + [guid]::NewGuid().ToString("N").Substring(0,8)
+$stage = Join-Path $root "$name.partial"
+$dest = Join-Path $root $name
+$tgz = Join-Path $stage "backup.tgz"
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-function Run($what, [scriptblock]$cmd) {
+function Invoke-BackupStep($what, [scriptblock]$cmd) {
     & $cmd
     if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" }
 }
 
-Run "copying the collect script" { scp -q "$setup\backup-collect.sh" "${Server}:backup-collect.sh" }
-Run "packing on the server" { ssh $Server "bash ~/backup-collect.sh" }
-Run "downloading" { scp -q "${Server}:/tmp/v100-backup.tgz" $tgz }
-Run "cleaning up on the server" { ssh $Server "rm -f /tmp/v100-backup.tgz" }
-Run "unpacking" { tar -xzf $tgz -C $dest }
-Remove-Item $tgz
+$remote = Invoke-BackupStep "Creating remote staging directory" { ssh $Server "umask 077; mktemp -d /tmp/v100-backup.XXXXXXXX" }
+if ($remote -isnot [string] -or $remote -cnotmatch '^/tmp/v100-backup\.[a-zA-Z0-9]{8}$') { throw "Unexpected staging path" }
+try {
+    Invoke-BackupStep "Uploading collector" { scp -q "$setup\backup-collect.sh" "${Server}:$remote/collect.sh" }
+    Invoke-BackupStep "Collecting" { ssh $Server "bash '$remote/collect.sh' '$remote'" }
+    Invoke-BackupStep "Downloading archive" { scp -q "${Server}:$remote/backup.tgz" $tgz }
+    Invoke-BackupStep "Downloading checksum" { scp -q "${Server}:$remote/sha256" "$stage\sha256" }
+    $digest = (Get-Content -LiteralPath "$stage\sha256" -Raw).Split(' ')[0]
+    if ($digest -ne (Get-FileHash -LiteralPath $tgz -Algorithm SHA256).Hash) { throw "Archive checksum mismatch" }
+    Invoke-BackupStep "Unpacking" { tar -xzf $tgz -C $stage }
+    foreach ($path in @("discord-bot\config.toml","discord-bot\state.json","discord-bot\jobs.jsonl","discord-bot\bot.py",
+                        "versions\comfyui-commit.txt","system\v100-bot.service","system\fancurve.service","fancurve\fancurve.json",
+                        "llm\bench\qwen4_bench.py","h3attn\build.py","start-comfy.sh","versions\llm-files.tsv")) {
+        if ((Get-Item -LiteralPath (Join-Path $stage $path)).Length -le 0) { throw "Missing or empty $path" }
+    }
+    $state = Get-Content -LiteralPath "$stage\discord-bot\state.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($state.jobs -isnot [array] -or $state.jobs.Count -ne 0) { throw "Expected a drained queue" }
+    if (Get-ChildItem -LiteralPath $stage -Recurse -Force -Filter "token.txt*") { throw "Token in backup" }
+    Remove-Item -LiteralPath $tgz
+    Rename-Item -LiteralPath $stage -NewName $name
+} finally {
+    Invoke-BackupStep "Removing remote staging files" {
+        ssh $Server "rm -f -- '$remote/backup.tgz' '$remote/sha256' '$remote/collect.sh' && rmdir -- '$remote'"
+    }
+}
 
+# Keep the private patch in the backup. Only publish the historical inventory files to the checkout.
 $versions = Join-Path $setup "server-versions"
-New-Item -ItemType Directory -Force $versions | Out-Null
-Copy-Item (Join-Path $dest "versions\*") $versions -Force
-
-$files = Get-ChildItem $dest -Recurse -File
+New-Item -ItemType Directory -Force -Path $versions | Out-Null
+foreach ($file in @("versions.txt","bot-venv-freeze.txt","comfyui-venv-freeze.txt","llm-files.tsv","model-files.tsv")) {
+    Copy-Item -LiteralPath (Join-Path "$dest\versions" $file) -Destination $versions -Force
+}
+$files = Get-ChildItem -LiteralPath $dest -Recurse -File
 "{0} files, {1:N1} MB in {2}" -f $files.Count, (($files | Measure-Object Length -Sum).Sum / 1MB), $dest

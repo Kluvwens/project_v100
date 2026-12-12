@@ -1,12 +1,19 @@
 #!/bin/bash
-# Server side of setup/backup-server.ps1: pack the small things that exist only on this box into
-# /tmp/v100-backup.tgz. No models (re-downloadable, 200 GB), no venvs, no outputs, and not the Discord token
-# (make a new one in the Discord developer portal if the disk dies).
-set -e
+# Invoked by backup-server.ps1 inside a fresh private directory.
+set -euo pipefail
+umask 077
+shopt -s nullglob
+dest=$1
+[[ $dest =~ ^/tmp/v100-backup\.[A-Za-z0-9]{8}$ && -O $dest && ! -L $dest ]]
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
-cd ~
-
+cd "$HOME"
+python3 - <<'PY'
+import json, pathlib, sys
+if json.loads(pathlib.Path("discord-bot/state.json").read_bytes())["jobs"] != []:
+    sys.exit("Drain both bot queues before taking a media-free backup")
+PY
+snapshot=$(sha256sum discord-bot/{state.json,jobs.jsonl,config.toml})
 # versions of everything that was hard to get working
 mkdir -p "$T/versions" "$T/system"
 {
@@ -19,29 +26,75 @@ mkdir -p "$T/versions" "$T/system"
     echo "python: $(python3 -V 2>&1)"
     echo "comfyui: $(git -C ~/ComfyUI log -1 --format='%h %cd %s' --date=short)"
     echo "comfyui local edits: $(git -C ~/ComfyUI status --short --untracked-files=no | wc -l)"
-    echo "llama.cpp fork: $(git -C ~/llm/llama-volta log -1 --format='%h %cd' --date=short 2>/dev/null) ($(git -C ~/llm/llama-volta remote get-url origin 2>/dev/null))"
+    echo "llama.cpp fork: $(git -C ~/llm/llama-volta log -1 --format='%h %cd' --date=short)"
     echo "custom nodes: $(ls ~/ComfyUI/custom_nodes | grep -vE '__pycache__|example' | paste -sd' ')"
     echo "h3attn build: $(ls ~/h3attn/build/*.so 2>/dev/null | xargs -n1 basename | paste -sd' ')"
 } > "$T/versions/versions.txt"
-~/ComfyUI/venv/bin/pip freeze 2>/dev/null > "$T/versions/comfyui-venv-freeze.txt"
-~/discord-bot/venv/bin/pip freeze 2>/dev/null > "$T/versions/bot-venv-freeze.txt"
-# which model files are installed (name, bytes, date): the shopping list for a rebuild
-(cd ~/ComfyUI/models && find . -type f -size +1M -printf '%P\t%s\t%TY-%Tm-%Td\n' | sort) > "$T/versions/model-files.tsv"
-find ~/models -type f -size +1M -printf '%P\t%s\t%TY-%Tm-%Td\n' 2>/dev/null | sort > "$T/versions/llm-files.tsv"
-crontab -l > "$T/system/crontab.txt" 2>/dev/null || true
-cp /etc/systemd/system/{v100-bot,wifi-watchdog,wifi-powersave-off,nvidia-power-limit,fancurve}.service "$T/system/" 2>/dev/null || true
-cp /etc/udev/rules.d/70-arctic-fan.rules "$T/system/" 2>/dev/null || true
-cp /etc/systemd/resolved.conf.d/99-v100-dns.conf "$T/system/" 2>/dev/null || true
-cp /usr/local/sbin/wifi-watchdog.sh "$T/system/" 2>/dev/null || true
-cp ~/ComfyUI/venv/pip.conf ~/ComfyUI/venv/v100-constraints.txt "$T/system/" 2>/dev/null || true
-
-tar czf /tmp/v100-backup.tgz --ignore-failed-read \
-    --exclude='__pycache__' --exclude='.git' --exclude='token.txt' --exclude='venv' --exclude='pending' \
-    --exclude='test-out' --exclude='*.png' --exclude='*.mp4' --exclude='*.safetensors' \
-    -C "$T" versions system \
-    -C ~ discord-bot $(ls -d discord-bot.bak-* fancurve comfy16/user 2>/dev/null) templog \
-    ComfyUI/user ComfyUI/custom_nodes \
-    h3attn/build h3attn/build.py h3attn/bench.py \
-    h3image-civit pika-templates plbench \
-    $(ls *.sh *.py 2>/dev/null)
-ls -l /tmp/v100-backup.tgz | awk '{printf "packed %.1f MB\n", $5 / 1048576}'
+git -C ComfyUI rev-parse HEAD > "$T/versions/comfyui-commit.txt"
+git -C ComfyUI diff --binary HEAD -- . ':(exclude)input' ':(exclude)output' > "$T/versions/comfyui.patch"
+for app in ComfyUI discord-bot; do
+    "$app/venv/bin/pip" freeze | sed -E 's#(https?://)[^/[:space:]]+@#\1#g' > "$T/versions/$app-freeze.txt"
+    test -s "$T/versions/$app-freeze.txt"
+done
+mv "$T/versions/ComfyUI-freeze.txt" "$T/versions/comfyui-venv-freeze.txt"
+mv "$T/versions/discord-bot-freeze.txt" "$T/versions/bot-venv-freeze.txt"
+(cd ComfyUI/models && find -L . -type f -size +1M -printf '%P\t%s\t%TY-%Tm-%Td\n' | sort) > "$T/versions/model-files.tsv"
+find -L models /mnt/hdd/llm -type d \( -name .venv -o -name venv -o -name vllm-cache -o -name .git \) -prune -o \
+    -type f -size +1M -printf '%p\t%s\t%TY-%Tm-%Td\n' | sort > "$T/versions/llm-files.tsv"
+crontab -l > "$T/system/crontab.txt"
+findmnt --fstab --list --output SOURCE,TARGET,FSTYPE > "$T/system/mounts.txt"
+cp /etc/systemd/system/{v100-bot,fancurve}.service /etc/udev/rules.d/70-arctic-fan.rules \
+   /etc/modprobe.d/rtw88.conf "$T/system/"
+for file in /etc/systemd/system/{wifi-watchdog,wifi-powersave-off,nvidia-power-limit}.service \
+        /etc/systemd/resolved.conf.d/99-v100-dns.conf /usr/local/sbin/wifi-watchdog.sh \
+        ComfyUI/venv/{pip.conf,v100-constraints.txt}; do
+    if [[ -f $file ]]; then cp "$file" "$T/system/"; else echo "Absent: $file" >> "$T/system/optional.txt"; fi
+done
+# Copy SQLite databases through the backup API so open WAL transactions cannot tear the snapshot.
+python3 - "$T" <<'PY'
+import pathlib, sqlite3, sys
+for root in ["ComfyUI/user", "comfy16/user"]:
+    for p in pathlib.Path(root).rglob("*.db"):
+        target = pathlib.Path(sys.argv[1]) / "databases" / p
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True) as src, sqlite3.connect(target) as dst:
+            src.backup(dst)
+            if dst.execute("pragma quick_check").fetchone() != ("ok",):
+                raise ValueError("invalid database")
+PY
+items=(discord-bot fancurve ComfyUI/user comfy16/user ComfyUI/custom_nodes h3attn/{build,build-d256,src,src-d256,build.py,bench.py}
+       llm/convert_qwen4_unbound.py llm/bench/*.py llm/bench/*.sh llm/*.sh *.sh *.py)
+items+=(gemma-ab/*.sh gemma-ab/*.py h3attn/tune/*.py)
+for file in discord-bot.bak-* templog h3image-civit pika-templates plbench grading .v100-ninfer-{model,previous}; do
+    if [[ -e $file ]]; then items+=("$file"); fi
+done
+for dir in h3attn/{build,build-d256}; do
+    modules=("$dir"/*.so)
+    [[ -s ${modules[0]} ]]
+done
+test -s llm/bench/qwen4_bench.py
+test -s "$T/versions/model-files.tsv"
+test -s "$T/versions/llm-files.tsv"
+archive=$dest/backup.tgz
+tar cf "$T/backup.tar" --hard-dereference --exclude='__pycache__' --exclude='.git' --exclude='token.txt*' --exclude='venv' \
+    --exclude='pending' --exclude='test-out' --exclude='*.db' --exclude='*.db-*' --exclude='*.log' \
+    --exclude='*.png' --exclude='*.mp4' --exclude='*.jpg' --exclude='*.wav' --exclude='*.safetensors' \
+    --exclude='*.gguf' --exclude='*.ninfer*' --exclude='magic-captions.jsonl*' --exclude='state.json.*' \
+    --exclude='.controller.lock' --exclude='override.json' --exclude='status.json' --exclude='.env*' \
+    "${items[@]}" -C "$T" versions system
+if [[ -d $T/databases ]]; then
+    # Add database copies at their normal restore paths in a separate pass before compression.
+    (cd "$T/databases" && tar rf "$T/backup.tar" *)
+fi
+python3 - "$T/backup.tar" <<'PY'
+import pathlib, sys, tarfile
+with tarfile.open(sys.argv[1]) as tar:
+    for entry in tar:
+        path = pathlib.PurePosixPath(entry.name)
+        if (not (entry.isdir() or entry.isfile()) or path.is_absolute() or ".." in path.parts
+                or ":" in entry.name or chr(92) in entry.name or path.name.lower().startswith("token.txt")):
+            sys.exit("Unexpected archive member: " + entry.name)
+PY
+gzip -c "$T/backup.tar" > "$archive"
+[[ $snapshot == "$(sha256sum discord-bot/{state.json,jobs.jsonl,config.toml})" ]] || { echo "Bot changed during backup"; exit 1; }
+sha256sum "$archive" > "$dest/sha256"
