@@ -109,8 +109,9 @@ def sweep(settle):
 def healthy(st):
     try:
         age = time.monotonic() - st["monotonic"]
-        return (0 <= age < STALE_S and 0 <= time.time() - st["time"] < STALE_S
-                and 0 <= st["feedback_age"] < 10 - age and len(st["rpm"]) == arctic.NUM
+        # no lower bound on the wall clock: NTP may set it back, and the monotonic age already covers a fresh write
+        return (0 <= age < STALE_S and time.time() - st["time"] < STALE_S
+                and 0 <= st["feedback_age"] < 10 and len(st["rpm"]) == arctic.NUM
                 and all(type(v) is int and v >= 0 for v in st["rpm"]))
     except (KeyError, TypeError, ValueError):
         return False

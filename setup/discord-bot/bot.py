@@ -354,12 +354,12 @@ def save_state():
     jobs, keep = [], set()
     for j in active() + queue:
         persist_uploads(j)
-        if j.cancelled:
-            continue
+        if j.cancelled and not j.prompt_id:
+            continue  # one already sent to ComfyUI stays until it has ended: the cancel may not have arrived
         rec = {"id": j.id, "request_id": j.request_id, "user_id": j.user.id, "channel_id": j.channel.id, "kind": j.kind, "params": j.params,
                "filesize_limit": j.filesize_limit, "status_id": j.status.id if j.status else None,
                "prompt_id": j.prompt_id, "client_id": j.client_id, "started": j.started, "created": j.created,
-               "lane": j.lane}
+               "lane": j.lane, "cancelled": j.cancelled}
         rec["uploads"] = [{"key": key, "name": name, "path": path} for key, name, path in j.uploads]
         keep.update(os.path.basename(path) for _, _, path in j.uploads)
         jobs.append(rec)
@@ -469,6 +469,7 @@ async def restore(client):
                   status=channel.get_partial_message(rec["status_id"]) if rec.get("status_id") else None,
                   prompt_id=rec.get("prompt_id"), client_id=rec.get("client_id"), created=rec["created"])
         job.request_id = rec.get("request_id") or job.request_id
+        job.cancelled = rec.get("cancelled", False)  # followed until ComfyUI is done with it, but not posted
         # a job already sent to ComfyUI must be followed on that card; state.json from before the lanes = the big one
         if rec.get("lane") in comfies:
             job.lane = rec["lane"]

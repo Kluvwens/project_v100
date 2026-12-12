@@ -88,8 +88,18 @@ class FanTests(unittest.TestCase):
         with patch.object(fanctl, "time", SimpleNamespace(time=lambda: 102, monotonic=lambda: 102)):
             self.assertTrue(fanctl.healthy(rows[0]))
             self.assertFalse(fanctl.healthy(rows[1]))
-            self.assertFalse(fanctl.healthy(dict(rows[0], feedback_age=9)))
+            self.assertFalse(fanctl.healthy(dict(rows[0], feedback_age=11)))
             self.assertFalse(fanctl.healthy({}))
+
+    def test_failsafe_waits_for_stale_status(self):
+        rows, _ = self.run_loop([0])  # written at 100
+        for wall, mono, want in [(112, 112, True), (189, 189, True), (191, 191, False),
+                                 (99, 101, True),     # clock set back
+                                 (9000, 101, False),  # left over from before a reboot
+                                 (101, 5, False)]:
+            with self.subTest(wall=wall, mono=mono), \
+                    patch.object(fanctl, "time", SimpleNamespace(time=lambda: wall, monotonic=lambda: mono)):
+                self.assertEqual(fanctl.healthy(rows[0]), want)
 
 
 if __name__ == "__main__":

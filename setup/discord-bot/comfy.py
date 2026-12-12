@@ -195,13 +195,12 @@ class Comfy:
                                 pid = proposed
                                 async with s.post(self.url + "/prompt", json={"prompt": graph, "client_id": cid,
                                                                            "prompt_id": pid}) as r:
-                                    if 400 <= r.status < 500:
+                                    if r.status >= 400:  # 5xx too: ComfyUI failed before it queued the job
                                         try:
                                             error = _prompt_error(await r.json(content_type=None))
                                         except (ValueError, AttributeError):
                                             error = f"ComfyUI rejected the job (HTTP {r.status})"
                                         raise ComfyError(error)
-                                    r.raise_for_status()
                                     j = await r.json(content_type=None)
                                 pid = j["prompt_id"]
                                 timing.accepted()

@@ -256,11 +256,15 @@ def _t2i_once(chat, prompt, width, height, seed, last):
     comp["elements"] += [{"type": "text", "text": q, "desc": "Clearly legible lettering reading exactly '%s', placed "
                           "where the scene described for it puts it." % q} for q in missing]
     body = json.dumps(cap, ensure_ascii=False)
-    if not styled and (re.search(PHOTO_SAID, body, re.I) or not re.search(ILLUS_SAID, cap["high_level_description"], re.I)):
-        # patched, not retried: a retry costs a whole caption and Qwen3-VL often names no medium (28 retries / 48)
-        cap["high_level_description"] = "Detailed digital illustration with painted shading. " + re.sub(
-            PHOTO_SAID, "illustration", cap["high_level_description"], flags=re.I)
-        comp["background"] = re.sub(PHOTO_SAID, "illustration", comp.get("background", ""), flags=re.I)
+    if not styled:
+        # patched, not retried: a retry costs a whole caption and Qwen3-VL often names no medium (28 retries / 48).
+        # Elements are left alone: a framed photo on the wall is an object in the scene, not the medium
+        hld = cap["high_level_description"]
+        if re.search(PHOTO_SAID, hld, re.I) or not re.search(ILLUS_SAID, hld, re.I):
+            cap["high_level_description"] = "Detailed digital illustration with painted shading. " + re.sub(
+                PHOTO_SAID, "illustration", hld, flags=re.I)
+        if re.search(PHOTO_SAID, comp.get("background", ""), re.I):
+            comp["background"] = re.sub(PHOTO_SAID, "illustration", comp["background"], flags=re.I)
     if anthro and not last:
         for e in comp["elements"]:
             if e["type"] == "obj" and re.search(r"\banthro", e["desc"], re.I) and not re.search(SPECIES_SAID, e["desc"], re.I):

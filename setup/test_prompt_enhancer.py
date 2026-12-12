@@ -81,6 +81,19 @@ class PromptChecks(unittest.TestCase):
         self.assertNotIn("openai", cap)
         self.assertFalse(reasons)
 
+    def test_illustration_prefix(self):
+        prefix = "Detailed digital illustration with painted shading. "
+        for title, desc, want in [
+                (prefix + "A cosy room.", "A framed snapshot of a cat on the mantelpiece", prefix + "A cosy room."),
+                ("A cosy room.", "A wooden chair", prefix + "A cosy room."),
+                ("A photo of a cosy room.", "A wooden chair", prefix + "A illustration of a cosy room.")]:
+            with self.subTest(title=title):
+                cap, reasons = pe.caption(Mock(return_value=response(desc, title)), "a cosy room", 1)
+                cap = json.loads(cap)
+                self.assertEqual(cap["high_level_description"], want)
+                self.assertEqual(cap["compositional_deconstruction"]["elements"][0]["desc"], desc)
+                self.assertFalse(reasons)
+
     def test_opaque_scene(self):
         cap, reasons = pe.caption(Mock(return_value=response(title="Painted illustration, transparent background")),
                                   "A cafe", 1)

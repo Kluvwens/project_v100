@@ -722,11 +722,34 @@ async def main():
     j.prompt_id, bot.running["small"], j.lane = "slow", j, "small"
     server = MagicMock()
     server.cancel = AsyncMock(side_effect=[TimeoutError(), None])
+    def saved_jobs():
+        return json.loads(Path(bot.STATE).read_bytes())["jobs"]
+
     with patch.dict(bot.comfies, {"small": server}):
         await bot.cancel.callback(mine, j.id)
+        ok("an unconfirmed cancel keeps the sent job on disk",
+           [(r["id"], r["prompt_id"], r["cancelled"]) for r in saved_jobs()] == [(161, "slow", True)])
         await bot.cancel.callback(mine, j.id)
     ok("an unconfirmed cancel can be repeated", server.cancel.await_count == 2 and "Cancelling #161" in pages(mine)[-1])
+    unsent = make_job(162)
+    bot.running["small"] = unsent
+    await bot.cancel.callback(mine, unsent.id)
+    ok("a job cancelled before it was sent isn't saved (a restart would run it)", unsent.cancelled and not saved_jobs())
+    bot.running["small"] = j
+    bot.save_state()
     bot.running.clear()
+    j.channel.get_partial_message.return_value = j.status
+    client = MagicMock()
+    client.fetch_channel, client.fetch_user = AsyncMock(return_value=j.channel), AsyncMock(return_value=j.user)
+    server.run = AsyncMock(return_value=[("image.png", b"data")])
+    with patch.dict(bot.comfies, {"small": server}):
+        await bot.restore(client)
+        back = bot.queue.pop()
+        await bot.run_job(back)
+    ok("after a restart a cancelled job is followed, logged cancelled and not posted",
+       back.id == 161 and server.run.await_args.args[4][0] == "slow" and not back.channel.send.await_count
+       and [r["outcome"] for r in log_of(161)] == ["cancelled"])
+    bot.queue.clear()
 
     good = {"next_id": 900, "paused": False, "jobs": []}
     for current, previous, want in ((b"", json.dumps(good).encode(), good), (b'{"jobs"', b"\x00\x00", {}), (b"[]", None, {})):
@@ -989,6 +1012,21 @@ async def main():
     ok("lost POST response reconciles by ID with no resubmission",
        session.post.call_count == 1 and c._history.call_args.args[0] == saved_ids[0][0])
     ok("view retries keep successful siblings", files == [("a.png", b"data"), ("b.png", None)])
+
+    for body, want in ((ValueError("not JSON"), "HTTP 500"), ({"error": {"message": "boom"}}, "boom")):
+        c = bot.Comfy("http://unused.invalid")
+        session = MagicMock()
+        session.ws_connect.return_value = Closed()
+        reply = session.post.return_value.__aenter__.return_value
+        reply.status, reply.json = 500, AsyncMock(side_effect=[body])
+        c.session, c._history, c._queued = AsyncMock(return_value=session), AsyncMock(), AsyncMock()
+        try:
+            await c.run({}, timeout=2)
+        except bot.ComfyError as exc:
+            ok(f"a server error on submit fails at once and says so ({want})",
+               want in str(exc) and session.post.call_count == 1 and not c._history.await_count)
+        else:
+            raise AssertionError("expected the server error")
 
     out = Path(sandbox.name)
     with patch.dict(os.environ, {"TEST_OUT": str(out)}):
