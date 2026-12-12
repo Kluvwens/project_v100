@@ -581,12 +581,12 @@ def ideogram46(edit=0, magic=False, prompt=None, width=1024, height=1536, steps=
         # custom node setup/ideogram_magic_fast on a per-job llama-server. Since 2026-12-12 its default backend
         # "qwen3vl" is our enhancer on an abliterated Qwen3-VL-8B (prompt_enhancer.py; Gemma-4-E4B on 2026-12-11):
         # illustration unless the prompt names a medium, explicit words kept, clothed unless nudity is asked;
-        # ~7 s per caption. Input backend "qwen-magic" = the official LoRA merged into a
+        # ~10.5 s per text-to-image caption. Input backend "qwen-magic" = the official LoRA merged into a
         # Q4_K_M GGUF (2026-12-09, ~15 s, now on the HDD); ComfyUI's Ideogram46MagicPrompt + LoraLoader
         # (IDEO_MAGIC_LORA) did that at ~5.7 tokens/s
         g["magic"] = {"class_type": "Ideogram46MagicPromptFast", "inputs": {
             "prompt": g["pos"]["inputs"]["text"], "seed": 0, "max_length": 8192,
-            "temperature": 0.7, "top_k": 20, "top_p": 0.8}, "title": "Magic Prompt (llama.cpp, ~15 s)"}
+            "temperature": 0.7, "top_k": 20, "top_p": 0.8}, "title": "Magic Prompt (Qwen3-VL)"}
         g["pos"]["inputs"]["text"] = ["magic", 0]
         g["pos"].pop("title")
     if not edit:

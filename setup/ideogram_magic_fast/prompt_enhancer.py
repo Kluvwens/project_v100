@@ -17,9 +17,8 @@ default and ignored enable_thinking). Without thinking, rules buried in the long
 MEDIUM / CLOTHING / ANTHRO hints go into every text-to-image request too.
 Guards retry on seed + 1000 (3 tries): bad JSON, JSON leaked into a string, a quoted string missing, nudity not
 asked for, an unasked transparent background, a person or anthro with no garment named, an anthro with no species
-traits. A photograph or no medium
-without a style cue is patched at once (prefix the medium); on the last try the others patch too (append the text,
-add a plain outfit). Edits use the official prompt plus the binding-words rule; EDIT_LOOK / EDIT_HINTS /
+traits. Unrequested nudity or absent species traits still fail on the last attempt. Other checks can repair
+missing text, clothing, medium or background. Quoted lettering keeps its exact capitalization. Edits use the official prompt plus the binding-words rule; EDIT_LOOK / EDIT_HINTS /
 EDIT_GUARDS stay off (they did not help Qwen3-VL: 94/99 vs 95/99, more JSON breaks).
 Output is post-processed like ComfyUI's Ideogram46MagicPrompt (aspect_ratio / target_canvas and bbox dropped).
 """
@@ -146,9 +145,12 @@ PHOTO_SAID = r"\b(photo\w*|snapshot|dslr|iphone|35mm)\b"
 STYLE_ASKED = (r"\b(anime|manga|cel[- ]?shad\w*|cartoon\w*|comic|3d|cgi|render\w*|pixar|blender|poster|logo|cover|"
                r"flyer|painting|painted|watercolou?r|oil|sketch\w*|drawing|pixel|vector|ink|style)\b")
 ILLUS_SAID = r"\b(illustrat\w*|painting|painted|digital art|artwork)\b"
-NUDE_ASKED = (r"\b(nude|naked|topless|bottomless|undress\w*|unclothed|nsfw|nipples?|pussy|vagina|vulva|penis|cock|"
-              r"dick|genitals?|sex\w*|fuck\w*|cum\w*|lingerie|underwear|panties|strip\w*|exposed|bare)\b")
-NUDE_SAID = r"\b(nude|naked|topless|unclothed|undressed|nipples?|genitals?|bare (?:breasts|chest|body))\b"
+# Require direct references to nudity. Words such as striped, cumulus and bare trees
+# must not disable the clothing checks. A request for underwear is not consent to nudity.
+NUDE_ASKED = (r"\b(nude|nudity|naked|topless|bottomless|undressed|unclothed|nakedness|"
+              r"bare (?:breasts|chest|body)|nipples?|genitals?)\b")
+NUDE_NEGATED = (r"\b(?:no|not|never|without|avoid|exclude|don't|do not)\b(?:\W+\w+){0,4}\W+(?:" + NUDE_ASKED + r")")
+NUDE_SAID = NUDE_ASKED
 GARMENT = (r"\b(wear(?:s|ing)?|dressed|clothe[sd]|outfit|shirt|t-shirt|blouse|dress|sundress|gown|trousers|pants|"
            r"jeans|jacket|top|bikini|swimsuit|coat|sweater|suit|spacesuit|cardigan|shorts|robe|apron|tunic|overalls|"
            r"leggings|sarong|kimono|vest|hoodie|skirt|uniform|armou?r|tank|leotard|singlet)\b")
@@ -172,7 +174,7 @@ def quoted(prompt):
 
 
 def _norm(s):
-    return " ".join(s.split()).casefold()
+    return " ".join(s.split())
 
 
 def _strings(x):
@@ -197,7 +199,8 @@ def _t2i_once(chat, prompt, width, height, seed, last):
     ratio = "auto" if width is None or height is None else ideo.magic_prompt_aspect_ratio(width, height)
     user = "TARGET IMAGE ASPECT RATIO: %s (width:height).\nUser idea: %s" % (ratio, prompt)
     styled = re.search(PHOTO_ASKED, prompt, re.I) or re.search(STYLE_ASKED, prompt, re.I)
-    nude_asked = re.search(NUDE_ASKED, prompt, re.I)
+    intent = re.sub(r'"[^"]*"|“[^”]*”', "", prompt)
+    nude_asked = re.search(NUDE_ASKED, intent, re.I) and not re.search(NUDE_NEGATED, intent, re.I)
     user += ("\nMEDIUM: take it from the user idea." if styled else
              "\nMEDIUM: " + ILLUS + "; name it in high_level_description.")
     if not nude_asked:
@@ -216,17 +219,26 @@ def _t2i_once(chat, prompt, width, height, seed, last):
     comp = cap.setdefault("compositional_deconstruction", {})
     hld = cap.get("high_level_description", "")
     if not clear_asked and (re.search(CLEAR_SAID, comp.get("background", ""), re.I) or
-                            re.search(r"on a transparent background", hld, re.I)):
+                            re.search(CLEAR_SAID, hld, re.I)):
         if not last:
             raise ValueError("transparent background the prompt did not ask for")
-        cap["high_level_description"] = re.sub(r",?\s*on a transparent background", "", hld, flags=re.I)
+        cap["high_level_description"] = re.sub(r",?\s*(?:on a |with a )?transparent (?:background|canvas)", "", hld, flags=re.I)
         if re.search(CLEAR_SAID, comp.get("background", ""), re.I):
             comp["background"] = ("A complete, opaque environment that fits the scene described above, with its "
                                   "ground, walls or sky, in scene-wide natural light.")
     comp["elements"] = [{k: e[k] for k in [*ideo.ELEMENT_KEYS, *e] if k in e and k != "bbox"}
                         for e in comp.get("elements", [])]
-    have = [_norm(e.get("text", "")) for e in comp["elements"] if e["type"] == "text"]
-    missing = [q for q in quoted(prompt) if _norm(q) not in have]
+    requested = quoted(prompt)
+    for e in comp["elements"]:
+        if e["type"] == "text":
+            actual = e.get("text", "")
+            matches = [q for q in requested if _norm(q).casefold() == _norm(actual).casefold()]
+            if len(matches) == 1 and actual != matches[0]:
+                e["text"] = matches[0]
+                if actual:
+                    e["desc"] = e.get("desc", "").replace(actual, matches[0])
+    have = {e.get("text", "") for e in comp["elements"] if e["type"] == "text"}
+    missing = [q for q in requested if q not in have]
     if missing and not last:
         raise ValueError("quoted text not a text element: %s" % missing)
     comp["elements"] += [{"type": "text", "text": q, "desc": "Clearly legible lettering reading exactly '%s', placed "
@@ -237,12 +249,12 @@ def _t2i_once(chat, prompt, width, height, seed, last):
         cap["high_level_description"] = "Detailed digital illustration with painted shading. " + re.sub(
             PHOTO_SAID, "illustration", cap["high_level_description"], flags=re.I)
         comp["background"] = re.sub(PHOTO_SAID, "illustration", comp.get("background", ""), flags=re.I)
-    if anthro and not last:
+    if anthro:
         for e in comp["elements"]:
             if e["type"] == "obj" and re.search(r"\banthro", e["desc"], re.I) and not re.search(SPECIES_SAID, e["desc"], re.I):
                 raise ValueError("an anthro character with no species traits")
     if not nude_asked:
-        if not last and re.search(NUDE_SAID, body, re.I):
+        if re.search(NUDE_SAID, body, re.I):
             raise ValueError("nudity the prompt did not ask for")
         for e in comp["elements"]:
             if e["type"] == "obj" and re.search(PERSON, e["desc"], re.I) and not re.search(GARMENT, e["desc"], re.I):

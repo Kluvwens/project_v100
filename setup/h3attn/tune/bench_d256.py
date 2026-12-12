@@ -79,6 +79,16 @@ if a.check:
     err = (out - sdpa(qs, ks, vs).float()).abs().max().item()
     print(f"  strided views S={s}: max diff vs SDPA {err:.2e}")
     assert err < 2e-2
+    for broadcast in (False, True):
+        q = torch.randn(2, 193, H, D, device="cuda", dtype=torch.float16)
+        k, v = (torch.randn(1 if broadcast else 2, 317, H, D, device="cuda",
+                            dtype=torch.float16).expand(2, -1, -1, -1) for _ in range(2))
+        ref = sdpa(q, k, v).float()
+        for qt in qtiles:
+            out = fa.forward(q, k, v, scale, 0, qt).float()
+            err = (out - ref).abs().max().item()
+            print(f"  batch=2 Q=193 KV=317 broadcast={broadcast} q{qt}: max diff vs SDPA {err:.2e}")
+            assert err < 2e-2
     print(f"worst relRMS vs fp32: {worst:.2e}")
 
 

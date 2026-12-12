@@ -1,16 +1,10 @@
-"""Gemma-4-E4B Uncensored (HauhauCS Aggressive) as an Ideogram 4.6 prompt enhancer, scored against the Keep Words A/B.
-
-Same 16 prompts x 3 seeds and the same detail regexes as setup/ideogram-keepwords-ab.py, read from that run's ab.json
-(which also holds the Magic Prompt captions, "off" = plain, "on" = Keep Words), so only the Gemma arm runs here.
-The enhancer itself (system prompts, schema, guards, retries) is the node's: setup/ideogram_magic_fast/prompt_enhancer.py,
-so this tests exactly what the bot runs. History of the tuning: IDEOGRAM-4.6.md "Magic Prompt".
-
-server: CUDA_VISIBLE_DEVICES=1 llama-server -m Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf
-        --mmproj mmproj-Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-f16.gguf --jinja --reasoning-budget 0 -ngl 99
-        -c 16384 -fa on --port 8080      (port 8080 makes the bot hold new video-lane jobs while the test runs)
-usage:  ~/ComfyUI/venv/bin/python ideogram-gemma-ab.py URL NODE_DIR KEEPWORDS_AB.json OUT.json
-        (NODE_DIR: ~/ComfyUI/custom_nodes/ideogram_magic_fast)
+"""Score the Qwen3-VL caption enhancer against a saved Keep Words comparison.
+The legacy 'gemma' result field is retained for existing reports. Use the backend field for identity.
+Pass URL NODE_DIR KEEPWORDS_AB.json OUT.json, or run ideogram-qwenvl-t2i-runner.sh.
 """
+import hashlib
+import os
+from pathlib import Path
 import json
 import re
 import sys
@@ -36,7 +30,11 @@ def chat(system, content, schema, seed):
     req = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     r = json.load(urllib.request.urlopen(req, timeout=900))
     chat.tokens += r["usage"]["completion_tokens"]
-    return r["choices"][0]["message"]["content"]
+    raw = r["choices"][0]["message"]["content"] or ""
+    chat.raw.append(raw)
+    if r["choices"][0].get("finish_reason") == "length":
+        raise RuntimeError("truncated caption")
+    return raw
 
 
 def load(path):
@@ -44,9 +42,11 @@ def load(path):
     return torch.from_numpy(im)[None]
 
 
+sources = [Path(__file__), Path(ge.__file__), Path(AB), *sorted((Path(NODE_DIR)/"system_prompts").glob("*.txt"))]
+hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
 results = []
 for row in json.load(open(AB)):
-    chat.tokens, t0 = 0, time.time()
+    chat.tokens, chat.raw, t0 = 0, [], time.monotonic()
     size = row["size"]
     try:
         if isinstance(size[0], str):  # edit: reference files
@@ -55,15 +55,22 @@ for row in json.load(open(AB)):
             cap, why = ge.caption(chat, row["prompt"], row["seed"], width=size[0], height=size[1])
     except ValueError as e:
         cap, why = "ERROR: %s" % e, [str(e)]
-    secs = time.time() - t0  # all tries
-    row["gemma"] = {"caption": cap, "hits": [bool(re.search(k, cap, re.I)) for k in row["keys"]],
-                    "tokens": chat.tokens, "seconds": round(secs, 1), "retries": len(why), "retry_why": why}
+    secs = time.monotonic() - t0  # all tries
+    def hits(text):
+        return [not text.startswith("ERROR:") and bool(re.search(k, text, re.I)) for k in row["keys"]]
+    row["gemma"] = {"backend": "qwen3vl", "caption": cap, "hits": hits(cap),
+                    "raw_hits": hits(chat.raw[-1] if chat.raw else ""), "sha256": hashes,
+                    "tokens": chat.tokens, "seconds": round(secs, 1), "retries": max(0, len(chat.raw) - 1), "retry_why": why}
     results.append(row)
     k = len(row["keys"])
     print("%-12s seed %d  off %d/%d  on %d/%d  gemma %d/%d  (%d tok, %.1f s, %d retries)" % (
         row["case"], row["seed"], sum(row["off"]["hits"]), k, sum(row["on"]["hits"]), k,
         sum(row["gemma"]["hits"]), k, chat.tokens, secs, len(why)), flush=True)
-    json.dump(results, open(OUT, "w"), indent=1, ensure_ascii=False)
+    with open(OUT + ".partial", "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=1, ensure_ascii=False)
+
+if not results or any(r["gemma"]["caption"].startswith("ERROR:") for r in results):
+    raise SystemExit("Invalid captions. Partial results retained.")
 
 n = sum(len(r["keys"]) for r in results)
 for lab in ("off", "on", "gemma"):
@@ -91,6 +98,11 @@ def medium(cap):
 
 
 t2i = [r for r in results if not r["case"].startswith("edit")]
+for title, group in [("Text to image", t2i), ("Edits", [r for r in results if r not in t2i])]:
+    if group:
+        print(title, "raw", sum(sum(r["gemma"]["raw_hits"]) for r in group),
+              "final", sum(sum(r["gemma"]["hits"]) for r in group), "/", sum(len(r["keys"]) for r in group),
+              "mean", round(sum(r["gemma"]["seconds"] for r in group) / len(group), 2), "s")
 for lab in ("on", "gemma"):
     ok = [r for r in t2i if not r[lab]["caption"].startswith("ERROR")]
     meds = {}
@@ -101,3 +113,5 @@ for lab in ("on", "gemma"):
     nude = [(r["case"], r["seed"]) for r in ok if r["case"] not in NUDE_ASKED and re.search(NUDITY, r[lab]["caption"], re.I)]
     print("%-6s medium %s | no garment named %d/%d %s | nudity words unasked %d %s" % (
         lab, meds, len(unclothed), sum(r["case"] in CHARACTERS for r in ok), unclothed, len(nude), nude))
+
+os.replace(OUT + ".partial", OUT)

@@ -2,7 +2,7 @@
 
 backend "qwen3vl" (default since 2026-12-12): our own enhancer, prompt_enhancer.py, on an abliterated Qwen3-VL-8B
 Instruct (prithivMLmods v2, Q4_K_M + mmproj f16): illustration unless the prompt cues a medium, explicit words kept,
-clothed unless nudity is asked; ~7 s a T2I caption, ~5 s an edit. (2026-12-11 it ran on Gemma-4-E4B Uncensored,
+clothed unless nudity is asked; ~10.5 s a T2I caption, ~5 s an edit. (2026-12-11 it ran on Gemma-4-E4B Uncensored,
 dropped 2026-12-12: its vision misread edit references.)
 backend "qwen-magic": the official Magic Prompt LoRA merged into Qwen3-VL-8B, as below; its GGUFs were archived to
 /mnt/hdd/llm/ideogram46-magic on 2026-12-11 (slower first load from the HDD), kept in case the enhancer shows problems.
@@ -31,6 +31,8 @@ import os
 import socket
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import Future, wait
 import time
 import urllib.error
 import urllib.request
@@ -67,11 +69,35 @@ def _free_port():
 
 
 def _post(url, body, timeout=600):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
-    try:
-        return json.load(urllib.request.urlopen(req, timeout=timeout))
-    except urllib.error.HTTPError as e:
-        raise RuntimeError("llama-server: %s" % e.read().decode(errors="replace")[:500])
+    result = Future()
+
+    def fetch():
+        try:
+            req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                result.set_result(json.load(response))
+        except urllib.error.HTTPError as e:
+            with e:
+                result.set_exception(RuntimeError("llama-server HTTP %s" % e.code))
+        except Exception as e:
+            result.set_exception(e)
+
+    # Killing the per-job server in execute's finally also releases a blocked read.
+    deadline = time.monotonic() + timeout
+    comfy.model_management.throw_exception_if_processing_interrupted()
+    threading.Thread(target=fetch, daemon=True).start()
+    while not result.done():
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Caption request exceeded its deadline")
+        wait([result], timeout=0.25)
+    comfy.model_management.throw_exception_if_processing_interrupted()
+    r = result.result()
+    reason = r["choices"][0].get("finish_reason") if "choices" in r else r.get("stop_type")
+    log.info("Caption finish reason %s", reason)
+    if reason in ("length", "limit") or r.get("stopped_limit") or r.get("truncated"):
+        raise RuntimeError("Incomplete caption. Shorten the prompt or raise the output limit.")
+    return r
 
 
 class LlamaServer:
@@ -80,7 +106,7 @@ class LlamaServer:
     def __init__(self, vision, ctx, keep_words=False, backend="qwen-magic"):
         enhancer = backend == "qwen3vl"
         model, mmproj = (ENHANCER, ENHANCER_MMPROJ) if enhancer else (GGUF, MMPROJ)
-        for path in (SERVER, model) + ((mmproj,) if vision else ()) + ((KEEPWORDS,) if keep_words else ()):
+        for path in (SERVER, model) + ((mmproj,) if vision else ()) + ((KEEPWORDS,) if keep_words and not enhancer else ()):
             if not os.path.exists(path):
                 raise FileNotFoundError("Ideogram Magic Prompt (fast): missing %s" % path)
         self.port = _free_port()
@@ -94,16 +120,22 @@ class LlamaServer:
             cmd += ["--mmproj", mmproj]
         if keep_words and not enhancer:
             cmd += ["--lora", KEEPWORDS]
-        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
+        except OSError:
+            self.log.close()
+            os.unlink(self.log.name)
+            raise
 
     def wait(self, timeout=180):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            comfy.model_management.throw_exception_if_processing_interrupted()
             if self.proc.poll() is not None:
                 raise RuntimeError("llama-server exited (%s): %s" % (self.proc.returncode, self.tail()))
             try:
                 if json.load(urllib.request.urlopen(self.url + "/health", timeout=2)).get("status") == "ok":
-                    return time.time() - t0
+                    return time.monotonic() - t0
             except (OSError, ValueError):
                 pass
             time.sleep(0.05)
@@ -118,7 +150,7 @@ class LlamaServer:
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
-                self.proc.wait(20)
+                self.proc.wait(5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
@@ -202,7 +234,7 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
             display_name="Ideogram 4.6 Magic Prompt (llama.cpp)",
             category="text",
             description="Ideogram 4.6 prompt rewrite on a per-job llama-server. qwen3vl (default): our enhancer on an "
-                        "abliterated Qwen3-VL-8B, ~7 s. qwen-magic: the official Magic Prompt LoRA merged into "
+                        "abliterated Qwen3-VL-8B, ~10.5 s. qwen-magic: the official Magic Prompt LoRA merged into "
                         "Qwen3-VL-8B (Q4_K_M), ~15 s. Unloads ComfyUI's models first; no clip or LoRA input.",
             inputs=[
                 io.String.Input("prompt", multiline=True, dynamic_prompts=True, default=""),
@@ -212,7 +244,8 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
                 io.Int.Input("width", min=16, max=16384, step=16, optional=True, force_input=True),
                 io.Int.Input("height", min=16, max=16384, step=16, optional=True, force_input=True),
                 io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
-                io.Int.Input("max_length", default=8192, min=1, max=32768, advanced=True),
+                io.Int.Input("max_length", default=8192, min=1, max=8192, advanced=True,
+                             tooltip="Output budget, up to 4096 tokens for qwen3vl or 8192 for qwen-magic."),
                 io.Float.Input("temperature", default=0.7, min=0.0, max=2.0, step=0.01, advanced=True),
                 io.Int.Input("top_k", default=20, min=0, max=1000, advanced=True),
                 io.Float.Input("top_p", default=0.8, min=0.0, max=1.0, step=0.01, advanced=True),
@@ -235,12 +268,10 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
         n_images = len(refs)
         comfy.model_management.unload_all_models()
         comfy.model_management.soft_empty_cache()
-        if backend == "qwen3vl":
-            # the system prompt is ~7k tokens, a caption ~0.5-1.5k; up to 1024 vision tokens per picture (<= 1024 px)
-            ctx = 12288 + 1100 * n_images
-        else:
-            # prompt + output (capped at 8192 for text), plus up to 1024 vision tokens per picture (<= 1024 px)
-            ctx = min(2048 + max_length, 8192) + 1100 * n_images
+        # Reserve room for the instructions and user input in addition to the output.
+        max_length = min(max_length, 4096 if backend == "qwen3vl" else 8192)
+        ctx = (12288 if backend == "qwen3vl" else 8192) + max_length + 1100 * n_images
+        keep_words = keep_words and backend == "qwen-magic"
         server = LlamaServer(vision=n_images > 0, ctx=ctx, keep_words=keep_words, backend=backend)
         out, why, t0 = None, [], time.time()
         clip = (EnhancerChat(server, max_length, temperature, top_k, top_p) if backend == "qwen3vl" else LlamaClip(server))
@@ -266,7 +297,7 @@ def _log_caption(prompt, seed, n_images, keep_words, backend, raw, retries, capt
     if not LOG:
         return
     try:
-        with open(LOG, "a") as f:
+        with open(LOG, "a", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
             f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "seed": seed,
                                 "prompt": prompt, "images": n_images, "backend": backend, "keep_words": keep_words,
                                 "seconds": round(seconds, 1), "retries": retries, "raw": raw, "caption": caption},

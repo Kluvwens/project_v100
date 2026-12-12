@@ -485,6 +485,7 @@ def install_ideogram_fast(flash_d256=None, check_fn=None):
             if can_cache_cond:
                 entry = {
                     "key": cache_key,
+                    "generation": object(),
                     "ctx_ref": weakref.ref(context) if context is not None else None,
                     "ref_refs": [weakref.ref(r) for r in ref_latents] if ref_latents is not None else [],
                     "val": (cond_part, L_text, L_cond, cos, sin),
@@ -494,9 +495,11 @@ def install_ideogram_fast(flash_d256=None, check_fn=None):
                 if anchor is not None:
                     self_ref = weakref.ref(self)
 
-                    def _clear_cache(sr=self_ref, expected=entry):
+                    def _clear_cache(sr=self_ref, expected=entry["generation"]):
                         m = sr()
-                        if m is not None and getattr(m, "_v100_ideo_cache", None) is expected:
+                        # The finalizer must not keep an evicted entry's tensors alive.
+                        current = getattr(m, "_v100_ideo_cache", None)
+                        if current is not None and current["generation"] is expected:
                             m._v100_ideo_cache = None
 
                     weakref.finalize(anchor, _clear_cache)
