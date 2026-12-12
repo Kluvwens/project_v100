@@ -1111,10 +1111,26 @@ async def main():
        magic["cond"]["inputs"]["prompt"] == ["magic", 0] and node["prompt"] == "the dog runs closer"
        and node["first_frame"] == ["first_fit", 0] and node["last_frame"] == ["last_fit", 0]
        and "<Picture 2> (from [Shot LAST])" in node["align"])
-    ok("magic_prompt leaves H3-format prompts, styles and references alone",
+    def refs(*kinds):
+        return [{"kind": k, "slot": i, "file": f"r{i}"} for i, k in enumerate(kinds, 1)]
+    m = {"prompt": "ref2 hugs the man in image 1 to ref1", "seconds": 5, "shape": "landscape", "seed": 7, "magic_prompt": True}
+    ok("magic_prompt leaves H3-format prompts, styles and reference videos alone",
        not bot.graphs.video_magic({**v, "magic_prompt": True, "prompt": "[Shot 1] A dog."})
+       and not bot.graphs.video_magic({**m, "prompt": "Subject definitions: a cat", "refs": refs("image")})
        and not bot.graphs.video_magic({**v, "magic_prompt": True, "style": True})
-       and not bot.graphs.video_magic({**v, "magic_prompt": True, "refs": [{}]}))
+       and not bot.graphs.video_magic({**m, "refs": refs("image", "video")})
+       and not bot.graphs.video_magic({**m, "prompt": "a knight in the art style of ref1", "refs": refs("image")})
+       and not bot.graphs.video_magic({**m, "refs": refs("audio")}))
+    g = bot.graphs.video({**m, "refs": refs("audio", "image", "image")})
+    node = g.get("magic", {}).get("inputs", {})
+    ok("magic_prompt on references: pictures in H3's order, sounds counted, ref names written as labels",
+       g["cond"]["inputs"]["prompt"] == ["magic", 0] and node["picture_1"] == ["ref1", 0] and node["picture_2"] == ["ref2", 0]
+       and g["cond"]["inputs"]["ref_images.ref_image_0"] == ["ref1", 0] and node["sounds"] == 1 and "picture_3" not in node
+       and node["prompt"] == "<Picture 1> hugs the man in <Picture 1> to <Audio 1>" and not node["align"])
+    ok("references without magic_prompt are untouched",
+       bot.graphs.video({**m, "magic_prompt": False, "refs": refs("image")})["cond"]["inputs"]["prompt"] == m["prompt"])
+    ok("a skipped magic_prompt says why", "reference video" in bot.magic_note({**m, "refs": refs("image", "video")})
+       and not bot.magic_note({**m, "refs": refs("image")}) and not bot.magic_note({"prompt": "x"}))
 
     print(f"\nall {len(passed)} checks passed")
 

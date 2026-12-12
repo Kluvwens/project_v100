@@ -303,7 +303,7 @@ class H3MagicPrompt(io.ComfyNode):
             node_id="H3MagicPrompt",
             display_name="MiniMax H3 Magic Prompt (llama.cpp)",
             category="text",
-            description="Rewrites a short idea, with the start / end image, into MiniMax H3's structured video prompt "
+            description="Rewrites a short idea, with the start / end image or reference pictures, into MiniMax H3's structured video prompt "
                         "(Qwen3-VL-8B on a per-job llama-server). If it fails, the prompt goes through unchanged.",
             inputs=[
                 io.String.Input("prompt", multiline=True, default=""),
@@ -315,13 +315,18 @@ class H3MagicPrompt(io.ComfyNode):
                                 tooltip="First line for start / end images; [Shot LAST] becomes the final shot's number."),
                 io.Image.Input("first_frame", optional=True),
                 io.Image.Input("last_frame", optional=True),
+                *[io.Image.Input("picture_%d" % i, optional=True, tooltip="Reference <Picture %d>: switches to H3's "
+                                 "reference format (start / end image and align are then ignored)." % i) for i in range(1, 6)],
+                io.Int.Input("sounds", default=0, min=0, max=3, optional=True, tooltip="How many reference sounds H3 gets."),
             ],
             outputs=[io.String.Output(display_name="prompt")],
         )
 
     @classmethod
-    def execute(cls, prompt, seconds, width, height, seed, align="", first_frame=None, last_frame=None) -> io.NodeOutput:
-        n_images = sum(f is not None for f in (first_frame, last_frame))
+    def execute(cls, prompt, seconds, width, height, seed, align="", first_frame=None, last_frame=None, sounds=0,
+                **pictures) -> io.NodeOutput:
+        refs = [ideo.magic_prompt_reference(pictures[k][:1]) for k in sorted(pictures) if pictures[k] is not None]
+        n_images = len(refs) or sum(f is not None for f in (first_frame, last_frame))
         comfy.model_management.unload_all_models()
         comfy.model_management.soft_empty_cache()
         text, why, outputs, server, t0 = None, [], [], None, time.time()
@@ -330,9 +335,12 @@ class H3MagicPrompt(io.ComfyNode):
             log.info("H3 Magic Prompt: llama-server up in %.1f s", server.wait())
             chat = EnhancerChat(server, 2048, 0.7, 20, 0.8)
             outputs = chat.outputs
-            text, why, used = video_enhancer.enhance(
-                chat, prompt, seed, seconds, width, height, align=align,
-                first=None if first_frame is None else first_frame[:1], last=None if last_frame is None else last_frame[:1])
+            if refs:
+                text, why, used = video_enhancer.enhance_ref(chat, prompt, seed, seconds, width, height, refs, sounds)
+            else:
+                text, why, used = video_enhancer.enhance(
+                    chat, prompt, seed, seconds, width, height, align=align,
+                    first=None if first_frame is None else first_frame[:1], last=None if last_frame is None else last_frame[:1])
             log.info("H3 Magic Prompt: %s in %.1f s%s", "done" if used else "no usable rewrite, prompt unchanged",
                      time.time() - t0, "; tries with problems: %s" % why if why else "")
         except Exception as e:  # a cancelled job raises a BaseException and passes through

@@ -4,7 +4,8 @@ Text only, no clips. 30 short prompts like the bot gets (text, start image, end 
 the user named. Details: VIDEO-ENHANCER.md. Run the server on :8080 (the bot holds new video jobs while it answers):
   CUDA_VISIBLE_DEVICES=1 llama-server -m <Qwen3-VL-8B abliterated Q4_K_M> --mmproj <its mmproj> --jinja
       --reasoning-budget 0 -ngl 99 -c 16384 -fa on --port 8080
-usage: ~/ComfyUI/venv/bin/python h3-enhancer-bench.py URL OUT.json [--seeds 1,2] [--temp 0.7] [--only name]
+--refs: the /video_ref cases instead (reference pictures, sounds as a number).
+usage: ~/ComfyUI/venv/bin/python h3-enhancer-bench.py URL OUT.json [--refs] [--seeds 1,2] [--temp 0.7] [--only name]
 """
 import json
 import os
@@ -68,12 +69,37 @@ CASES = [
     ("fl_snow", "it starts to snow", 5, SHOP, SNOW, [r"snow", r"\bcat\b|tabby", r"shop|window"]),
     ("fl_none", "smooth transition", 10, SHOP, SNOW, [r"snow", r"shop|window|street"]),
 ]
+# /video_ref: name, prompt, seconds, pictures, sounds, regexes on the whole text
+REFS = [
+    ("idle", "simple idle animation", 5, [WOLF], 0, [r"wolf", r"yellow", r"red (rubber )?boots"]),
+    ("cafe", "she drinks coffee in a cozy cafe, rain outside", 5, [OC], 0, [r"coffee", r"caf[eé]", r"rain", r"silver|white", r"uniform|military|coat"]),
+    ("dance", "dances to the music", 10, [WOLF], 1, [r"wolf", r"danc", r"<Audio 1> is directly reused as the music"]),
+    ("dance_prompted", "She dances confidently to the beat, hip sways, shoulder rolls, expressive hand gestures. Use audio reference for background music track.", 10, [OC], 1,
+     [r"danc", r"sway", r"shoulder", r"hand", r"<Audio 1> is directly reused"]),
+    ("voice", "he says \"We ride at dawn.\" with the voice from <Audio 1>", 5, [BOY], 1, [r"<d>\[English\] We ride at dawn\.", r"<Audio 1> is the voice-timbre", r"\(S1\)"]),
+    ("duel", "anime battle between <Picture 1> and <Picture 2>, rapid punches, spinning kicks, explosions", 10, [OC, BOY], 0,
+     [r"anime", r"punch", r"kick", r"explo", r"<Subject 1>", r"<Subject 2>"]),
+    ("duel_place", "they fight in front of the shop in picture 3, the shop window shatters", 5, [WOLF, BOY, SHOP], 1,
+     [r"fight", r"window", r"shatter", r"<Subject 3>", r"place|shop|street"]),
+    ("hug", "friends hugging", 5, [WOLF, FOX], 0, [r"hug", r"wolf", r"fox"]),
+    ("place", "the fox from image 1 walks into the bookshop from image 2 and pets the cat", 10, [FOX, SHOP], 0, [r"fox", r"shop", r"\bcat\b", r"pet|strok"]),
+    ("views", "she runs through a field of flowers", 5, [DOG1, DOG2], 0, [r"flower", r"\brun", r"dog|retriever"]),
+    ("object", "someone pours tea from this teapot into two cups", 5, [TEA], 0, [r"teapot", r"two cups", r"pour", r"blue"]),
+    ("bikini", "she wears a red bikini at the beach and waves", 5, [OC], 0, [r"red bikini", r"beach", r"wav", r"partially_preserved"]),
+    ("curvy", "make her fat and curvy with huge hips, she walks toward the viewer", 5, [WOLF], 0, [r"\bfat\b", r"curvy", r"huge hips", r"walk"]),
+    ("clay", "claymation, he trips over a banana peel", 5, [BOY], 0, [r"claymation", r"trip", r"banana"]),
+    ("sing", "singing on stage, crowd cheering", 10, [OC], 1, [r"sing", r"stage", r"crowd", r"cheer"]),
+]
+if "--refs" in sys.argv:
+    CASES = REFS
 
 
 def chat(system, content, schema, seed):
     body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
             "max_tokens": 2048, "temperature": TEMP, "top_k": 20, "top_p": 0.8, "min_p": 0.0, "repeat_penalty": 1.0,
             "seed": seed}
+    if schema is not None:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "caption", "schema": schema}}
     req = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     r = json.load(urllib.request.urlopen(req, timeout=300))
     chat.raw.append(r["choices"][0]["message"]["content"])
@@ -99,14 +125,22 @@ res = []
 for name, prompt, secs, first, last, keys in CASES:
     if ONLY and ONLY not in name:
         continue
-    size = (480, 864) if portrait(first or last) else (864, 480)
-    a, b = load(first, size), load(last, size)
+    refs = "--refs" in sys.argv
+    size = (480, 864) if portrait(first[0] if refs else first or last) else (864, 480)
+    if refs:
+        a = [torch.from_numpy(np.asarray(Image.open(p).convert("RGB"), dtype=np.float32) / 255)[None] for p in first]
+    else:
+        a, b = load(first, size), load(last, size)
     for seed in SEEDS:
         chat.raw, chat.tokens, t0 = [], 0, time.time()
-        text, why, used = ve.enhance(chat, prompt, seed, secs, *size, first=a, last=b)
+        if refs:
+            text, why, used = ve.enhance_ref(chat, prompt, seed, secs, *size, a, last)
+        else:
+            text, why, used = ve.enhance(chat, prompt, seed, secs, *size, first=a, last=b)
         hits = [bool(re.search(k, text, re.I | re.S)) for k in keys]
-        left = ve.problems(prompt, ve.parse(text), secs, a is not None, b is not None) if used else ["prompt unchanged"]
-        res.append({"case": name, "prompt": prompt, "seconds_asked": secs, "pictures": [p for p in (first, last) if p], "seed": seed,
+        left = ([] if len(why) < ve.TRIES else why) if refs else (
+            ve.problems(prompt, ve.parse(text), secs, a is not None, b is not None) if used else ["prompt unchanged"])
+        res.append({"case": name, "prompt": prompt, "seconds_asked": secs, "pictures": first if refs else [p for p in (first, last) if p], "seed": seed,
                     "text": text, "keys": keys, "hits": hits, "retries": why, "left": left, "raw": chat.raw,
                     "tokens": chat.tokens, "words": len(text.split()), "time": round(time.time() - t0, 1)})
         print("%-11s s%d %d/%d %4dw %5.1fs %s %s" % (name, seed, sum(hits), len(keys), len(text.split()), time.time() - t0,

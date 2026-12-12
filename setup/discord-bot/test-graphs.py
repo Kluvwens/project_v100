@@ -2,7 +2,7 @@
 #   venv/bin/python test-graphs.py              every image model at fast quality, plus hi-res and full
 #   [SECONDS=5|10|20 SHAPE=…] [PROMPT=…] [MAGIC=1 for magic_prompt] [LORA=mystic|nsfwanime|…] venv/bin/python test-graphs.py video [start] [end]  one 5 s portrait Pika clip, from
 #                                               start/end images (LORA: a graphs.VIDEO_LORAS key, also for ref)
-#   [REF_PIXELS=n SEED=n TAG=x] venv/bin/python test-graphs.py ref FILE...  one 5 s Pika reference clip (pictures, videos, sounds
+#   [REF_PIXELS=n SEED=n TAG=x PROMPT=… MAGIC=1] venv/bin/python test-graphs.py ref FILE...  one 5 s Pika reference clip (pictures, videos, sounds
 #                                               by extension, shrunk with media.py like the bot does)
 #   (imagine and edit also take LORA=a graphs.IMAGE_LORAS key, e.g. LORA=furry)
 #   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref|snapref2|snapref2s|refadapter,
@@ -157,8 +157,9 @@ async def main():
             tag = (p.get("plan") or ("melody" if p.get("cover") else "full")) + ("-cover" if p.get("cover") else "")
             await run(c, f"song-{tag}-{p['seconds']}s", graph, 1500)
         elif sys.argv[1:2] == ["ref"]:
-            p = {"prompt": "<Picture 1> the fox adventurer runs along the beach from <Video 1>, waves rolling in. "
-                           "Audio: the sound of <Audio 1>, plus the music from <Audio 2>.",
+            p = {"prompt": os.environ.get("PROMPT") or
+                 "<Picture 1> the fox adventurer runs along the beach from <Video 1>, waves rolling in. "
+                 "Audio: the sound of <Audio 1>, plus the music from <Audio 2>.", "magic_prompt": bool(os.environ.get("MAGIC")),
                  "seconds": 5, "shape": "landscape", "seed": int(os.environ.get("SEED", 42)), "refs": [],
                  "lora": os.environ.get("LORA")}
             for i, path in enumerate(sys.argv[2:]):
@@ -180,7 +181,7 @@ async def main():
                     r = {"kind": "audio", "file": await c.upload(wav, base + ".wav")}
                     size = f"{secs:.2f}s"
                 print(f"{path} -> {r} {size} ({time.time() - t0:.1f}s)", flush=True)
-                p["refs"].append(r)
+                p["refs"].append({**r, "slot": i + 1})
             print("labels:", graphs.ref_labels(p["refs"]), flush=True)
             await run(c, "pika-ref-" + "-".join(r["kind"] for r in p["refs"]) + os.environ.get("TAG", ""), graphs.video(p), 3600)
         else:

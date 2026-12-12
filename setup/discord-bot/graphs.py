@@ -542,7 +542,7 @@ def image(p, anima_prefix=""):
 
 
 H3_WRITTEN = re.compile(r"integrated_multimodal_description|overall_soundscape|detailed_description|\[Shot \d|"
-                        r"aligns with|fully referenced", re.I)  # already in H3's own format: Magic Prompt leaves it alone
+                        r"aligns with|fully referenced|subject[_ ]definitions?\s*:|<Subject \d", re.I)  # already in H3's own format: Magic Prompt leaves it alone
 
 
 def h3_align(p, last_shot="[Shot 1]"):
@@ -571,9 +571,34 @@ def h3_prompt(p):
 
 
 def video_magic(p):
-    """Whether /video's magic_prompt applies: not with references or a style (other format), nor on a prompt that
-    is already in H3's format."""
-    return bool(p.get("magic_prompt")) and not p.get("refs") and not p.get("style") and not H3_WRITTEN.search(p["prompt"])
+    """Whether magic_prompt applies: not with a style (own format) or a reference video (the rewriter would have to
+    watch it), and not on a prompt that is already in H3's format."""
+    return bool(p.get("magic_prompt")) and not magic_skip(p)
+
+
+def magic_skip(p):
+    """Why magic_prompt can't be used on these params, for the Queued reply, or None."""
+    kinds = [r["kind"] for r in p.get("refs") or []]
+    if p.get("style"):
+        return "it doesn't work with `style`"
+    if "video" in kinds:
+        return "it doesn't work with a reference video"
+    if kinds and "image" not in kinds:
+        return "it needs at least one reference picture"
+    if kinds and re.search(r"\bstyle\s+(?:of|from|like|as|in)\s+(?:the\s+)?<?(?:picture|image|photo|ref)", p["prompt"], re.I):
+        return "to copy a picture's art style, add it as `style`"  # tested 2026-12-12: the rewrite turned it into a character
+    if H3_WRITTEN.search(p["prompt"]):
+        return "your prompt is already in H3's format"
+    return None
+
+
+def ref_names(p):
+    """The prompt with "ref2" and "picture 2" written as the labels H3 knows the references by (magic_prompt only)."""
+    label = {r.get("slot"): name.split(" (")[0] for r, name in zip(p["refs"], ref_labels(p["refs"]))}
+    text = re.sub(r"\bref(?:erence)?\s?([1-5])\b", lambda m: label.get(int(m.group(1)), m.group(0)), p["prompt"], flags=re.I)
+    n = sum(r["kind"] == "image" for r in p["refs"])
+    return re.sub(r"(?<!<)\b(?:picture|image|photo)\s?([1-5])\b(?!>)",
+                  lambda m: f"<Picture {m.group(1)}>" if int(m.group(1)) <= n else m.group(0), text, flags=re.I)
 
 
 def video(p):
@@ -617,6 +642,10 @@ def video(p):
             "align": h3_align(p, "[Shot LAST]"),
             **{f"{key}_frame": [f"{key}_fit", 0] for key in ("first", "last") if p.get(f"{key}_frame")}}}
         g["cond"]["inputs"]["prompt"] = ["magic", 0]
+        if refs:  # the pictures in <Picture N> order, uncropped; sounds only as a number, it can't hear them
+            pics = [i for i, r in enumerate(refs) if r["kind"] == "image"]
+            g["magic"]["inputs"].update(prompt=ref_names(p), sounds=sum(r["kind"] == "audio" for r in refs),
+                                        **{f"picture_{n}": [f"ref{i}", 0] for n, i in enumerate(pics, 1)})
     count = {"image": 0, "video": 0, "audio": 0}
     for i, r in enumerate(refs or []):
         k, n = r["kind"], count[r["kind"]]

@@ -1517,6 +1517,14 @@ VIDEO_QUALITY_HELP = "With `style` only: normal (6 steps, ~2-3 min) or high (12 
 HIGH_NEEDS_STYLE = "\n-# `quality: high` only applies to `style` transfer, so this ran at the normal 6 steps."
 VIDEO_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.VIDEO_LORAS.items()]
 MAGIC_HELP = "Rewrite my short prompt in H3's own format first, sees your pictures (default: off; not with style)"
+MAGIC_REF_HELP = "Rewrite my short prompt first, sees your pictures (default: off; not with style or a video)"
+
+
+def magic_note(params):
+    why = graphs.magic_skip(params) if params.get("magic_prompt") else None
+    return f"\n-# `magic_prompt` was skipped: {why}." if why else ""
+
+
 VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none): Mystic XXX, NSFW Anime, HMNSFW Realism, Furry, Frieren"
 MAX_MB = {"image": 20, "video": 100, "audio": 50}
 REF_SECONDS = 15        # Pika's limit for all reference videos together, and for all reference audio together
@@ -1604,9 +1612,7 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
             uploads.append((key, file_name(a, ".png"), png))
     if quality == "high" and not params.get("style"):
         params["quality"], ack = "normal", ack + HIGH_NEEDS_STYLE
-    if magic_prompt and not graphs.video_magic(params):
-        ack += ("\n-# `magic_prompt` was skipped: " +
-                ("it doesn't work with `style`." if params.get("style") else "your prompt is already in H3's format."))
+    ack += magic_note(params)
     params["shape"] = shape or orientation or "landscape"
     await submit(interaction, "video", params, uploads, ack)
 
@@ -1634,6 +1640,7 @@ async def video_seconds_autocomplete(interaction: discord.Interaction, current: 
                        shape="landscape or portrait (default: the first picture or video's orientation)",
                        quality=VIDEO_QUALITY_HELP,
                        lora=VIDEO_LORA_HELP,
+                       magic_prompt=MAGIC_REF_HELP,
                        seed="Reuse a seed to get the same video again")
 @app_commands.choices(seconds=SECONDS_CHOICES, shape=VIDEO_SHAPE_CHOICES, quality=VIDEO_QUALITY_CHOICES,
                       lora=VIDEO_LORA_CHOICES)
@@ -1642,9 +1649,12 @@ async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range
                     ref3: discord.Attachment | None = None, ref4: discord.Attachment | None = None,
                     ref5: discord.Attachment | None = None, style: discord.Attachment | None = None,
                     seconds: int = 5, shape: str | None = None, quality: str = "normal",
-                    lora: str | None = None, seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
+                    lora: str | None = None, magic_prompt: bool = False,
+                    seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
     params = {"prompt": prompt, "seconds": seconds, "shape": shape, "quality": quality, "lora": lora, "seed": seed,
               "refs": []}
+    if magic_prompt:
+        params["magic_prompt"] = True
     if refusal(interaction, "video", prompt):
         return await submit(interaction, "video", params)
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1703,6 +1713,7 @@ async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range
         ack += " With a reference video this takes about 9 min for 5 s, 20+ min for 10 s."
     if quality == "high" and not style:
         ack += HIGH_NEEDS_STYLE
+    ack += magic_note(params)
     await submit(interaction, "video", params, uploads, ack)
 
 
@@ -2257,7 +2268,8 @@ async def show_help(interaction: discord.Interaction):
         "(a video's own sound counts as an <Audio> too). The bot tells you the names when it queues the job; "
         "use them in the prompt, like \"<Picture 1> walks through <Picture 2> while <Audio 1> plays\". "
         "Big pictures and videos are scaled down, and videos are cut to the clip's length. A reference video makes "
-        "the job several times slower, and its subject can take over from your pictures.\n\n"
+        "the job several times slower, and its subject can take over from your pictures. `magic_prompt` works here too: it "
+        "looks at your pictures and writes out who is who (not with `style` or a reference video).\n\n"
         "**/song** makes a full 48 kHz stereo song with vocals and accompaniment using **YuE2-3B** (MP3 posted right "
         "in chat). Put genre, vocal style, language, tempo and instruments in `style`, and structured lyrics with "
         "`[Verse]` / `[Chorus]` / `[Bridge]` tags in `lyrics` (use `\\n` for line breaks on mobile, or leave `lyrics` "
