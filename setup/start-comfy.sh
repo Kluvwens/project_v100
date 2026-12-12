@@ -28,10 +28,6 @@ if [[ ${CARD:-32} == 16 ]]; then
     NAME=comfy16
     EXTRA=(--output-directory "$HOME/ComfyUI/output/card16" --temp-directory "$HOME/comfy16"
            --user-directory "$HOME/comfy16/user")
-    mkdir -p ~/ComfyUI/output/card16 ~/comfy16/user/default
-    # first start: same settings as the main one; always refresh sidebar workflows so make-workflows.py reaches :8189
-    [[ -e ~/comfy16/user/default/comfy.settings.json ]] || cp -r ~/ComfyUI/user/default/. ~/comfy16/user/default/
-    [[ -d ~/ComfyUI/user/default/workflows ]] && cp -r ~/ComfyUI/user/default/workflows ~/comfy16/user/default/
 else
     GPU=${GPU:-GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3}
     PORT=${PORT:-8188}
@@ -40,15 +36,43 @@ else
 fi
 LOG=~/$NAME.log
 
-# "=name": exact match. A plain -t comfy also matches comfy16 when "comfy" itself isn't running.
-tmux kill-session -t "=$NAME" 2>/dev/null && sleep 2
+source "$HOME/gpu-handoff.sh" || exit 1
+LANE=big
+[[ $NAME == comfy16 ]] && LANE=small
+gpu_lock "$LANE" || exit 1
+if [[ $LANE == big ]]; then
+    llm_port=$(ss -Htln 'sport = :8080') || exit 1
+    [[ -z $llm_port ]] || { echo "port 8080 is busy" >&2; exit 1; }
+fi
+if [[ $LANE == big ]] && { tmux has-session -t =llm 2>/dev/null || tmux has-session -t =benchllm 2>/dev/null; }; then
+    echo "LLM owns the 32 GB card" >&2
+    exit 1
+fi
+if [[ ${V100_ENSURE:-0} == 1 ]]; then
+    # A failed /system_stats probe does not authorize a restart.
+    if tmux has-session -t "=$NAME" 2>/dev/null; then
+        curl -fsS -m 3 -o /dev/null "http://127.0.0.1:$PORT/system_stats"
+        exit $?
+    fi
+    listeners=$(ss -Htln "sport = :$PORT") || exit 1
+    [[ -z $listeners ]] || exit 1
+else
+    gpu_stop_idle "$LANE" "$PORT" "$NAME" || exit 1
+fi
+if [[ $LANE == small ]]; then
+    # make-workflows.py writes each lane directly. Preserve edits to existing local workflows.
+    mkdir -p ~/ComfyUI/output/card16 ~/comfy16/user/default || exit 1
+    if [[ ! -e ~/comfy16/user/default/comfy.settings.json ]]; then
+        cp -rn ~/ComfyUI/user/default/. ~/comfy16/user/default/ || exit 1
+    fi
+fi
 [[ -f $LOG ]] && mv "$LOG" "${LOG%.log}.prev.log"
 # TORCHINDUCTOR_COMPILE_THREADS=1: v100_fp16's few fused kernels compile in-process instead of through a pool of
 # 12 workers that then stays resident (~0.5 GB RAM)
-tmux new -d -s "$NAME" "cd ~/ComfyUI && CUDA_VISIBLE_DEVICES=$GPU TORCHINDUCTOR_COMPILE_THREADS=1 venv/bin/python main.py --listen 0.0.0.0 --port $PORT ${EXTRA[*]} ${ARGS[*]} 2>&1 | tee $LOG"
+tmux new -d -s "$NAME" 9>&- "cd ~/ComfyUI && V100_LANE=$LANE CUDA_VISIBLE_DEVICES=$GPU TORCHINDUCTOR_COMPILE_THREADS=1 venv/bin/python main.py --listen 0.0.0.0 --port $PORT ${EXTRA[*]} ${ARGS[*]} 2>&1 | tee $LOG" || exit 1
 
 for _ in $(seq 1 60); do
-    curl -s -o /dev/null -m 2 "http://127.0.0.1:$PORT/system_stats" && { echo "ComfyUI ($NAME, :$PORT) up with: ${ARGS[*]}"; exit 0; }
+    curl -fs -o /dev/null -m 2 "http://127.0.0.1:$PORT/system_stats" && { echo "ComfyUI ($NAME, :$PORT) up with: ${ARGS[*]}"; exit 0; }
     sleep 2
 done
 echo "ComfyUI ($NAME) did not come up; last log lines:"

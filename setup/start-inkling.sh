@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# (Re)start ninfer-serve (0.25.0, V100 build) with Inkling-2-Mini-Unbound v3.1 in tmux session "llm" on :8080.
+# Start ninfer-serve (0.25.0, V100 build) with Inkling-2-Mini-Unbound v3.1 in tmux session "llm" on :8080.
 # The artifact is our exact repack of nokeepai's v3.1 NVFP4 checkpoint (setup/inkling2-to-gguf.sh, then
 # ninfer's inkling2_gguf recipe via setup/inkling2-ninfer-convert.sh), with Unsloth's DSpark drafter and BF16
-# vision tower: nothing re-quantized. Stop the 32 GB ComfyUI first (`tmux kill-session -t =comfy`).
+# vision tower: nothing re-quantized. The launcher checks both queues before taking the 32 GB GPU.
 #
 # Defaults: vision on, Inco's DFlash2 drafter (dflash2/ beside the model, pinned like ninfer's
 # download-model.sh; 101-148 t/s vs DSpark's 82-137, identical outputs: speculation here never changes the answer;
@@ -43,14 +43,19 @@ case "$SPEC" in
     *) echo "SPEC must be dspark, dflash2 or none" >&2; exit 2 ;;
 esac
 
-tmux kill-session -t =llm 2>/dev/null || true
+source "$HOME/gpu-handoff.sh" || exit 1
+[[ -s $MODEL ]] || { echo "Missing model: $MODEL" >&2; exit 1; }
+[[ -x "$BIN" ]] || { echo "Missing executable: $BIN" >&2; exit 1; }
+gpu_take_for_llm || exit 1
 # wait until whatever served :8080 (ninfer, RustingStrata or llama-server) has let go of the port
 for _ in $(seq 1 40); do
     ss -Htln 'sport = :8080' | grep -q . || break
     sleep 0.5
 done
+listeners=$(ss -Htln 'sport = :8080')
+[[ -z $listeners ]] || { echo "port 8080 is still busy" >&2; exit 1; }
 rm -f "$LOG"
-tmux new -d -s llm "ulimit -l unlimited 2>/dev/null || true; LD_LIBRARY_PATH=/usr/local/cuda/lib64 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$DEVICE NINFER_SM70_TENSOR_CORES=1 $BIN $ARGS $EXTRA_ARGS 2>&1 | tee $LOG"
+tmux new -d -s llm 9>&- "ulimit -l unlimited 2>/dev/null || true; LD_LIBRARY_PATH=/usr/local/cuda/lib64 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$DEVICE NINFER_SM70_TENSOR_CORES=1 $BIN $ARGS $EXTRA_ARGS 2>&1 | tee $LOG"
 
 for _ in $(seq 1 60); do
     if ! tmux has-session -t =llm 2>/dev/null; then
@@ -58,7 +63,7 @@ for _ in $(seq 1 60); do
         tail -25 "$LOG"
         exit 1
     fi
-    if curl -sf http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
+    if curl -sf -m 3 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
         echo "ninfer-serve up: $MODEL (spec=$SPEC, vision=$VISION, ctx=$CTX, kv=$KV, loop=$LOOP)"
         exit 0
     fi
