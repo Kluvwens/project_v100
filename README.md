@@ -12,13 +12,13 @@
   - **Intel Xeon E5-2680 v4** (14 cores / 28 threads, 40 PCIe 3.0 lanes — both V100s run at full PCIe Gen3 x16), ASRock X99 Extreme4, **64 GB RAM** (upgraded 2026-11-24)
 - **OS and drivers:** Ubuntu Server 24.04.5. NVIDIA 580-server driver, the last branch that supports Volta. CUDA 12.9 toolkit at `/usr/local/cuda`.
 - **Hard limits for these cards:** no CUDA 13, no `-open` driver, no cu128+ PyTorch (all dropped `sm_70`). PyTorch must come from the **cu126** index (2.14.1).
-- **Disks and swap:** boot SATA SSD (`/` and `/srv/comfyui-input`, symlinked from `~/ComfyUI/input` since 2026-11-25 to avoid HDD spin-up on uploads), NVMe at `/home` (models, ComfyUI, bot since 2026-11-10), 1 TB WD HDD at `/mnt/hdd` (`~/ComfyUI/output` and old test folders symlinked there since 2026-11-11; mounted `nofail`), `/swap.img` at 48 GB (unused under normal load with 64 GB RAM).
+- **Disks and swap:** boot SATA SSD (`/` and `/srv/comfyui-input`, symlinked from `~/ComfyUI/input` since 2026-11-25 to avoid HDD spin-up on uploads), NVMe at `/home` (models, ComfyUI, bot since 2026-11-10), 1 TB WD HDD at `/mnt/hdd` (`~/ComfyUI/output` and old test folders symlinked there since 2026-11-11; mounted `nofail`), `/mnt/nvme/swap.img` at 48 GB (unused under normal load with 64 GB RAM).
 - **Other software:** Ollama was removed 2026-11-09 (unused; the LLM runs on the llama.cpp fork below); unused Docker/containerd can be disabled with `setup/host-polish.sh`.
 - **Upgrades:** automatic upgrades are off since 2026-11-09 (`/etc/apt/apt.conf.d/99-v100-no-auto-upgrades`); upgrade by hand and reboot (see `COMMANDS.md`). pip in the ComfyUI venv is pinned to the cu126 torch builds (`setup/v100-constraints.txt`).
 
 ## ComfyUI
 
-- **Location:** ComfyUI `0.47.0`+ (master `56af7a596`) at `~/ComfyUI` (venv), updated 2026-10-30 for the SOL VAE, 2026-11-10 for MiniMax-H3-Image, 2026-12-07 for dynamic-VRAM fixes and H3 sequential context windows (regression check: all 26 bot test outputs and the Pika clip byte-identical to v0.45, same times) and 2026-12-09 for Ideogram 4.6 (all 27 outputs and the clip byte-identical to 43fe2cb06; see `IDEOGRAM-4.6.md`). Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
+- **Location:** ComfyUI `v0.48.0` (commit `96489a738`) at `~/ComfyUI` (venv), updated 2026-10-30 for the SOL VAE, 2026-11-10 for MiniMax-H3-Image, 2026-12-07 for dynamic-VRAM fixes and H3 sequential context windows (regression check: all 26 bot test outputs and the Pika clip byte-identical to v0.45, same times) and 2026-12-09 for Ideogram 4.6 (all 27 outputs and the clip byte-identical to 43fe2cb06; see `IDEOGRAM-4.6.md`). Roll back with `~/comfyui-rollback.sh` (see `COMMANDS.md`).
 - **Start:** `bash ~/start-comfy.sh` runs it in tmux session `comfy` on :8188 on the 32 GB card, with `--fp16-unet` by default. The log is at `~/comfy.log`. Since 2026-11-24, `bash ~/start-comfy16.sh` runs a second one on the 16 GB card (tmux `comfy16`, :8189, `~/comfy16.log`, own output/temp/user folders). The bot sends video and H3 jobs to the first one and all other image models to the second (see `setup/discord-bot/README.md`).
 - **comfy_kitchen:** the `cuda` backend is off (ComfyUI wants cu130, and its prebuilt kernels start at sm_75). The
   `triton` backend is off too (tried 2026-12-10: −1.5 to −5 % per job on the 16 GB card, nothing on H3; see
@@ -34,7 +34,7 @@
 |---|---|---:|
 | DiT | `minimax_h3_fl2va_pruned_fp8_scaled` | 20.0 GB |
 | Text encoder (Qwen3-VL 32B) | `qwen3vl_32b_minimax_h3_nvfp4_awq` | 15.0 GB |
-| Video VAE | `minimax_h3_sol_vae_fp16` (SOL: stock encoder + distilled decoder, 3.7x faster decode, default since 2026-10-30); stock `minimax_h3_video_vae_fp16` kept for a ComfyUI rollback | 3.6 GB (+ 5.0 GB stock) |
+| Video VAE | `minimax_h3_sol_vae_fp16` (SOL: stock encoder + distilled decoder, 3.7x faster decode, default since 2026-10-30); a rollback to the stock VAE requires a fresh download | 3.6 GB |
 | Pika H3 Flex LoRA (6 step; replaced the 8-step turbo LoRA, deleted 2026-10-29) | `pika_h3_flex_fl2va_comfy_bf16` (+ `pika_h3_flex_ref2va_comfy_bf16` for reference-to-video, with `minimax_h3_ref2va_pruned_fp8_scaled`, 21 GB) | 2.0 GB each |
 | Audio VAE | `minimax_h3_audio_vae_fp32` | 0.6 GB |
 

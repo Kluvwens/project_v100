@@ -86,8 +86,13 @@ deleted (5.9 GB); re-download from HauhauCS if ever needed.
   descs ("…no transparent background"). Fix: the official transparency line and section are cut from the system
   prompt unless the prompt asks for transparency (`CLEAR_ASKED`: transparent, cutout, PNG, sticker, isolated…;
   `T2I_SYS` / `T2I_SYS_CLEAR`). A guard on the background field and "on a transparent background" stays.
-  Rerun (`qvl-t2i-3.json`): 0 transparent, details kept 203/204, 42/42 illustration, 0 unclothed, 0 unasked nudity,
-  10 retries, 0 patched, ~312 words / 5.0 elements, **9.6 s per caption with retries**.
+  The saved `qvl-t2i-3.json` combines 42 text-to-image captions (185/186 detail checks, 10.49 s mean)
+  and six edits (18/18, 3.30 s mean). The combined result was 203/204 with 10 retries and a 9.59 s mean.
+  All 42 text-to-image captions matched the illustration check. None requested a transparent background.
+  These scores cover final caption text, including repairs. They do not score rendered images.
+- Deployment follow-up (December 11 ET). The revised node keeps the case of quoted lettering, checks cancellation
+  and rejects truncated output. The clothing guard no longer treats words like “striped” or “cumulus” as requests
+  for nudity. It rejects unrequested nudity on the last attempt too. See [live verification](ROLLOUT.md).
 - Real graph on :8189 after the fix: T2I job 46 s (Magic Prompt 18.5 s, the bunny with fur, ears and tail, sign text
   right), edit 35 s (Magic Prompt 8 s).
 - Lesson: when tuning an enhancer, also scan its output for things nobody asked for, not only for kept words.
@@ -134,9 +139,9 @@ touching the bot; the old node is in `~/ideogram_magic_fast.bak-20261211`. The b
   - **Abliterated Qwen3-VL-8B Instruct tested 2026-12-12** (prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2-GGUF,
     Q4_K_M 5.0 GB + mmproj f16 1.2 GB in `~/models/llm/qwen3vl-8b-abliterated/`). It ran through the same
     `gemma_enhancer.py` (same prompts, schema and guards; `--jinja --reasoning-budget 0`).
-    `setup/ideogram-qwenvl-bench-runner.sh` frees ComfyUI's models on the 32 GB card first (`POST :8188/free`);
+    The original `setup/ideogram-qwenvl-bench-runner.sh` freed ComfyUI's models on the 32 GB card first (`POST :8188/free`);
     the first try hit OOM because two video jobs had left ~30 GB loaded.
-  - Text to image (second run): 202/204 details kept, 42/42 illustration, 0 unclothed, 0 unasked nudity,
+  - Combined text and edit cases (second run): 202/204 details kept, 42/42 illustration, 0 unclothed, 0 unasked nudity,
     7 retries, 7.3 s per caption with retries (Gemma 5.5 s).
   - Edits (checks fixed: "nude… instead of" counts; the front-view bikini must not keep every view): old Qwen
     98/99, Qwen3-VL as is 95/99 (4.6 s), Qwen3-VL with layout hints + guards 94/99 (12.1 s, 6 JSON breaks, ignores
