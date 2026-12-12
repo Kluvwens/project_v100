@@ -10,3 +10,12 @@ server-backup/
 token.txt
 __pycache__/
 *.pyc
+# Local bot activity, reference media and controller state
+setup/discord-bot/config.toml
+setup/discord-bot/state.json*
+setup/discord-bot/jobs.jsonl*
+setup/discord-bot/pending/
+setup/discord-bot/magic-captions.jsonl*
+setup/fancurve/status.json*
+setup/fancurve/override.json*
+setup/qwen4-bench/out/

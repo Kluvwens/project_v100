@@ -1,27 +1,31 @@
 # Checks that Discord-side network errors (Wi-Fi / DNS drops) can't lose a job. No Discord login, no ComfyUI, no GPU:
-# Discord and ComfyUI are faked. Run it in a COPY of the bot folder (it writes jobs.jsonl and state.json next to
-# bot.py), one level below the folder that has make-workflows.py, with the bot's venv:
-#   mkdir ~/bot-test && cp ~/discord-bot/{bot,graphs,comfy,media,test-network}.py ~/discord-bot/config.toml ~/bot-test/
-#   cd ~/bot-test && ~/discord-bot/venv/bin/python test-network.py
+# Run with the bot venv. State and pending uploads always go to a temporary directory.
+import runpy
+import tempfile
+import io
+from pathlib import Path
+import av
 import asyncio
 import json
 import os
 import socket
 import sys
 import types
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import discord
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-if os.path.exists(os.path.join(HERE, "token.txt")):
-    sys.exit("this looks like the live bot folder; run the test in a copy (see the top of this file)")
-for name in ("jobs.jsonl", "state.json"):
-    if os.path.exists(os.path.join(HERE, name)):
-        os.remove(os.path.join(HERE, name))
+import bot
 
-import bot  # noqa: E402  (after the live-folder check)
+sandbox = tempfile.TemporaryDirectory()
+bot.STATE = os.path.join(sandbox.name, "state.json")
+bot.JOB_LOG = os.path.join(sandbox.name, "jobs.jsonl")
+bot.PENDING = os.path.join(sandbox.name, "pending")
+bot.ADMIN_IDS = {43210}
+bot.GUILD_IDS = set()
+bot.CFG["require_nsfw_channel"] = False
+bot.LIMITS.update(max_jobs_per_user=2, max_queue=15)
 
 _sleep = asyncio.sleep
 slept = []
@@ -153,7 +157,7 @@ async def main():
         async def up(self):
             return True
 
-        async def run(self, graph, on_queued, on_progress, timeout, resume, timing=None):
+        async def run(self, graph, on_queued, on_progress, timeout, resume, timing=None, on_submitting=None):
             timing = timing or bot.Timing()
             timing.accepted()
             await on_queued("pid", "cid")
@@ -250,7 +254,7 @@ async def main():
         async def up(self):
             return self.alive
 
-        async def run(self, graph, on_queued, on_progress, timeout, resume, timing=None):
+        async def run(self, graph, on_queued, on_progress, timeout, resume, timing=None, on_submitting=None):
             if self.gate:
                 await self.gate.wait()
             self.ran.append(graph is not None)
@@ -660,7 +664,292 @@ async def main():
        and "owner only" in str(inter20.response.send_message.call_args))
     bot.queue.clear()
 
+    # Regressions from the December audit.
+    def interaction_for(uid=123, channel=11):
+        a = MagicMock()
+        a.user.id, a.user.guild_permissions.administrator = uid, False
+        a.channel.id, a.guild.filesize_limit = channel, 10**7
+        a.channel.send = AsyncMock(return_value=MagicMock(id=77))
+        a.response.send_message, a.followup.send = AsyncMock(), AsyncMock()
+        a.response.is_done = lambda: False
+        return a
+
+    def pages(a):
+        return [c.args[0] for c in a.response.send_message.call_args_list + a.followup.send.call_args_list]
+
+    def fits(parts):
+        return all(0 < len(p.encode("utf-16-le")) <= 4000 for p in parts)
+
+    for tp in (discord.ChannelType.text, discord.ChannelType.private):
+        a = interaction_for()
+        a.channel.type = tp
+        await bot.show_help.callback(a)
+        ok(f"help fits in {tp}", len(pages(a)) > 1 and fits(pages(a)))
+    ok("overlong Unicode lines split cleanly", fits(list(bot.message_pages("😀" * 3001))))
+    a = interaction_for(channel=1)
+    bot.queue[:] = [make_job(i, prompt="*" * 60) for i in range(101, 116)]
+    for j in bot.queue:
+        j.user.display_name = "x" * 32
+    bot.queue[0].channel.id = 2
+    bot.queue[0].params["prompt"] = "private marker"
+    bot.running["big"] = make_job(150)
+    bot.running["big"].channel.id = 3
+    bot.running["big"].user.display_name = "private user"
+    await bot.show_queue.callback(a)
+    ok("queue hides other channels and fits every page",
+       fits(pages(a)) and "private" not in "".join(pages(a)) and len(pages(a)) > 1)
+    bot.queue.clear()
+    bot.running.clear()
+    a = interaction_for()
+    gate = asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        await gate.wait()
+    a.response.send_message.side_effect = hold
+    requests = [asyncio.create_task(bot.submit(a, "image", make_job(i).params)) for i in range(3)]
+    await _sleep(0)
+    ok("no pickup before status post", not bot.next_job("small"))
+    gate.set()
+    await asyncio.gather(*requests)
+    ok("three overlapping requests reserve only two slots", len(bot.queue) == 2)
+    bot.queue.clear()
+    a = interaction_for()
+    a.response.send_message.side_effect = TimeoutError
+    await bot.submit(a, "image", make_job(1).params, [("character", "x.png", b"old")])
+    first = bot.queue.pop()
+    other = make_job(first.id)
+    other.uploads = [("character", "x.png", b"new")]
+    bot.persist_uploads(other)
+    ok("same ID and filename never reuse media", Path(first.uploads[0][2]).read_bytes() == b"old"
+       and Path(other.uploads[0][2]).read_bytes() == b"new")
+    state = Path(bot.STATE)
+    saved = json.loads(state.read_bytes())
+    ok("lost acknowledgement retains committed ID and job", saved["next_id"] > first.id and len(saved["jobs"]) == 1)
+    client.fetch_channel.side_effect = TimeoutError("synthetic outage")
+    for _ in range(2):
+        try:
+            await bot.restore(client)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("restore silently ignored a transient error")
+    ok("repeated transient restore leaves snapshot intact", json.loads(state.read_bytes()) == saved and not bot.queue)
+    client.fetch_channel.side_effect = None
+    client.fetch_channel.return_value.get_partial_message.return_value.id = 77
+    saved["jobs"] *= 2
+    state.write_text(json.dumps(saved), encoding="utf-8")
+    with open(bot.JOB_LOG, "ab") as f:
+        f.write(b'{"job":')
+    await bot.restore(client)
+    ok("duplicate saved job restored once, torn log tail preserved",
+       len(bot.queue) == 1 and bool(list(Path(sandbox.name).glob("jobs.jsonl.torn-*"))))
+    bot.queue.clear()
+    j = make_job(190, "song", seconds=45)
+    j.filesize_limit = 2
+    with patch.object(bot.media, "shrink_audio", return_value=b"123"):
+        await bot.deliver(j, [("actual.flac", b"123")], None)
+    ok("oversized file is not a delivery", log_of(190)[0]["outcome"] == "oversized"
+       and "actual.flac" in log_of(190)[0]["reason"])
+
+    j = make_job(191)
+    j.params["prompt"] = "\U0001f680" * 3000
+    await bot.deliver(j, [("discord/original.png", b"img"), ("discord/second.png", None)], None)
+    ok("missing second download reports partial", log_of(191)[0]["outcome"] == "partial")
+    ok("result fits 2000 UTF-16 units", len(j.channel.send.call_args.args[0].encode("utf-16-le")) <= 4000)
+
+    for num in (190, 191):
+        interaction = MagicMock(channel_id=1, channel=j.channel, message=None)
+        interaction.response.send_message = AsyncMock()
+        with patch.object(bot, "submit", new=AsyncMock()) as submit:
+            await bot.rerun(interaction, num)
+            ok(f"rerun works after incomplete delivery #{num}", submit.await_count == 1)
+            interaction.channel_id = 2
+            await bot.rerun(interaction, num)
+            ok(f"rerun stays in the original channel #{num}", submit.await_count == 1)
+    ok("no edit button without a delivered attachment",
+       all(type(c).__name__ != "EditThis" for c in bot.result_view(j, has_media=False).children))
+
+    for rate in (12, 24, 30, 60):
+        buf = io.BytesIO()
+        with av.open(buf, "w", format="mp4") as v:
+            stream = v.add_stream("libx264", rate=rate)
+            stream.width = stream.height = 64
+            for i in range(rate * 2):
+                frame = av.VideoFrame(64, 64, "yuv420p")
+                frame.pts = i
+                for plane in frame.planes:
+                    plane.update(bytes(plane.buffer_size))
+                for packet in stream.encode(frame):
+                    v.mux(packet)
+            for packet in stream.encode():
+                v.mux(packet)
+        ok(f"2 s at {rate} fps stays 2 s", bot.media.video(buf.getvalue(), 120, 4096)[2] == 2)
+
+    import wave
+    from PIL import Image
+
+    for rate in (8000, 16000, 22050, 32000, 44100, 48000, 96000):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(bytes(2 * rate * 2))
+        wav_data, duration = bot.media.audio(buf.getvalue(), 5)
+        with wave.open(io.BytesIO(wav_data)) as decoded:
+            ok(f"exactly two seconds of {rate} Hz audio survive conversion",
+               duration == 2 and decoded.getnframes() == 96000)
+
+    w, h = bot.media._fit(2232, 1480, 1024 * 1024)
+    ok("both axes rounding up stays inside the image limit", w * h <= 1024 * 1024)
+    for rate in (12, 30):
+        buf = io.BytesIO()
+        with av.open(buf, "w", format="mp4") as v:
+            stream = v.add_stream("libx264", rate=rate)
+            stream.width = stream.height = 64
+            for i in range(rate * 2):
+                frame = av.VideoFrame.from_image(Image.new("RGB", (64, 64), "black" if i < rate else "white"))
+                frame.pts = i
+                for packet in stream.encode(frame):
+                    v.mux(packet)
+            for packet in stream.encode():
+                v.mux(packet)
+        result = bot.media.video(buf.getvalue(), 120, 4096)
+        with av.open(io.BytesIO(result[0])) as v:
+            light = [frame.to_image().getpixel((32, 32))[0] > 128 for frame in v.decode(video=0)]
+        ok(f"{rate} fps scene change lands on frame 24", light == [False] * 24 + [True] * 24)
+
+    j = make_job(193)
+    async def check_logged():
+        ok("posted result recorded before Discord status deletion", log_of(j.id)[0]["outcome"] == "done")
+    j.status.delete = check_logged
+    await bot.deliver(j, [("picture.png", b"pixel")], None)
+
+    class Closed:
+        depth = peak = attempts = 0
+
+        async def __aenter__(self):
+            self.depth += 1
+            self.attempts += 1
+            self.peak = max(self.peak, self.depth)
+            return self
+
+        async def __aexit__(self, *args):
+            self.depth -= 1
+
+        async def receive(self, **kwargs):
+            return types.SimpleNamespace(type=aiohttp.WSMsgType.CLOSED)
+
+    ws = Closed()
+    c = bot.Comfy("http://unused.invalid")
+    c.session = AsyncMock(return_value=types.SimpleNamespace(ws_connect=lambda *a, **k: ws))
+    c._history, c._queued = AsyncMock(return_value=None), AsyncMock(return_value=True)
+    c.cancel = AsyncMock()
+    try:
+        await c.run({}, timeout=0.05, resume=("pid", "cid"))
+    except bot.ComfyError as e:
+        ok("reconnect has one deadline and one socket", "timed out" in str(e) and ws.attempts > 1
+           and ws.peak == 1 and ws.depth == 0 and c.cancel.await_count == 1)
+    else:
+        raise AssertionError("expected timeout")
+    saved_ids = []
+    async def save_ids(pid, cid):
+        saved_ids.append((pid, cid))
+
+    c = bot.Comfy("http://unused.invalid")
+    session = MagicMock()
+    session.ws_connect.return_value = Closed()
+    c.session = AsyncMock(return_value=session)
+
+    class BrokenResponse:
+        async def __aenter__(self):
+            raise aiohttp.ServerDisconnectedError()
+        async def __aexit__(self, *args):
+            pass
+
+    def post(url, json):
+        ok("prompt ID saved before sending", saved_ids == [(json["prompt_id"], json["client_id"])])
+        return BrokenResponse()
+    session.post.side_effect = post
+    history = {"outputs": {"save": {"images": [dict(filename="a.png", type="output"),
+                                               dict(filename="b.png", type="output")]}}}
+    c._history = AsyncMock(side_effect=[None, history])
+    c._queued = AsyncMock(return_value=False)
+    good = MagicMock()
+    good.__aenter__.return_value.status = 200
+    good.__aenter__.return_value.read = AsyncMock(return_value=b"data")
+    session.get.side_effect = [BrokenResponse(), good, BrokenResponse(), BrokenResponse(), BrokenResponse()]
+    files = await c.run({}, timeout=2, on_submitting=save_ids)
+    ok("lost POST response reconciles by ID with no resubmission",
+       session.post.call_count == 1 and c._history.call_args.args[0] == saved_ids[0][0])
+    ok("view retries keep successful siblings", files == [("a.png", b"data"), ("b.png", None)])
+
+    out = Path(sandbox.name)
+    with patch.dict(os.environ, {"TEST_OUT": str(out)}):
+        runner = runpy.run_path(str(Path(__file__).with_name("test-graphs.py")))
+    fake = AsyncMock()
+    fake.run.return_value = [("discord/a.png", b"a"), ("discord/b.png", None), ("discord/c.png", b"c")]
+    try:
+        await runner["run"](fake, "batch", {}, 5)
+    except bot.ComfyError as exc:
+        ok("graph runner reports missing downloads", "discord/b.png" in str(exc))
+    else:
+        raise AssertionError("incomplete batch reported as successful")
+    ok("graph runner saves both siblings without empty or overwritten files",
+       (out / "batch-1.png").read_bytes() == b"a" and (out / "batch-3.png").read_bytes() == b"c"
+       and not (out / "batch-2.png").exists())
+
+    j = make_job(194)
+    j.prompt_id, j.client_id = "already-sent", "client"
+    j.uploads = [("image", "old.png", "missing-input.png")]
+    c.run = AsyncMock(return_value=[("image.png", b"data")])
+    with patch.dict(bot.comfies, {"big": c}), patch.object(bot.graphs, "image", side_effect=AssertionError):
+        await bot.run_job(j)
+    ok("resume follows existing prompt without rebuilding the graph or uploading files",
+       c.run.await_args.args[4] == ("already-sent", "client") and log_of(194)[0]["outcome"] == "done")
+
+    j = make_job(195)
+    j.prompt_id, j.client_id = "restored", "client"
+    bot.queue.append(j)
+    bot.save_state()
+    a = interaction_for(j.user.id, j.channel.id)
+    a.response.defer = AsyncMock()
+    a.response.is_done = lambda: True
+
+    async def no_ack(pid):
+        ok("restored cancellation holds lane until acknowledged",
+           pid == "restored" and not bot.next_job(j.lane) and not j.cancelled)
+        raise TimeoutError
+
+    c.cancel = AsyncMock(side_effect=no_ack)
+    with patch.dict(bot.comfies, {j.lane: c}):
+        await bot.cancel.callback(a, j.id)
+        ok("lost cancellation leaves the restored job resumable",
+           j in bot.queue and j.ready and not j.cancelled and not log_of(j.id)
+           and json.loads(state.read_bytes())["jobs"][0]["prompt_id"] == "restored")
+        c.cancel.side_effect = None
+        await bot.cancel.callback(a, j.id)
+        ok("restored cancellation reaches the original server and removes the job",
+           c.cancel.await_count == 2 and c.cancel.await_args.args == ("restored",)
+           and j not in bot.queue and log_of(j.id)[0]["outcome"] == "cancelled"
+           and not json.loads(state.read_bytes())["jobs"])
+        j = make_job(196)
+        j.prompt_id = "delivering"
+        bot.running[j.lane] = j
+        async def posting(*args, **kwargs):
+            await bot.cancel.callback(a, j.id)
+            return "sent"
+        j.channel.send.side_effect = posting
+        await bot.deliver(j, [("image.png", b"data")], None)
+        ok("cancelling during a result post does not claim success",
+           "already finishing" in pages(a)[-1] and c.cancel.await_count == 2 and not j.cancelled
+           and log_of(j.id)[0]["outcome"] == "done")
+        bot.running.clear()
+
     print(f"\nall {len(passed)} checks passed")
 
 
-asyncio.run(main())
+try:
+    asyncio.run(main())
+finally:
+    sandbox.cleanup()

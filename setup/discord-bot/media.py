@@ -25,7 +25,16 @@ class MediaError(Exception):
 
 def _fit(w, h, max_pixels, multiple=1):
     s = min(1.0, math.sqrt(max_pixels / (w * h)))
-    return max(multiple, round(w * s / multiple) * multiple), max(multiple, round(h * s / multiple) * multiple)
+    x = max(multiple, round(w * s / multiple) * multiple)
+    y = max(multiple, round(h * s / multiple) * multiple)
+    if x * y > max_pixels:
+        # Rounding both axes up can exceed the advertised pixel budget. Reduce the
+        # longer axis first so the correction changes the aspect ratio as little as possible.
+        if x >= y:
+            x = max(multiple, max_pixels // (y * multiple) * multiple)
+        else:
+            y = max(multiple, max_pixels // (x * multiple) * multiple)
+    return x, y
 
 
 def image(data, max_pixels=MAX_IMAGE_PIXELS):
@@ -61,6 +70,10 @@ def _wav(data, max_seconds):
                 pcm += bytes(out.planes[0])[:out.samples * 4]
             if len(pcm) >= limit:
                 break
+        if len(pcm) < limit:
+            # Flush filter delay at EOF. Otherwise a valid 2 s / 44.1 kHz WAV loses 17 samples.
+            for out in resampler.resample(None):
+                pcm += bytes(out.planes[0])[:out.samples * 4]
         del pcm[limit:]
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -96,36 +109,53 @@ def video(data, max_frames, max_pixels):
     with src, av.open(buf, "w", format="mp4") as dst:
         if not src.streams.video:
             raise MediaError("has no video track.")
-        out, start = None, None
+        stream = src.streams.video[0]
+        step = 1 / float(stream.average_rate) if stream.average_rate else 1 / FPS
+        previous, start, end = None, None, 0.0
+
+        def emit(frame, until):
+            # A frame is visible from its PTS until the next PTS. A future frame
+            # must not replace an earlier one when expanding low-rate footage.
+            nonlocal n
+            until = min(max_frames, until)
+            if n >= until:
+                return
+            img = frame.to_image()
+            if getattr(frame, "rotation", 0):
+                img = img.rotate(frame.rotation, expand=True)
+            if img.size != (w, h):
+                img = img.resize((w, h), Image.LANCZOS)
+            while n < until:
+                vf = av.VideoFrame.from_image(img)
+                vf.pts = n
+                for packet in out.encode(vf):
+                    dst.mux(packet)
+                n += 1
+
         try:
-            for frame in src.decode(src.streams.video[0]):
-                t = frame.time if frame.time is not None else n / FPS
-                start = t if start is None else start
-                if out is not None and n / FPS > t - start + 1e-3:
-                    continue  # faster than 24 fps: this frame isn't needed
-                img = frame.to_image()
-                if getattr(frame, "rotation", 0):
-                    img = img.rotate(frame.rotation, expand=True)
-                if out is None:
-                    w, h = _fit(img.width, img.height, max_pixels, 2)
+            for frame in src.decode(stream):
+                if previous is None:
+                    start = frame.time if frame.time is not None else 0.0
+                    width, height = frame.width, frame.height
+                    if getattr(frame, "rotation", 0) % 180:
+                        width, height = height, width
+                    w, h = _fit(width, height, max_pixels, 2)
                     out = dst.add_stream("libx264", rate=FPS, options={"crf": "16", "preset": "fast"})
                     out.width, out.height, out.pix_fmt = w, h, "yuv420p"
-                if img.size != (w, h):
-                    img = img.resize((w, h), Image.LANCZOS)
-                # resample to 24 fps: repeat or drop source frames by timestamp
-                while n < max_frames and n / FPS <= t - start + 1e-3:
-                    vf = av.VideoFrame.from_image(img)
-                    vf.pts = n
-                    for p in out.encode(vf):
-                        dst.mux(p)
-                    n += 1
-                if n >= max_frames:
-                    break
-        except av.FFmpegError:
-            if n == 0:
-                raise MediaError("couldn't be decoded. Try an MP4 or WebM file.")
-        if out is None:
-            raise MediaError("has no frames.")
+                elapsed = frame.time - start if frame.time is not None else end
+                if previous is not None:
+                    emit(previous, math.ceil(elapsed * FPS - 1e-6))
+                    if n >= max_frames:
+                        break
+                duration = (float(frame.duration * frame.time_base)
+                            if getattr(frame, "duration", 0) and frame.time_base else step)
+                end = elapsed + (duration if duration > 0 else step)
+                previous = frame
+            if previous is None:
+                raise MediaError("has no frames.")
+            emit(previous, round(end * FPS))
+        except av.FFmpegError as exc:
+            raise MediaError("couldn't be decoded. Try an MP4 or WebM file.") from exc
         for p in out.encode():
             dst.mux(p)
     seconds = n / FPS
@@ -142,11 +172,19 @@ def shrink_video(data, limit):
     """Finished clip over Discord's upload limit -> the same clip re-encoded to fit (sound copied as is).
     H3 output is ~10 Mbps, so a 10 s clip with sound can pass 10 MB. Returns data unchanged if it can't help."""
     with av.open(io.BytesIO(data)) as src:
+        if not src.streams.video:
+            return data
         v = src.streams.video[0]
+        if not src.duration and not (v.duration and v.time_base):
+            return data
         seconds = float(src.duration / 1e6) if src.duration else float(v.duration * v.time_base)
         audio_bits = sum(s.bit_rate or 0 for s in src.streams.audio)
     # leave ~5% for the MP4 container; single-pass x264 can overshoot, so step down until it fits
+    if seconds <= 0 or not math.isfinite(seconds):
+        return data
     target = limit * 8 * 0.95 / seconds - audio_bits
+    if target < 100_000:
+        return data
     for factor in (1.0, 0.85, 0.7, 0.5):
         out = _reencode(data, int(target * factor))
         if len(out) <= limit:
@@ -191,6 +229,6 @@ def shrink_audio(data, limit):
                     dst.mux(p)
             for p in out.encode():
                 dst.mux(p)
-        if buf.tell() <= limit:
+        if len(buf.getvalue()) <= limit:
             return buf.getvalue()
     return buf.getvalue()

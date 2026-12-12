@@ -106,28 +106,25 @@ class Comfy:
         return f"{j['subfolder']}/{j['name']}" if j.get("subfolder") else j["name"]
 
     async def cancel(self, prompt_id):
-        """Drop the job from ComfyUI's queue, or stop it if it's the one running (other jobs aren't touched)."""
+        """Bound the entire cancellation attempt, including both requests."""
         s = await self.session()
-        try:
-            async with s.post(self.url + "/queue", json={"delete": [prompt_id]}):
-                pass
-            async with s.post(self.url + "/interrupt", json={"prompt_id": prompt_id}):
-                pass
-        except aiohttp.ClientError:
-            pass
+        async with asyncio.timeout(5):
+            for path, body in (("/queue", {"delete": [prompt_id]}), ("/interrupt", {"prompt_id": prompt_id})):
+                async with s.post(self.url + path, json=body) as r:
+                    if r.status != 200:
+                        raise ComfyError(f"{path} answered HTTP {r.status}")
 
     async def _history(self, prompt_id):
-        try:
-            s = await self.session()
-            async with s.get(f"{self.url}/history/{prompt_id}") as r:
-                return (await r.json()).get(prompt_id)
-        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):
-            return None
+        s = await self.session()
+        async with s.get(f"{self.url}/history/{prompt_id}") as r:
+            r.raise_for_status()
+            return (await r.json()).get(prompt_id)
 
     async def _queued(self, prompt_id):
         """True if the prompt is waiting or running in ComfyUI's queue."""
         s = await self.session()
         async with s.get(self.url + "/queue") as r:
+            r.raise_for_status()
             q = await r.json()
         return any(item[1] == prompt_id for item in q.get("queue_running", []) + q.get("queue_pending", []))
 
@@ -148,89 +145,79 @@ class Comfy:
             if r.status != 200:
                 raise ComfyError(f"/free answered HTTP {r.status}")
 
-    async def run(self, graph, on_queued=None, on_progress=None, timeout=1800, resume=None, timing=None):
+    async def run(self, graph, on_queued=None, on_progress=None, timeout=1800, resume=None, timing=None,
+                  on_submitting=None):
         """Queue `graph` and wait for it. on_queued(prompt_id, client_id) runs once it's accepted; on_progress(node,
-        value, max) as nodes start (value None) and samplers step. Returns [(filename, bytes)] of its saved outputs.
+        value, max) as nodes start (value None) and samplers step. Returns [(relative path, bytes or None)] for saved outputs. None means unavailable.
         resume=(prompt_id, client_id) follows a job queued earlier (before a bot restart) instead of queueing graph.
+        on_submitting(pid, cid) persists the proposed UUID before any POST. Never replay a POST on a lost reply.
         timing: a Timing to fill in (a resumed job's only covers the part after the restart)."""
         timing = timing or Timing()
         s = await self.session()
         cid = resume[1] if resume else uuid.uuid4().hex
-        # connect first so no progress message is missed. ComfyUI sends progress to the client id that queued the
-        # job, so reconnecting with the old id gets a resumed job's progress too.
-        async with s.ws_connect(f"{self.url}/ws?clientId={cid}", heartbeat=30, max_msg_size=0) as ws:
-            done = False
-            if resume:
-                pid = resume[0]
-                done = bool(await self._history(pid))
-                if not done and not await self._queued(pid) and not await self._history(pid):
-                    raise ComfyError("the image server lost this job while the bot restarted")
-            else:
-                async with s.post(self.url + "/prompt", json={"prompt": graph, "client_id": cid}) as r:
-                    j = await r.json(content_type=None)
-                    if r.status != 200:
-                        raise ComfyError(_prompt_error(j))
-                pid = j["prompt_id"]
-                timing.accepted()
-                if on_queued:
-                    await on_queued(pid, cid)
-            deadline = time.monotonic() + timeout
-            while not done:
-                if time.monotonic() > deadline:
-                    await self.cancel(pid)
-                    raise ComfyError(f"timed out after {timeout // 60} min")
+        pid = resume[0] if resume else None
+        deadline = asyncio.timeout(timeout)
+        absent = 0
+        try:
+            async with deadline:
+                while True:
+                    try:
+                        # Query history even if a fresh WebSocket cannot be established.
+                        if pid is not None:
+                            entry = await self._history(pid)
+                            if entry:
+                                break
+                            if not await self._queued(pid):
+                                # An interrupted POST can still be in server-side validation. Give
+                                # it a bounded grace period, then fail without resubmitting.
+                                absent += 1
+                                if absent >= 6:
+                                    entry = await self._history(pid)
+                                    if entry:
+                                        break
+                                    raise ComfyError("couldn't confirm this job in the image server's queue or history")
+                                await asyncio.sleep(2)
+                                continue
+                            absent = 0
+                        async with s.ws_connect(f"{self.url}/ws?clientId={cid}", heartbeat=30, max_msg_size=0) as ws:
+                            if pid is None:
+                                proposed = str(uuid.uuid4())
+                                if on_submitting:
+                                    await on_submitting(proposed, cid)
+                                pid = proposed
+                                async with s.post(self.url + "/prompt", json={"prompt": graph, "client_id": cid,
+                                                                           "prompt_id": pid}) as r:
+                                    if 400 <= r.status < 500:
+                                        try:
+                                            error = _prompt_error(await r.json(content_type=None))
+                                        except (ValueError, AttributeError):
+                                            error = f"ComfyUI rejected the job (HTTP {r.status})"
+                                        raise ComfyError(error)
+                                    r.raise_for_status()
+                                    j = await r.json(content_type=None)
+                                pid = j["prompt_id"]
+                                timing.accepted()
+                                if on_queued:
+                                    await on_queued(pid, cid)
+                            if await self._follow(ws, pid, timing, on_progress):
+                                entry = await self._history(pid)
+                                if entry:
+                                    break
+                    except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError):
+                        if pid is None:
+                            raise
+                    await asyncio.sleep(2)
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            if pid:
                 try:
-                    msg = await ws.receive(timeout=15)
-                except asyncio.TimeoutError:
-                    # queue first, then history: a job that finishes between the two checks is in one of them
-                    if await self._queued(pid):
-                        continue
-                    if await self._history(pid):
-                        break
-                    # deleted from ComfyUI's queue before it ran (web UI, or /cancel while it was still waiting):
-                    # ComfyUI sends no message for that, so without this the bot would wait until the timeout
-                    raise Interrupted("removed from the queue")
-                if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                    # If the job is still running/queued in ComfyUI, reconnect; else wait up to a minute for history
-                    if await self._history(pid):
-                        break
-                    if await self._queued(pid):
-                        await asyncio.sleep(2)
-                        return await self.run(graph, on_queued, on_progress,
-                                              max(60, int(deadline - time.monotonic())), (pid, cid), timing)
-                    for _ in range(6):
-                        if await self._history(pid):
-                            break
-                        await asyncio.sleep(10)
-                    break
-                if msg.type != aiohttp.WSMsgType.TEXT:
-                    continue  # binary = live previews
-                m = json.loads(msg.data)
-                t, d = m.get("type"), m.get("data", {})
-                if d.get("prompt_id") != pid:
-                    continue
-                if t == "executing":
-                    timing.node(d.get("node"))
-                    if d.get("node") is None:
-                        break
-                    if on_progress:
-                        await on_progress(d["node"], None, None)
-                elif t == "execution_cached":
-                    timing.cached = [str(n) for n in d.get("nodes", [])]
-                elif t == "progress":
-                    timing.progress(d.get("node"), d.get("value"), d.get("max"))
-                    if on_progress:
-                        await on_progress(d.get("node"), d.get("value"), d.get("max"))
-                elif t == "execution_success":
-                    timing.done()
-                    break
-                elif t == "execution_interrupted":
-                    raise Interrupted("cancelled")
-                elif t == "execution_error":
-                    raise ComfyError(f"{d.get('node_type')}: {str(d.get('exception_message', '')).strip()}")
+                    await self.cancel(pid)
+                except (aiohttp.ClientError, TimeoutError, ComfyError):
+                    raise ComfyError("timed out, cancellation could not be confirmed") from exc
+            raise ComfyError(f"timed out after {timeout:g} seconds") from exc
 
-        timing.done()  # closes the last node if the loop ended another way (history check, websocket closed)
-        entry = await self._history(pid)
+        timing.done()
         if not entry:
             raise ComfyError("the image server stopped before the job finished")
         for kind, data in entry.get("status", {}).get("messages", []):
@@ -244,9 +231,67 @@ class Comfy:
                 for f in items if isinstance(items, list) else []:
                     if isinstance(f, dict) and f.get("filename") and f.get("type") == "output":
                         params = {"filename": f["filename"], "subfolder": f.get("subfolder", ""), "type": "output"}
-                        async with s.get(self.url + "/view", params=params) as r:
-                            if r.status == 200:
-                                files.append((f["filename"], await r.read()))
+                        data = await self._download(s, params)
+                        folder = params["subfolder"].strip("/")
+                        name = (folder + "/" if folder else "") + f["filename"]
+                        files.append((name, data or None))
         if not files:
             raise ComfyError("the job finished but saved nothing")
         return files
+
+
+    async def _download(self, session, params):
+        # One broken stream should not discard other, successfully downloaded outputs.
+        for delay in (0, 1, 3):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                async with session.get(self.url + "/view", params=params,
+                                       timeout=aiohttp.ClientTimeout(total=60)) as response:
+                    if response.status == 200:
+                        return await response.read()
+                    if 400 <= response.status < 500 and response.status != 429:
+                        return None
+            except (aiohttp.ClientError, TimeoutError):
+                pass
+        return None
+
+    async def _follow(self, ws, pid, timing, on_progress):
+        """True on completion, False to reconnect. Caller owns the end-to-end deadline."""
+        while True:
+            try:
+                msg = await ws.receive(timeout=15)
+            except TimeoutError:
+                if await self._queued(pid):
+                    continue
+                if await self._history(pid):
+                    return True
+                raise Interrupted("removed from the queue")
+            if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                return False
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                continue  # binary = live previews
+            m = json.loads(msg.data)
+            t, d = m.get("type"), m.get("data", {})
+            if d.get("prompt_id") != pid:
+                continue
+            if t == "executing":
+                timing.node(d.get("node"))
+                if d.get("node") is None:
+                    break
+                if on_progress:
+                    await on_progress(d["node"], None, None)
+            elif t == "execution_cached":
+                timing.cached = [str(n) for n in d.get("nodes", [])]
+            elif t == "progress":
+                timing.progress(d.get("node"), d.get("value"), d.get("max"))
+                if on_progress:
+                    await on_progress(d.get("node"), d.get("value"), d.get("max"))
+            elif t == "execution_success":
+                timing.done()
+                break
+            elif t == "execution_interrupted":
+                raise Interrupted("cancelled")
+            elif t == "execution_error":
+                raise ComfyError(f"{d.get('node_type')}: {str(d.get('exception_message', '')).strip()}")
+        return True

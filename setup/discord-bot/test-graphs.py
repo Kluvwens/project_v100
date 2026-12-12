@@ -21,7 +21,7 @@ import time
 
 import graphs
 import media
-from comfy import Comfy
+from comfy import Comfy, ComfyError
 
 OUT = os.environ.get("TEST_OUT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-out")
 ANIMA = "1girl, solo, fox girl, orange hair, fox ears, green hooded cloak, standing on a cliff, sunset"
@@ -57,11 +57,18 @@ async def run(c, name, graph, timeout):
             last[0] = node
 
     files = await c.run(graph, on_progress=progress, timeout=timeout)
-    for fname, data in files:
-        path = os.path.join(OUT, f"{name}{os.path.splitext(fname)[1]}")
+    missing = []
+    for i, (fname, data) in enumerate(files, 1):
+        if data is None:
+            missing.append(fname)
+            continue
+        suffix = f"-{i}" if len(files) > 1 else ""
+        path = os.path.join(OUT, f"{name}{suffix}{os.path.splitext(fname)[1]}")
         with open(path, "wb") as f:
             f.write(data)
         print(f"{name}: {time.time() - t0:.0f}s -> {path} ({len(data) / 2 ** 20:.1f} MB)", flush=True)
+    if missing:
+        raise ComfyError(f"{name} could not download: {', '.join(missing)}")
 
 
 async def main():
@@ -184,4 +191,5 @@ async def main():
         await c.close()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

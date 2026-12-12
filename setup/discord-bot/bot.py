@@ -14,6 +14,7 @@ import re
 import shutil
 import socket
 import time
+import uuid
 import tomllib
 import zoneinfo
 from dataclasses import dataclass, field
@@ -87,6 +88,7 @@ class Job:
     prompt_id: str | None = None
     client_id: str | None = None  # ComfyUI websocket id the job was queued with
     cancelled: bool = False
+    finalizing: bool = False  # a result is being sent or a terminal outcome already recorded
     started: float | None = None  # time.time(), so it survives a restart
     phase: str = "starting"
     last_edit: float = 0.0
@@ -94,6 +96,8 @@ class Job:
     lane: str = "big"             # the card it runs on: its home card, or the one that took it (see lane_of)
     # for the job log: the bot's own timings (upload, deliver, ComfyUI start) and what ran before it on the card
     timing: dict = field(default_factory=dict)
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    ready: bool = True  # saved before acknowledgement, released after the initial status post
     comfy_timing: Timing | None = None  # filled in by Comfy.run from ComfyUI's websocket
 
 
@@ -101,7 +105,25 @@ queue: list[Job] = []
 running: dict[str, Job | None] = {}  # lane -> the job its worker is running
 paused = False
 char_adapter = graphs.CHARACTER_ADAPTER  # /character_adapter (owner), saved in state.json
-wake = asyncio.Event()
+class LaneWake:
+    def __init__(self):
+        self.events = {lane: asyncio.Event() for lane in ("big", "small")}
+
+    def set(self):
+        for event in self.events.values():
+            event.set()
+
+    def clear(self):
+        for event in self.events.values():
+            event.clear()
+
+    def is_set(self):
+        return any(event.is_set() for event in self.events.values())
+
+
+wake = LaneWake()
+preparing: list[Job] = []  # count against admission limits while upload files are written
+
 next_id = 1
 # one ComfyUI per card. Without [comfy] small_url everything runs on the big one, as before the second card
 comfies = {"big": Comfy(COMFY_CFG.get("url", "http://127.0.0.1:8188"))}
@@ -222,11 +244,13 @@ def job_timing(job):
 def log_job(job, outcome, seconds=None, reason=None):
     global last_image_model, _job_log_stat
     rec = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "job": job.id, "user_id": job.user.id,
-           "user": str(job.user), "channel_id": getattr(job.channel, "id", None), "kind": job.kind,
+           "user": str(job.user), "request_id": job.request_id, "channel_id": getattr(job.channel, "id", None), "kind": job.kind,
            "params": job.params, "outcome": outcome, "seconds": round(seconds, 1) if seconds else None,
            "reason": reason, "lane": job.lane, **job_timing(job)}
     with open(JOB_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
     if _job_records is not None:
         _job_records.append(rec)
         try:
@@ -272,10 +296,41 @@ def logged_jobs():
         return []
     if _job_records is not None and _job_log_stat == sig:
         return list(_job_records)
-    with open(JOB_LOG, encoding="utf-8") as f:
-        _job_records = [json.loads(line) for line in f if line.strip()]
+    records = []
+    with open(JOB_LOG, "rb") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except (ValueError, UnicodeError):
+                if line.endswith(b"\n"):
+                    raise  # never ignore damage inside the log
+                log.error("incomplete final job record, preserving it on startup")
+    _job_records = records
     _job_log_stat = sig
     return list(_job_records)
+
+
+def repair_log_tail():
+    """Startup only, before writers start. Preserve a torn tail and delimit a complete last record."""
+    if not os.path.isfile(JOB_LOG):
+        return
+    with open(JOB_LOG, "rb+") as f:
+        data = f.read()
+        if not data or data.endswith(b"\n"):
+            return
+        tail = data.rsplit(b"\n", 1)[-1]
+        try:
+            json.loads(tail)
+        except ValueError:
+            path = JOB_LOG + ".torn-" + uuid.uuid4().hex
+            with open(path, "xb") as bad:
+                bad.write(tail)
+            log.error("preserved incomplete job log tail at %s", path)
+            f.truncate(len(data) - len(tail))
+        else:
+            f.write(b"\n")
 
 
 def persist_uploads(job):
@@ -287,10 +342,9 @@ def persist_uploads(job):
     for i, (key, name, data) in enumerate(job.uploads):
         if isinstance(data, str):
             continue
-        path = os.path.join(PENDING, f"{job.id}-{key}-{name}")
-        if not os.path.exists(path):
-            with open(path, "wb") as f:
-                f.write(data)
+        path = os.path.join(PENDING, f"{job.request_id}-{i}-{key}-{name}")
+        with open(path, "xb") as f:
+            f.write(data)
         job.uploads[i] = (key, name, path)
 
 
@@ -300,7 +354,9 @@ def save_state():
     jobs, keep = [], set()
     for j in active() + queue:
         persist_uploads(j)
-        rec = {"id": j.id, "user_id": j.user.id, "channel_id": j.channel.id, "kind": j.kind, "params": j.params,
+        if j.cancelled:
+            continue
+        rec = {"id": j.id, "request_id": j.request_id, "user_id": j.user.id, "channel_id": j.channel.id, "kind": j.kind, "params": j.params,
                "filesize_limit": j.filesize_limit, "status_id": j.status.id if j.status else None,
                "prompt_id": j.prompt_id, "client_id": j.client_id, "started": j.started, "created": j.created,
                "lane": j.lane}
@@ -310,17 +366,27 @@ def save_state():
     with open(STATE + ".tmp", "w", encoding="utf-8") as f:
         json.dump({"next_id": next_id, "paused": paused, "char_adapter": char_adapter, "jobs": jobs}, f,
                   ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    if os.path.isfile(STATE):
+        shutil.copyfile(STATE, STATE + ".previous.tmp")
+        os.replace(STATE + ".previous.tmp", STATE + ".previous")
     os.replace(STATE + ".tmp", STATE)
     # Leave recent files alone: submit() writes a new job's attachments off the event loop before the job is
     # queued, so a save_state() from another job in that moment would otherwise delete them mid-write.
     now = time.time()
-    for name in set(os.listdir(PENDING)) - keep:
+    try:
+        unused = set(os.listdir(PENDING)) - keep
+    except OSError:
+        log.exception("could not list pending attachments")
+        return
+    for name in unused:
         path = os.path.join(PENDING, name)
         try:
             if now - os.path.getmtime(path) > PENDING_GRACE_SECONDS:
                 os.remove(path)
-        except FileNotFoundError:
-            pass
+        except OSError as exc:
+            log.warning("pending cleanup: %s", exc)
 
 
 async def restore(client):
@@ -330,19 +396,34 @@ async def restore(client):
     try:
         with open(STATE, encoding="utf-8") as f:
             state = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+        if not isinstance(state.get("jobs"), list):
+            raise ValueError("invalid saved jobs")
+    except FileNotFoundError:
         state = {}
+    except (ValueError, AttributeError) as exc:
+        raise RuntimeError(f"Damaged {STATE}, refusing to overwrite it. Inspect {STATE}.previous") from exc
+    repair_log_tail()
     # job numbers keep counting across restarts, so the Again button can find a job in jobs.jsonl by number
     records = logged_jobs()
     next_id = max([state.get("next_id", 1)] + [r["job"] + 1 for r in records])
     for r in records:
-        if r.get("lane") and r.get("seconds") is not None and r["outcome"] in ("done", "failed", "undelivered"):
+        if r.get("lane") and r.get("seconds") is not None and r["outcome"] in ("done", "failed", "undelivered", "partial", "oversized"):
             lane_last[r["lane"]] = {"job": r["job"], "kind": r["kind"], "model": r["params"].get("model"),
                                     "ended": datetime.datetime.fromisoformat(r["time"]).timestamp()}
     paused = state.get("paused", False)
     if state.get("char_adapter") in graphs.CHARACTER_ADAPTERS:
         char_adapter = state["char_adapter"]
+    completed = {r["request_id"] for r in records if r.get("request_id")}
+    saved_jobs = {}
     for rec in state.get("jobs", []):
+        next_id = max(next_id, rec["id"] + 1)
+        if rec.get("request_id") in completed:
+            continue
+        # Legacy fallback snapshots may contain a running and a waiting copy. Prefer an accepted prompt.
+        if rec["id"] not in saved_jobs or rec.get("prompt_id"):
+            saved_jobs[rec["id"]] = rec
+    restored = []
+    for rec in saved_jobs.values():
         try:
             channel = await client.fetch_channel(rec["channel_id"])
             user = await client.fetch_user(rec["user_id"])
@@ -351,24 +432,42 @@ async def restore(client):
                 saved = [{"key": "first_frame", "name": os.path.basename(rec["upload"]).split("-", 1)[1],
                           "path": rec["upload"]}]
             uploads = []
-            for u in saved:
+            for u in ([] if rec.get("prompt_id") else saved):
                 if not os.path.exists(u["path"]):
                     raise FileNotFoundError(u["path"])
                 uploads.append((u["key"], u["name"], u["path"]))
-        except (discord.HTTPException, OSError) as e:
-            log.warning("dropping saved job #%s: %s", rec["id"], e)
+        except (discord.NotFound, discord.Forbidden, FileNotFoundError) as exc:
+            # Keep surviving attachments outside the pending-file garbage collector.
+            path = STATE + ".quarantine-" + str(rec["id"]) + "-" + uuid.uuid4().hex
+            for upload in rec.get("uploads", []):
+                original = upload["path"]
+                if os.path.isfile(original):
+                    copy = path + "-" + os.path.basename(original)
+                    shutil.copyfile(original, copy)
+                    upload["path"] = copy
+            with open(path, "x", encoding="utf-8") as f:
+                json.dump({"job": rec, "reason": str(exc)}, f)
+            log.error("quarantined saved job #%s in %s", rec["id"], path)
             continue
+        except (discord.HTTPException, *NET_ERRORS):
+            # Abort setup before starting workers or rewriting state. systemd retries the entire snapshot.
+            log.exception("lookup failed restoring #%s, leaving saved queue intact", rec["id"])
+            raise
         job = Job(rec["id"], user, channel, rec["kind"], rec["params"], rec["filesize_limit"], uploads,
                   status=channel.get_partial_message(rec["status_id"]) if rec.get("status_id") else None,
                   prompt_id=rec.get("prompt_id"), client_id=rec.get("client_id"), created=rec["created"])
+        job.request_id = rec.get("request_id") or job.request_id
         # a job already sent to ComfyUI must be followed on that card; state.json from before the lanes = the big one
+        if job.prompt_id and rec.get("lane", "big") not in comfies:
+            raise RuntimeError(f"saved job #{job.id} needs the missing {rec['lane']} lane")
         if rec.get("lane") in comfies:
             job.lane = rec["lane"]
         elif not job.prompt_id:
             job.lane = home_lane(job.kind, job.params.get("model"))
         if job.prompt_id:
             job.started = rec.get("started") or time.time()
-        queue.append(job)
+        restored.append(job)
+    queue.extend(restored)
     if queue:
         log.info("restored %d saved jobs: %s", len(queue), ", ".join(f"#{j.id}" for j in queue))
     save_state()
@@ -377,9 +476,9 @@ async def restore(client):
 def videos_today(user_id):
     # the server clock is UTC; the day resets at midnight in limits.timezone (log times are server-local)
     today = datetime.datetime.now(TZ).date()
-    n = sum(1 for j in queue + active() if j.kind == "video" and j.user.id == user_id)
+    n = sum(1 for j in queue + active() + preparing if j.kind == "video" and j.user.id == user_id)
     return n + sum(1 for r in logged_jobs() if r["kind"] == "video" and r["user_id"] == user_id
-                   and r["outcome"] == "done"
+                   and r["outcome"] in ("done", "partial", "oversized")
                    and datetime.datetime.fromisoformat(r["time"]).astimezone(TZ).date() == today)
 
 
@@ -393,14 +492,14 @@ def refusal(interaction, kind, prompt):
         return "I'm not enabled on this server."
     if CFG.get("require_nsfw_channel", False) and not getattr(channel, "is_nsfw", lambda: False)():
         return "I only work in age-restricted channels."
-    if paused and not is_admin(user):
+    if paused and user.id not in ADMIN_IDS:
         return "The owner has paused generation for now. Try again later."
     if BLOCKED and BLOCKED.search(prompt):
         return "That prompt has a blocked word in it."
-    mine = sum(1 for j in queue + active() if j.user.id == user.id)
+    mine = sum(1 for j in queue + active() + preparing if j.user.id == user.id)
     if mine >= LIMITS.get("max_jobs_per_user", 2) and not is_admin(user):
         return f"You already have {mine} jobs waiting. Wait for one to finish, or `/cancel` one."
-    if len(queue) >= LIMITS.get("max_queue", 15):
+    if len(queue) + len(preparing) >= LIMITS.get("max_queue", 15):
         return "The queue is full right now. Try again in a bit."
     if kind == "video" and not is_admin(user):
         users, roles = set(LIMITS.get("video_user_ids", [])), set(LIMITS.get("video_role_ids", []))
@@ -462,11 +561,59 @@ async def set_status(job, text, force=False):
 
 async def refresh_queue():
     for job in list(queue):
+        if job not in queue or not job.ready:
+            continue
         try:
             await set_status(job, queue_text(job), force=True)
         except Exception:
             # one bad job (e.g. a model removed since it was saved) mustn't stop the worker; run_job fails it
             log.exception("couldn't update the status of #%s", job.id)
+
+
+_refresh_task = None
+_refresh_pending = False
+
+
+def request_refresh():
+    global _refresh_task, _refresh_pending
+    _refresh_pending = True
+
+    async def refresh():
+        global _refresh_pending
+        while _refresh_pending:
+            _refresh_pending = False
+            await refresh_queue()
+
+    if _refresh_task is None or _refresh_task.done():
+        _refresh_task = asyncio.create_task(refresh())
+
+
+def message_pages(text, limit=2000):
+    """Prefer paragraphs, then lines, then a hard split. Count UTF-16 units conservatively."""
+    while text:
+        size = 0
+        for i, char in enumerate(text):
+            size += 1 + (ord(char) > 0xffff)
+            if size > limit:
+                break
+        else:
+            if text.strip():
+                yield text
+            return
+        cut = text.rfind("\n\n", 0, i)
+        if cut <= 0:
+            cut = text.rfind("\n", 0, i)
+        if cut <= 0:
+            cut = i
+        if text[:cut].strip():
+            yield text[:cut]
+        text = text[cut:].lstrip("\n")
+
+
+async def private_pages(interaction, text):
+    for i, page in enumerate(message_pages(text)):
+        send = interaction.followup.send if i else interaction.response.send_message
+        await send(page, ephemeral=True, allowed_mentions=NO_PINGS)
 
 
 async def answer(interaction, text):
@@ -478,7 +625,7 @@ async def answer(interaction, text):
 
 
 async def submit(interaction, kind, params, uploads=(), ack=""):
-    """Check the request, ack it privately, post a public status message and queue it."""
+    """Save the accepted job, acknowledge privately, then publish status and release it to the worker."""
     global next_id
     check_text = params["prompt"] + ("\n" + params["lyrics"] if params.get("lyrics") else "")
     reason = refusal(interaction, kind, check_text)
@@ -502,33 +649,74 @@ async def submit(interaction, kind, params, uploads=(), ack=""):
               guild.filesize_limit if guild else 10 * 1024 * 1024, list(uploads),
               lane=home_lane(kind, params.get("model")))
     next_id += 1
-    if job.uploads:
-        await asyncio.to_thread(persist_uploads, job)
-    await answer(interaction, f"Queued as **#{job.id}**. I'll post the result here and ping you.{ack}")
-    queue.append(job)
-    job.status_text = queue_text(job)
+    preparing.append(job)
     try:
-        job.status = await interaction.channel.send(job.status_text, allowed_mentions=NO_PINGS)
+        if job.uploads:
+            await asyncio.to_thread(persist_uploads, job)
+        job.ready = False
+        queue.append(job)
+        try:
+            save_state()
+        except Exception:
+            queue.remove(job)
+            raise
+    finally:
+        preparing.remove(job)
+
+    # Admission is durable. A lost Discord response must not undo an accepted job.
+    try:
+        try:
+            await asyncio.wait_for(answer(interaction, f"Queued as **#{job.id}**. I'll post the result here and ping you.{ack}"), 10)
+        except (discord.HTTPException, *NET_ERRORS):
+            log.warning("acknowledgement failed for saved job #%s", job.id)
+        if job.cancelled:
+            return
+        job.status_text = queue_text(job)
+        job.status = await asyncio.wait_for(interaction.channel.send(job.status_text, allowed_mentions=NO_PINGS), 10)
+        if job.cancelled:
+            await delete_status(job)
     except (discord.HTTPException, *NET_ERRORS):
-        # the job is already in the queue: a network error here must still reach save_state() and wake.set()
         log.warning("couldn't post a status message in channel %s", getattr(interaction.channel, "id", None))
-    save_state()
-    wake.set()
+    finally:
+        job.ready = True
+        wake.set()
+        save_state()
 
 
 # --- worker -----------------------------------------------------------------------------------------------------
 
 async def gpu_busy(lane):
-    """True if something else (the LLM) has this card, judged by its health URL answering. gpu_busy_urls are for
+    """Check the launcher lock, big-card tmux sessions and configured HTTP endpoints. gpu_busy_urls are for
     the big card (start-llm.sh runs there), small_gpu_busy_urls for the small one."""
+    if os.name == "posix":
+        import fcntl
+        with open(os.path.expanduser(f"~/.v100-{lane}.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            if lane == "big":
+                proc = await asyncio.create_subprocess_exec(
+                    "tmux", "list-sessions", "-F", "#{session_name}",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                try:
+                    sessions, _ = await asyncio.wait_for(proc.communicate(), 3)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    return True
+                if {b"llm", b"benchllm"}.intersection(sessions.splitlines()):
+                    return True
     s = await comfies[lane].session()
     for url in COMFY_CFG.get("gpu_busy_urls" if lane == "big" else "small_gpu_busy_urls", []):
         try:
             async with s.get(url, timeout=aiohttp.ClientTimeout(total=2)) as r:
-                if r.status == 200:
-                    return True
+                return True  # even 503 can mean the model is still loading
+        except aiohttp.ClientConnectorError as exc:
+            if not isinstance(exc.os_error, ConnectionRefusedError):
+                return True
         except (aiohttp.ClientError, asyncio.TimeoutError):
-            pass
+            return True
     return False
 
 
@@ -537,13 +725,15 @@ async def start_comfy(lane):
     if not script or not os.path.exists(script):
         return False
     log.info("starting the %s ComfyUI with %s", lane, script)
-    proc = await asyncio.create_subprocess_exec("bash", script, stdout=asyncio.subprocess.PIPE,
+    proc = await asyncio.create_subprocess_exec("bash", script, env={**os.environ, "V100_ENSURE": "1"},
+                                                stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.STDOUT)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), 240)
         log.info("start script: %s", out.decode(errors="replace").strip()[-500:])
     except asyncio.TimeoutError:
         proc.kill()
+        await proc.wait()
     return await comfies[lane].up()
 
 
@@ -566,14 +756,18 @@ async def wait_for_gpu(job):
                 return False
             if started:
                 return True
+            if await gpu_busy(lane):
+                continue
             if lane == "small":
                 # the big card ran everything before the second one went in: send this job and the next ones
                 # there for a while instead of failing them
                 log.error("the small card's ComfyUI is down and could not be started; using the big card for %d min",
                           SMALL_DOWN_SECONDS // 60)
                 small_down_until = time.monotonic() + SMALL_DOWN_SECONDS
+                running[lane] = None
                 queue.insert(0, job)
-                await set_status(job, queue_text(job), force=True)
+                save_state()
+                request_refresh()
                 wake.set()
                 return False
             await fail(job, "the image server is offline and didn't start. Try again later.")
@@ -606,11 +800,17 @@ async def run_job(job):
         job.phase = "picked up again after a bot restart"
     else:
         if not await wait_for_gpu(job):
-            if job.cancelled:
+            if job.cancelled and running.get(job.lane) is job:
                 await cancelled(job)
             return
         job.started = time.time()
     await set_status(job, running_text(job), force=True)
+
+    async def on_submitting(pid, cid):
+        if job.cancelled:
+            raise Interrupted("cancelled")
+        job.prompt_id, job.client_id = pid, cid
+        save_state()
 
     async def on_queued(pid, cid):
         job.prompt_id, job.client_id = pid, cid
@@ -635,37 +835,46 @@ async def run_job(job):
         job.timing["resumed"] = True  # ComfyUI's timings then only cover the part after the restart
     try:
         t = time.monotonic()
-        for key, name, payload in job.uploads:
+        for key, name, payload in ([] if resume else job.uploads):
+            if job.cancelled:
+                raise Interrupted("cancelled")
             # job number and slot in the name: Discord files are often all called image.png, names are cut to 60
             # characters, and Again reuses the file
             if isinstance(payload, str):
                 data = await asyncio.to_thread(lambda p=payload: open(p, "rb").read())
             else:
                 data = payload
-            stored = await comfy.upload(data, f"{job.id}-{key}-{name}")
+            stored = await comfy.upload(data, f"{job.id}-{job.request_id}-{key}-{name}")
             m = re.fullmatch(r"(ref|sound)(\d+)", key)
             if m:
                 job.params["refs"][int(m[2])]["file" if m[1] == "ref" else "sound"] = stored
             else:
                 job.params[key] = stored
-        if job.uploads:
+        if job.uploads and not resume:
             job.timing["upload"] = round(time.monotonic() - t, 2)
         job.uploads = []
+        if job.cancelled and not resume:
+            raise Interrupted("cancelled")
+        graph = None
         if job.kind == "image":
-            graph, note = graphs.image(job.params, DEFAULTS.get("anima_prefix", ""))
+            if not resume:
+                graph, note = graphs.image(job.params, DEFAULTS.get("anima_prefix", ""))
             # every H3 edit picture beyond the third adds ~25 s/picture with Pika (6 pictures 187 s, tested
             # 2026-11-01), ~3x that at 20 steps, more at hi-res
             timeout = TIMEOUTS["image"] + 5 * 60 * max(0, len(job.params.get("refs") or []) - 3)
         elif job.kind == "song":
-            graph, note = graphs.song(job.params)
+            if not resume:
+                graph, note = graphs.song(job.params)
             timeout = TIMEOUTS["song"]
         else:
-            graph = graphs.video(job.params)
+            if not resume:
+                graph = graphs.video(job.params)
             # references add tokens (a reference video ~3.5x per step)
             timeout = TIMEOUTS["video"][job.params["seconds"]] * (2 if job.params.get("refs") else 1)
         if resume:
-            timeout = max(60, timeout - (time.time() - job.started))
-        files = await comfy.run(graph, on_queued, on_progress, timeout, resume, timing=job.comfy_timing)
+            timeout = max(0.1, timeout - max(0, time.time() - job.started))
+        files = await comfy.run(graph, on_queued, on_progress, timeout, resume, timing=job.comfy_timing,
+                                on_submitting=on_submitting)
     except Interrupted:
         await cancelled(job)
         return
@@ -674,6 +883,9 @@ async def run_job(job):
         return
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         await fail(job, f"lost the connection to the image server ({type(e).__name__})")
+        return
+    if job.cancelled:
+        await cancelled(job)
         return
     await deliver(job, files, note)
 
@@ -698,8 +910,12 @@ def shrink(data, limit):
 async def deliver(job, files, note):
     seconds = time.time() - job.started
     t = time.monotonic()
-    ready, too_big = [], []  # ready: (file name, bytes) to attach
+    ready, too_big, unavailable = [], [], []  # ready: (file name, bytes) to attach
     for name, data in files:
+        original = name
+        if not data:
+            unavailable.append(name)
+            continue
         if len(data) > job.filesize_limit and job.kind == "image":
             # a thread: up to 3 JPEG encodes of a 16 MP picture would hold up the other card's job and Discord
             data = await asyncio.to_thread(shrink, data, job.filesize_limit)
@@ -710,7 +926,7 @@ async def deliver(job, files, note):
                 data = await asyncio.to_thread(media.shrink_video, data, job.filesize_limit)
                 log.info("#%s: re-encoded %s from %.1f to %.1f MB to fit Discord", job.id, name,
                          before / 2 ** 20, len(data) / 2 ** 20)
-            except (av.FFmpegError, ValueError, ZeroDivisionError) as e:
+            except (av.FFmpegError, TypeError, ValueError, ZeroDivisionError) as e:
                 log.error("#%s: couldn't shrink %s: %s", job.id, name, e)
         elif len(data) > job.filesize_limit and job.kind == "song":
             before = len(data)
@@ -719,10 +935,10 @@ async def deliver(job, files, note):
                 name = os.path.splitext(name)[0] + ".mp3"
                 log.info("#%s: re-encoded %s from %.1f to %.1f MB to fit Discord", job.id, name,
                          before / 2 ** 20, len(data) / 2 ** 20)
-            except (av.FFmpegError, ValueError, ZeroDivisionError) as e:
+            except (av.FFmpegError, TypeError, ValueError, ZeroDivisionError) as e:
                 log.error("#%s: couldn't shrink %s: %s", job.id, name, e)
         if len(data) > job.filesize_limit:
-            too_big.append(f"{name} ({len(data) / 2 ** 20:.1f} MB)")
+            too_big.append(original)
             continue
         ready.append((os.path.basename(name), data))
     head = f"{job.user.mention} · "
@@ -731,30 +947,56 @@ async def deliver(job, files, note):
         tail += f"\n-# Note: {note}."
     if too_big:
         tail += f"\n-# Too big for Discord, kept on the server: {', '.join(too_big)}."
-    # bot messages max out at 2000 characters; video prompts can be 4000, and escaping can make them longer
+    if unavailable:
+        tail += f"\n-# Couldn't retrieve from the image server: {', '.join(unavailable)}."
     prompt = safe(job.params["prompt"])
-    room = 2000 - len(head) - len(tail)
-    if len(prompt) > room:
-        prompt = prompt[:room - 1].rstrip("\\") + "…"
+    def units(s):
+        return len(s.encode("utf-16-le")) // 2
+
+    def shorten(s, limit):
+        if units(s) <= limit:
+            return s
+        if limit <= 0:
+            return ""
+        return s.encode("utf-16-le")[:2 * (limit - 1)].decode("utf-16-le", "ignore").rstrip("\\") + "…"
+
+    tail = shorten(tail, 2000 - units(head))
+    prompt = shorten(prompt, 2000 - units(head + tail))
     text = head + prompt + tail
     pings = discord.AllowedMentions(users=[job.user])
 
     def post():
         # new File objects on every try: discord.py closes them when a send fails
         return job.channel.send(text, files=[discord.File(io.BytesIO(d), filename=n) for n, d in ready],
-                                view=result_view(job), allowed_mentions=pings)
+                                view=result_view(job, has_media=bool(ready)) if ready or too_big else None, allowed_mentions=pings)
 
     # the picture or clip is finished and on disk, so a Wi-Fi drop right now mustn't lose it: keep trying
+    if job.cancelled:
+        await cancelled(job)
+        return
+    job.finalizing = True
     posted, error = await discord_call(f"post the result of #{job.id}", post)
     if posted is None:
         log.error("couldn't post the result of #%s: %s", job.id, error)
-        kept = ", ".join(n for n, _ in ready) or "the output"
+        kept = ", ".join(n for n, data in files if data) or "the output"
         await discord_call(f"tell the user #{job.id} wasn't posted", lambda: job.channel.send(
             f"⚠️ {job.user.mention} · #{job.id} finished, but I couldn't post it ({safe(clip(error, 300))}). "
             f"It's kept on the server as {safe(kept)}.", allowed_mentions=pings), delays=(5, 15))
+    job.timing["attachments"] = {"generated": len(files), "delivered": len(ready) if posted else 0,
+                                  "oversized": len(too_big), "unavailable": len(unavailable)}
     job.timing["deliver"] = round(time.monotonic() - t, 1)  # shrinking + posting (+ retries while offline)
+    outcome = "done" if posted is not None else "undelivered"
+    if posted is not None and unavailable:
+        outcome = "partial" if ready else "undelivered"
+        error = "Could not retrieve: " + ", ".join(unavailable)
+        if too_big:
+            error += ". Too large for Discord: " + ", ".join(too_big)
+    elif posted is not None and too_big:
+        outcome = "partial" if ready else "oversized"
+        error = "Too large for Discord: " + ", ".join(too_big)
+    # Commit the outcome before cosmetic Discord cleanup, which can retry for many seconds.
+    log_job(job, outcome, seconds, error)
     await delete_status(job)
-    log_job(job, "done" if posted is not None else "undelivered", seconds, None if posted is not None else error)
 
 
 async def delete_status(job):
@@ -764,6 +1006,7 @@ async def delete_status(job):
 
 
 async def fail(job, reason):
+    job.finalizing = True
     log.warning("job #%s failed: %s", job.id, reason)
     # log first: telling Discord can fail too, and the failure used to go unrecorded then (job #163)
     log_job(job, "failed", time.time() - job.started if job.started else None, reason)
@@ -774,8 +1017,9 @@ async def fail(job, reason):
 
 
 async def cancelled(job):
-    await set_status(job, f"🚫 **#{job.id}** · {safe(clip(job.params['prompt'], 120))}\n-# cancelled", force=True)
+    job.finalizing = True
     log_job(job, "cancelled")
+    await set_status(job, f"🚫 **#{job.id}** · {safe(clip(job.params['prompt'], 120))}\n-# cancelled", force=True)
 
 
 def note_neighbours(job, lane):
@@ -793,7 +1037,7 @@ def note_neighbours(job, lane):
 def can_steal(job):
     """True if an idle 32 GB card may run this queued 16 GB-card job: only short fast jobs (<= 2 edit refs) so a
     newly-arrived video never waits behind a multi-minute hi-res edit."""
-    return (job.kind == "image" and not job.prompt_id and lane_of(job) == "small"
+    return (job.ready and job.kind == "image" and not job.prompt_id and lane_of(job) == "small"
             and job.params.get("quality") == "fast" and len(job.params.get("refs") or []) <= 2
             and job.params.get("model") not in graphs.NO_AUTO_MODELS)
 
@@ -808,7 +1052,8 @@ def steal_candidate(now=None):
 
 
 def next_job(lane):
-    return None if paused else next((j for j in queue if lane_of(j) == lane), None)
+    job = next((j for j in queue if lane_of(j) == lane), None)
+    return job if job and job.ready and (not paused or job.prompt_id) else None
 
 
 async def worker(lane):
@@ -816,10 +1061,11 @@ async def worker(lane):
     while True:
         # nothing in here may end the loop (2026-10-31: a Wi-Fi DNS drop raised out of it and killed the worker
         # silently; the bot stayed online but ran nothing). worker_done() is the backstop if something still does.
-        # Both workers wait on the same event; each checks the queue for its own card before waiting again.
+        # Each worker clears only its own event before checking the queue and probing the GPU.
         job = None
         try:
             while True:
+                wake.events[lane].clear()
                 job = next_job(lane)
                 if job is not None:
                     break
@@ -832,7 +1078,6 @@ async def worker(lane):
                             if lane_of(job) == "small":
                                 job.timing["stolen"] = True
                             break
-                wake.clear()
                 # wake sooner when a burst of small jobs is ageing toward STEAL_WAIT_SECONDS
                 wait_s = 60
                 if lane == "big" and not paused and "small" in comfies and running.get("small") \
@@ -841,7 +1086,7 @@ async def worker(lane):
                     if ages:
                         wait_s = max(0.5, min(60.0, max(0.0, min(ages)) + 0.1))
                 try:
-                    await asyncio.wait_for(wake.wait(), wait_s)
+                    await asyncio.wait_for(wake.events[lane].wait(), wait_s)
                 except asyncio.TimeoutError:
                     pass
             queue.remove(job)
@@ -849,7 +1094,7 @@ async def worker(lane):
             note_neighbours(job, lane)
             running[lane] = job
             save_state()
-            await refresh_queue()
+            request_refresh()
             await run_job(job)
         except Exception:
             log.exception("job #%s crashed", job.id if job else "?")
@@ -861,8 +1106,9 @@ async def worker(lane):
             else:
                 await asyncio.sleep(5)  # failed before taking a job: don't spin
         finally:
+            owned = running.get(lane) is job
             running[lane] = None
-            if job and job.started:
+            if owned and job and job.started:
                 lane_last[lane] = {"job": job.id, "kind": job.kind, "model": job.params.get("model"),
                                    "ended": time.time()}
             try:
@@ -973,10 +1219,11 @@ class EditModal(discord.ui.Modal, title="Edit this picture"):
         await submit_edit(interaction, self.prompt.value, [self.picture], "fast", None)
 
 
-def result_view(job):
+def result_view(job, *, has_media=True):
     view = discord.ui.View(timeout=None).add_item(Again(job.id))
     if job.kind == "image":
-        view.add_item(EditThis(job.id))
+        if has_media:
+            view.add_item(EditThis(job.id))
         if not job.params.get("refs"):  # an edit is tied to its pictures, so no model/shape menus
             view.add_item(TryModel(job.id, job.params["model"], models_for(job.channel)))
             view.add_item(TryShape(job.id, job.params["shape"]))
@@ -988,7 +1235,7 @@ async def rerun(interaction, job_id, **changes):
     # job numbers restarted at 1 before state.json existed, so a number can be in the log twice: take the record
     # logged in this channel closest to when the result was posted
     posted = interaction.message.created_at if interaction.message else datetime.datetime.now().astimezone()
-    recs = [r for r in logged_jobs() if r["job"] == job_id and r["outcome"] == "done"
+    recs = [r for r in logged_jobs() if r["job"] == job_id and r["outcome"] in ("done", "partial", "oversized")
             and r.get("channel_id") in (None, interaction.channel_id)]
     rec = min(recs, default=None, key=lambda r: abs(
         (datetime.datetime.fromisoformat(r["time"]).astimezone() - posted).total_seconds()))
@@ -1278,7 +1525,7 @@ async def read_attachment(a, kinds):
         raise media.MediaError(f"is bigger than {MAX_MB[kind]} MB.")
     try:
         return kind, await asyncio.wait_for(a.read(), 60)
-    except (discord.HTTPException, asyncio.TimeoutError):
+    except (discord.HTTPException, *NET_ERRORS):
         raise media.MediaError("couldn't be downloaded from Discord. Try again.")
 
 
@@ -1570,66 +1817,101 @@ async def show_queue(interaction: discord.Interaction):
     for lane in comfies:
         lines = []
         job = running.get(lane)
-        if job:
+        if job and job.channel.id != interaction.channel.id:
+            lines.append("▶️ Busy in another channel")
+        elif job:
             elapsed = int(time.time() - job.started) if job.started else 0
             lines.append(f"▶️ **#{job.id}** {job.user.display_name} · {job.kind} · {job.phase} · "
                          f"{elapsed // 60}:{elapsed % 60:02d}")
         waiting = [j for j in queue if lane_of(j) == lane]
+        hidden = sum(j.channel.id != interaction.channel.id for j in waiting)
+        if hidden:
+            lines.append(f"{hidden} waiting elsewhere")
         for i, j in enumerate(waiting, 1):
+            if j.channel.id != interaction.channel.id:
+                continue
             lines.append(f"{i}. **#{j.id}** {j.user.display_name} · {j.kind} · {safe(clip(j.params['prompt'], 60))}")
         if len(comfies) > 1:
             sections.append(f"**{LANE_NAMES[lane]}**\n" + ("\n".join(lines) or "-# nothing running"))
         elif lines:
             sections.append("\n".join(lines))
     head = "Paused by the owner.\n" if paused else ""
-    await interaction.response.send_message(head + ("\n".join(sections) or "Nothing running."), ephemeral=True,
-                                            allowed_mentions=NO_PINGS)
+    await private_pages(interaction, head + ("\n".join(sections) or "Nothing running."))
 
 
 @bot.tree.command(description="Cancel your job (your latest one if you don't give a number)")
 @app_commands.describe(job="Job number, like 12 for #12")
 async def cancel(interaction: discord.Interaction, job: int | None = None):
     mine = [j for j in sorted(active() + queue, key=lambda j: j.id)
-            if (job is None and j.user.id == interaction.user.id) or j.id == job]
+            if (j.channel.id == interaction.channel.id or owner_only(interaction))
+            and ((job is None and j.user.id == interaction.user.id) or j.id == job)]
     target = mine[-1] if mine else None
     if not target:
         return await interaction.response.send_message("No job of yours to cancel.", ephemeral=True)
     if target.user.id != interaction.user.id and not is_admin(interaction.user):
         return await interaction.response.send_message("That's someone else's job.", ephemeral=True)
-    target.cancelled = True
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    if target not in active() + queue:
+        return await answer(interaction, "That job already finished.")
+    if target.finalizing:
+        return await answer(interaction, "That job is already finishing.")
+    if target.cancelled:
+        return await answer(interaction, f"Already cancelling #{target.id}.")
     if target in queue:
+        if target.prompt_id:
+            # A restored job can already be running remotely. Keep its state durable
+            # and block worker pickup until ComfyUI answers the cancellation.
+            if not target.ready:
+                return await answer(interaction, f"Already cancelling #{target.id}.")
+            target.ready = False
+            try:
+                await comfies[target.lane].cancel(target.prompt_id)
+            except (ComfyError, *NET_ERRORS):
+                return await answer(interaction, f"Couldn't confirm cancellation of #{target.id}. Still tracking it.")
+            finally:
+                target.ready = True
+                wake.set()
+        target.cancelled = True
         queue.remove(target)
         save_state()
+        request_refresh()
         await cancelled(target)
-        await refresh_queue()
-    elif target.prompt_id:
-        await comfies[target.lane].cancel(target.prompt_id)  # run_job sees the interrupt and updates the status
-    await interaction.response.send_message(f"Cancelling #{target.id}.", ephemeral=True)
+        return await answer(interaction, f"Cancelled #{target.id}.")
+    target.cancelled = True
+    save_state()
+    if target.prompt_id:
+        try:
+            await comfies[target.lane].cancel(target.prompt_id)
+        except (ComfyError, *NET_ERRORS):
+            return await answer(interaction, f"Couldn't confirm cancellation of #{target.id}.")
+    await answer(interaction, f"Cancelling #{target.id}.")
 
 
 @bot.tree.command(description="Owner: stop starting new jobs (the running one finishes)")
 @app_commands.default_permissions(administrator=True)
 async def pause(interaction: discord.Interaction):
     global paused
-    if not is_admin(interaction.user):
+    if not owner_only(interaction):
         return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
     paused = True
     save_state()
-    await refresh_queue()
-    await interaction.response.send_message("Paused. Queued jobs wait until `/resume`.", ephemeral=True)
+    request_refresh()
+    await answer(interaction, "Paused. Queued jobs wait until `/resume`.")
 
 
 @bot.tree.command(description="Owner: start running jobs again")
 @app_commands.default_permissions(administrator=True)
 async def resume(interaction: discord.Interaction):
     global paused
-    if not is_admin(interaction.user):
+    if not owner_only(interaction):
         return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
     paused = False
     save_state()
     wake.set()
-    await refresh_queue()
-    await interaction.response.send_message("Resumed.", ephemeral=True)
+    request_refresh()
+    await answer(interaction, "Resumed.")
 
 
 @bot.tree.command(name="character_adapter", description="Owner: which adapter /imagine character uses (default SnapRef)")
@@ -1638,7 +1920,7 @@ async def resume(interaction: discord.Interaction):
 @app_commands.choices(adapter=[app_commands.Choice(name=v, value=k) for k, v in graphs.CHARACTER_ADAPTERS.items()])
 async def character_adapter(interaction: discord.Interaction, adapter: str | None = None):
     global char_adapter
-    if not is_admin(interaction.user):
+    if not owner_only(interaction):
         return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
     if adapter:
         char_adapter = adapter
@@ -1769,14 +2051,14 @@ def log_summary(records):
     if kinds["song"]:
         parts.append(n(kinds["song"], "song"))
     text = f"Today: {len(done)} done ({', '.join(parts)})"
-    bad = sum(1 for r in todays if r["outcome"] in ("failed", "undelivered"))
+    bad = sum(1 for r in todays if r["outcome"] in ("failed", "undelivered", "partial", "oversized"))
     if bad:
         text += f", {bad} failed or undelivered"
     waits = sorted(r["wait"] for r in done if r.get("wait") is not None)
     if waits:
         text += f" · median wait {waits[len(waits) // 2]:.0f} s, longest {waits[-1]:.0f} s"
     lines = [text]
-    last_bad = next((r for r in reversed(records) if r["outcome"] in ("failed", "undelivered")), None)
+    last_bad = next((r for r in reversed(records) if r["outcome"] in ("failed", "undelivered", "partial", "oversized")), None)
     if last_bad:
         when = time.time() - datetime.datetime.fromisoformat(last_bad["time"]).timestamp()
         lines.append(f"Last failure: #{last_bad['job']}, {ago(when)} ago: {clip(last_bad.get('reason') or '?', 200)}")
@@ -1815,7 +2097,7 @@ async def status_text():
     for lane, c in comfies.items():
         stats[lane] = await c.stats()
     records = await asyncio.to_thread(logged_jobs)
-    fans = fan_lines()
+    fans = await asyncio.to_thread(fan_lines)
     out = ["Paused by the owner." if paused else "", ""]
     for lane in ("big", "small"):
         if lane not in comfies and lane not in gpus:
@@ -1847,7 +2129,7 @@ async def status_text():
             elif waiting:
                 lines.append(f"{waiting} waiting")
         out.append("\n".join(lines))
-    out.append("\n".join(host_lines() + log_summary(records)))
+    out.append("\n".join((await asyncio.to_thread(host_lines)) + log_summary(records)))
     return clip("\n\n".join(p for p in out if p).strip(), 2000)
 
 
@@ -1972,15 +2254,7 @@ async def show_help(interaction: discord.Interaction):
            "picture doesn't wait for a video. Each GPU runs one job at a time, so please be patient."
            if len(comfies) > 1 else "One job runs at a time on a single GPU, so please be patient.")
     )
-    # messages max out at 2000 characters: send it in paragraph-sized parts
-    parts = [""]
-    for para in text.split("\n\n"):
-        if parts[-1] and len(parts[-1]) + 2 + len(para) > 2000:
-            parts.append("")
-        parts[-1] += ("\n\n" if parts[-1] else "") + para
-    await interaction.response.send_message(parts[0], ephemeral=True)
-    for part in parts[1:]:
-        await interaction.followup.send(part, ephemeral=True)
+    await private_pages(interaction, text)
 
 
 def wait_for_dns():
@@ -1995,6 +2269,9 @@ def wait_for_dns():
 
 
 def main():
+    # State, pending uploads, quarantine records and copied snapshots are private,
+    # including newly created files after an atomic replace.
+    os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if not CFG.get("blocked_words") and COMFY_CFG.get("blocked_words"):
         log.warning("blocked_words is under [comfy] in config.toml; move it above the first [section]")
