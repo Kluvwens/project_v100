@@ -28,7 +28,7 @@ A second review on December 11 (ET) found regressions in the deployed files. The
 
 Both ComfyUIs and the bot restarted without errors. Live, a "shirtless" caption that the earlier guard would have rejected completed in 12 seconds. The offline failure cases (dead ComfyUI, stopped ComfyUI with waiting jobs) were not repeated on the live services.
 
-**Not deployed yet:** `ideogram_magic_fast/__init__.py`. A caption that ran to the token limit (1 of 16 live test captions) failed the job instead of being retried on the next seed. To deploy, copy the file while both queues are empty and restart both ComfyUIs. The bot can keep running. The test files and a typo fix in `qwen4-bench/bench-common.sh` also differ from the server's copies, with no effect there.
+A fourth fix followed at about 05:00 UTC: `ideogram_magic_fast/__init__.py`. A caption that ran to the token limit (1 of 16 live test captions) failed the job instead of being retried on the next seed. Live, the same prompt and seed now hit the limit, retried once and completed in 58 seconds. The test files and a typo fix in `qwen4-bench/bench-common.sh` still differ from the server's copies, with no effect there.
 
 Offline suites after the fixes: 128 bot, 10 caption, 6 fan and 4 maintenance checks.
 
