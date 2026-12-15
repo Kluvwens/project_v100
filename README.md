@@ -36,6 +36,7 @@
 | Text encoder (Qwen3-VL 32B) | `qwen3vl_32b_minimax_h3_nvfp4_awq` | 15.0 GB |
 | Video VAE | `minimax_h3_sol_vae_fp16` (SOL: stock encoder + distilled decoder, 3.7x faster decode, default since 2026-10-30); a rollback to the stock VAE requires a fresh download | 3.6 GB |
 | Pika H3 Flex LoRA (6 step; replaced the 8-step turbo LoRA, deleted 2026-10-29) | `pika_h3_flex_fl2va_comfy_bf16` (+ `pika_h3_flex_ref2va_comfy_bf16` for reference-to-video, with `minimax_h3_ref2va_pruned_fp8_scaled`, 21 GB) | 2.0 GB each |
+| 10Eros-Max v1.0 (NSFW H3 finetune, 8 steps, instead of Pika; bot `lora` entry "10Eros-Max (model)", 2026-12-12) | `10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix_fp8_scaled` (own conversion, see `OPTIMIZATIONS.md`) | 21 GB |
 | Audio VAE | `minimax_h3_audio_vae_fp32` | 0.6 GB |
 
 The test workflow is `setup/h3-test.py`: Pika LoRA, 6 steps, `lcm` sampler with the Pika `ManualSigmas`, no CFG (pass a step count for `res_multistep`/`simple`). The speed table below was measured with the old 8-step LoRA.

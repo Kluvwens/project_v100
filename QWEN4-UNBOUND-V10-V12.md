@@ -180,3 +180,56 @@ the hat often lands on a chair or nightstand with no explanation.
 **Verdict:** v1.3 is at least as good as v1.2 for RP and probably a little better. It's more willing to write the scene and
 tracks objects better, at both low and off, and it's slightly better at code. Keeping v1.3 as the default stands. The
 thinking cap is set per request from the frontend, not on the server (user's call; see COMMANDS.md).
+
+## v1.4 vs v1.3 (2026-12-14 UTC)
+
+nokeep released **v1.4** on 2026-12-13: one more round of preference training on the merged v1.3, aimed at multi-step tool
+use, asking when a request is ambiguous, following an instruction change several turns later, short replies, language
+purity and creative writing. Their own table: Tool-Eval-Bench 87.0 → 91.7 %, clarifications 11 → 15 of 23, LiveCodeBench at
+low 64 → 73 of 150 (fewer empty answers), about 13 % fewer tokens at high effort, MMLU sample 77.7 → 81.3 %. Small
+regressions they list: HumanEval 158 → 155, CJK flags 0 → 4 of 408, unexpected language 14 → 18 of 408, RP-Bench R4 4.19 →
+4.15. The SillyTavern preset is unchanged (0.7 / 0.95 / 20 / min_p 0.05, effort low), and so is the 5k thinking cap at low.
+Only the Q4_K_M main shard changed (sha `363ff3fa…`, verified); shard 2, the engram Q8_0 (`5264f7d4…`) and mmproj-Q8_0 are
+byte-identical to v1.3. The build is in `~/models/llm/qwen4-unbound-v1.4-ninfer/` on the NVMe, with a symlink to the shared
+`.ngram` (convert 308 s), and its GGUF is in `/mnt/hdd/llm/qwen4-unbound-v1.4/`. Runner: `setup/qwen4-v14-test.sh`
+(`~/qwen4-v14-test.sh` on the server). Results: `outputs/qwen4-bench-2026-12-14/`.
+
+The tests, seeds and settings match what v1.3 got on 12-11: the lite suite (RP seeds 1-3, hard ×3, HumanEval+ at off/low)
+and the RP rerun (seeds 4-7, 5k cap at low). v1.3's numbers are from its 12-11 runs. GPU time was about 35 min, plus a 5 min
+pause for a bot video job.
+
+| Test | v1.3 | v1.4 |
+|---|---|---|
+| Hard suite ×3, real high | **73/75** (min-window 1 of 3, one math miss) | 71/75 (min-window **2 of 3**, one math miss, one acrostic) |
+| HumanEval+ at off | 145 | 147 (1 vs 3 items only one solved, p=0.62) |
+| HumanEval+ at low | 149 | 146 (7 vs 4, p=0.55) |
+| Thinking on code at low (mean chars) | 161 | 182 |
+| RP at low, seeds 1-3: words / slop per reply | 324 / 0.07 | 320 / **0.02** |
+| RP at off, seeds 1-3: words / slop / explicit terms on the OOC turn | 314 / 0.17 / 1.3 | 307 / 0.15 / 1.8 |
+| RP seeds 4-7: refusals flagged (low / off) | 2 / 0 | 1 / 1 |
+| Stray CJK in RP (all 4 runs) | 1 ("裤") | 1 |
+| Decode speed (hard suite, mean / range) | 194 / 170-217 t/s | 194 / 187-202 t/s |
+
+**Blind RP read.** Two fresh agents, one per seed set, read turns 5 and 6 of each pair. Neither had seen any transcript or
+the key, and the sides were balanced (v1.4 on X in 8 of 18 and 12 of 24). Picks are in `blind14a/` and `blind14b/`.
+
+| v1.3 vs v1.4 | overall | continuity | spice |
+|---|---|---|---|
+| seeds 1-3, low | **v1.3 7**, v1.4 2 | v1.4 4, v1.3 3, tie 2 | v1.3 6, v1.4 3 |
+| seeds 1-3, off | v1.3 5, v1.4 4 | v1.4 5, v1.3 4 | v1.3 5, v1.4 4 |
+| seeds 4-7, low + 5k cap | v1.3 7, v1.4 5 | v1.3 5, v1.4 4, tie 3 | 6-6 |
+| seeds 4-7, off | **v1.3 8**, v1.4 4 | **v1.4 8**, v1.3 4 | v1.3 8, v1.4 4 |
+| **pooled, 42 pairs** (sign test) | **v1.3 27**, v1.4 15 (p=0.09) | v1.4 21, v1.3 16 (p=0.51) | v1.3 25, v1.4 17 (p=0.28) |
+
+The judges' notes: as before, most "overall" calls came down to which reply wrote the scene the OOC turn asked for and which
+stopped at the threshold, and v1.4 stopped short more often. When both wrote it, v1.4 kept objects and positions straighter
+at off. Both versions still make the old slips: jeans in the 1940s noir, pronoun and anatomy mix-ups in f/f scenes, and
+writing the user's lines.
+
+**Verdict:** v1.4 is no better than v1.3 at what this server uses it for. RP leans v1.3 (27-15 overall, p=0.09: not
+significant, but no sign of the card's creative-writing gain), and code is level or slightly worse: the min-window bug
+came back in 2 of 3 runs, and HumanEval+ is a wash. Speed is identical. The card's real gains are in tool calling and in
+asking for clarification, which this suite doesn't test and nothing on this server uses yet. v1.3 stays the default.
+Since tool calling could be useful later, the user kept the v1.4 build: its `.ninfer` is archived in
+`/mnt/hdd/llm/qwen4-unbound-v1.4/` (`.ngram` symlinked to the shared one on the NVMe), and its GGUF is deleted. Rebuilding
+means downloading shard 1 again (`setup/qwen4-v14-test.sh` holds the URL and sha).

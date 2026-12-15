@@ -227,7 +227,10 @@ def describe(job):
     q = " · high (12 steps)" if p.get("quality") == "high" and p.get("style") else ""
     lora = f" + {graphs.VIDEO_LORAS[p['lora']][0].split(' (')[0]}" if p.get("lora") in graphs.VIDEO_LORAS else ""
     magic = " + Magic Prompt" if graphs.video_magic(p) else ""
-    return f"Pika H3 Flex{style}{lora}{magic} video · {p['seconds']} s · {p['shape']}{q}{extra} · seed {p['seed']}"
+    base = "Pika H3 Flex"
+    if p.get("lora") == "eros":  # a whole model in the lora list: named instead of Pika, or not at all with a style
+        base, lora = ("10Eros-Max" if graphs.video_eros(p) else base), ""
+    return f"{base}{style}{lora}{magic} video · {p['seconds']} s · {p['shape']}{q}{extra} · seed {p['seed']}"
 
 
 def job_timing(job):
@@ -239,6 +242,8 @@ def job_timing(job):
     timing = {**job.timing, **(job.comfy_timing.as_dict() if job.comfy_timing else {})}
     if timing:
         rec["timing"] = timing
+    if job.comfy_timing and job.comfy_timing.vram:
+        rec["vram"] = job.comfy_timing.vram
     return rec
 
 
@@ -1191,9 +1196,9 @@ class TryShape(discord.ui.DynamicItem[discord.ui.Select], template=r"shape:(?P<j
 
 
 class EditThis(discord.ui.DynamicItem[discord.ui.Button], template=r"edit:(?P<job>\d+)"):
-    """Button under an image result: asks for an edit prompt, then edits that picture with the default edit model
-    (base Qwen 2.1; so edits chain). The picture is read back from the result post itself, so this works after a
-    restart too."""
+    """Button under an image result: asks for an edit prompt and (optionally) a model, then edits that picture (no
+    model = the /edit default, base Qwen 2.1; so edits chain). The picture is read back from the result post itself,
+    so this works after a restart too."""
 
     def __init__(self, job_id):
         super().__init__(discord.ui.Button(label="Edit this", emoji="✏️", style=discord.ButtonStyle.secondary,
@@ -1212,17 +1217,29 @@ class EditThis(discord.ui.DynamicItem[discord.ui.Button], template=r"edit:(?P<jo
         await interaction.response.send_modal(EditModal(pic))
 
 
+def edit_model_option(key, text):
+    """One /edit model as a dropdown entry: the name as the label, the bracketed hint as the description."""
+    name, _, hint = text.partition(" (")
+    return discord.SelectOption(label=name[:100], value=key, description=hint.rstrip(")")[:100] or None)
+
+
 class EditModal(discord.ui.Modal, title="Edit this picture"):
     prompt = discord.ui.TextInput(label="What to change (and what to keep)", style=discord.TextStyle.paragraph,
                                   max_length=4000, placeholder="Make it a snowy night. Keep the people and the "
                                                                "camera angle.")
+    # same list as /edit's model option; left empty = the /edit default (base Qwen, redqw21 for background removal)
+    model = discord.ui.Label(
+        text="Model (optional)", description="Empty = base Qwen 2.1 (redqw21 for \"remove the background\")",
+        component=discord.ui.Select(placeholder="Automatic (base Qwen 2.1)", required=False, min_values=0,
+                                    options=[edit_model_option(k, v) for k, v in graphs.EDIT_MODELS.items()]))
 
     def __init__(self, picture):
         super().__init__()
         self.picture = picture
 
     async def on_submit(self, interaction):
-        await submit_edit(interaction, self.prompt.value, [self.picture], "fast", None)
+        picked = self.model.component.values
+        await submit_edit(interaction, self.prompt.value, [self.picture], "fast", None, picked[0] if picked else None)
 
 
 def result_view(job, *, has_media=True):
@@ -1516,16 +1533,19 @@ VIDEO_QUALITY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in graphs
 VIDEO_QUALITY_HELP = "With `style` only: normal (6 steps, ~2-3 min) or high (12 steps, ~4 min, keeps brushwork)"
 HIGH_NEEDS_STYLE = "\n-# `quality: high` only applies to `style` transfer, so this ran at the normal 6 steps."
 VIDEO_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.VIDEO_LORAS.items()]
-MAGIC_HELP = "Rewrite my short prompt in H3's own format first, sees your pictures (default: off; not with style)"
-MAGIC_REF_HELP = "Rewrite my short prompt first, sees your pictures (default: off; not with style or a video)"
+MAGIC_HELP = "Rewrites your prompt in H3's own format first, sees your pictures (default: on; False = as written)"
+MAGIC_REF_HELP = "Rewrites your prompt first, sees your pictures (default: on; False = as written; not with a video)"
 
 
-def magic_note(params):
-    why = graphs.magic_skip(params) if params.get("magic_prompt") else None
+def magic_note(params, asked=True):
+    """The Queued line for a skipped magic_prompt; only when it was picked by hand (it's on by default since
+    2026-12-12 evening, the user's call, and a default that quietly steps aside needs no note)."""
+    why = graphs.magic_skip(params) if asked and params.get("magic_prompt") else None
     return f"\n-# `magic_prompt` was skipped: {why}." if why else ""
 
 
-VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none): Mystic XXX, NSFW Anime, HMNSFW Realism, Furry, Frieren"
+VIDEO_LORA_HELP = "Extra LoRA on top of Pika (default: none), or 10Eros-Max (model), a full model instead of Pika"
+EROS_NO_STYLE = "\n-# 10Eros-Max doesn't work with `style`, so this runs on Pika."
 MAX_MB = {"image": 20, "video": 100, "audio": 50}
 REF_SECONDS = 15        # Pika's limit for all reference videos together, and for all reference audio together
 
@@ -1563,7 +1583,7 @@ def file_name(a, ext):
 async def video(interaction: discord.Interaction, prompt: app_commands.Range[str, 1, 4000], seconds: int = 5,
                 shape: str | None = None, start_image: discord.Attachment | None = None,
                 end_image: discord.Attachment | None = None, style: discord.Attachment | None = None,
-                quality: str = "normal", lora: str | None = None, magic_prompt: bool = False,
+                quality: str = "normal", lora: str | None = None, magic_prompt: bool | None = None,
                 seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
     allowed = [c.value for c in seconds_choices(interaction.user)]
     if seconds not in allowed:
@@ -1576,7 +1596,7 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
                                          "with `start_image` / `end_image` — pick one.")
     params = {"prompt": prompt, "seconds": seconds, "shape": shape, "quality": quality, "lora": lora, "seed": seed}
     uploads, orientation, ack = [], None, ""
-    if magic_prompt:
+    if magic_prompt is not False:  # on unless turned off
         params["magic_prompt"] = True
     if style and not refusal(interaction, "video", prompt):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1612,7 +1632,9 @@ async def video(interaction: discord.Interaction, prompt: app_commands.Range[str
             uploads.append((key, file_name(a, ".png"), png))
     if quality == "high" and not params.get("style"):
         params["quality"], ack = "normal", ack + HIGH_NEEDS_STYLE
-    ack += magic_note(params)
+    if lora == "eros" and params.get("style"):
+        ack += EROS_NO_STYLE
+    ack += magic_note(params, magic_prompt is True)
     params["shape"] = shape or orientation or "landscape"
     await submit(interaction, "video", params, uploads, ack)
 
@@ -1649,11 +1671,11 @@ async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range
                     ref3: discord.Attachment | None = None, ref4: discord.Attachment | None = None,
                     ref5: discord.Attachment | None = None, style: discord.Attachment | None = None,
                     seconds: int = 5, shape: str | None = None, quality: str = "normal",
-                    lora: str | None = None, magic_prompt: bool = False,
+                    lora: str | None = None, magic_prompt: bool | None = None,
                     seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
     params = {"prompt": prompt, "seconds": seconds, "shape": shape, "quality": quality, "lora": lora, "seed": seed,
               "refs": []}
-    if magic_prompt:
+    if magic_prompt is not False:  # on unless turned off
         params["magic_prompt"] = True
     if refusal(interaction, "video", prompt):
         return await submit(interaction, "video", params)
@@ -1713,7 +1735,9 @@ async def video_ref(interaction: discord.Interaction, prompt: app_commands.Range
         ack += " With a reference video this takes about 9 min for 5 s, 20+ min for 10 s."
     if quality == "high" and not style:
         ack += HIGH_NEEDS_STYLE
-    ack += magic_note(params)
+    if lora == "eros" and style:
+        ack += EROS_NO_STYLE
+    ack += magic_note(params, magic_prompt is True)
     await submit(interaction, "video", params, uploads, ack)
 
 
@@ -2250,16 +2274,17 @@ async def show_help(interaction: discord.Interaction):
         "restyles that Qwen misses, and `shape` turns the picture into another shape with more of the scene "
         "around it (H3 only). \"Remove the background\" "
         "uses Qwen (redqw21), which makes real transparency. **✏️ Edit this** under any image result edits that "
-        "image, so you can keep going step by step.\n\n"
+        "image (pick a model in its box, e.g. Ideogram 4.6 or H3), so you can keep going step by step.\n\n"
         "**/video** makes a 5 or 10 s clip with sound. Describe the motion and add \"Audio: …\" for sounds. "
         "You can give a start image, an end image, or both — or attach a `style` picture/video to render your "
         "scene in that art style (not with start/end images). With `style`, `quality: high` runs 12 steps (~4 min "
         "for 5 s) instead of 6 (~2-3 min), which keeps painterly brushwork better. Videos take a few "
         "minutes, and there's a daily limit. `lora` adds an extra LoRA on top of Pika (Mystic XXX, NSFW Anime, "
-        "HMNSFW Realism, Furry, Frieren), in /video_ref too. On /imagine and /edit, `lora` adds the Furry Enhancer to the "
+        "HMNSFW Realism, Furry, Frieren), in /video_ref too; its **10Eros-Max (model)** entry is a full NSFW model that "
+        "runs instead of Pika (8 steps, a bit slower, not with `style`). On /imagine and /edit, `lora` adds the Furry Enhancer to the "
         "Qwen 2.1 models.\n"
-        "Short idea? Set `magic_prompt` to True: it looks at your start/end image and writes the scene, camera and sound "
-        "out in the format the video model likes (not with `style`).\n"
+        "`magic_prompt` is on by default: it looks at your start/end image and writes the scene, camera and sound "
+        "out in the format the video model likes (not with `style`). Set it to False to use your prompt as written.\n"
         "**/video_ref** makes a clip from up to 5 references: pictures (characters, places, objects), "
         f"{LIMITS.get('max_ref_videos', 1)} video and up to 3 sounds (voice, music), plus an optional `style` "
         "picture/video (assigned `<Picture 1>` or `<Video 1>`) with `quality: high` (12 steps). They get names in "
@@ -2268,8 +2293,8 @@ async def show_help(interaction: discord.Interaction):
         "(a video's own sound counts as an <Audio> too). The bot tells you the names when it queues the job; "
         "use them in the prompt, like \"<Picture 1> walks through <Picture 2> while <Audio 1> plays\". "
         "Big pictures and videos are scaled down, and videos are cut to the clip's length. A reference video makes "
-        "the job several times slower, and its subject can take over from your pictures. `magic_prompt` works here too: it "
-        "looks at your pictures and writes out who is who (not with `style` or a reference video).\n\n"
+        "the job several times slower, and its subject can take over from your pictures. `magic_prompt` is on here too: it "
+        "looks at your pictures and writes out who is who (not with `style` or a reference video; False turns it off).\n\n"
         "**/song** makes a full 48 kHz stereo song with vocals and accompaniment using **YuE2-3B** (MP3 posted right "
         "in chat). Put genre, vocal style, language, tempo and instruments in `style`, and structured lyrics with "
         "`[Verse]` / `[Chorus]` / `[Bridge]` tags in `lyrics` (use `\\n` for line breaks on mobile, or leave `lyrics` "

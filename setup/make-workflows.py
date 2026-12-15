@@ -327,6 +327,26 @@ def pika(ref=False, mystic=0.0, extra=None):
     return g
 
 
+# TenStrip/10Eros-Max v1.0 ref2va_orthfix: NSFW finetune of H3 with an 8-step turbo baked in = stock ref2va with other
+# MLPs. Own fp8 of the bf16 file (to_fp8_scaled.py, then eros-restore-islands.py for the stock fp32 tensors); the
+# repo's small files are int8/w4a8, unusable on sm_70. Every non-fp8 value still rounds to the author's. One file drives both text/frames and references.
+H3_EROS_UNET = "10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix_fp8_scaled.safetensors"
+
+
+def eros(ref=False, steps=8):
+    """10Eros-Max: lcm/simple 8 steps, CFG 1, shift 12 video / 3 audio (author's and LokkenJP's settings), no Pika and
+    no extra LoRAs (author: normal full-rank H3 LoRAs degrade it). Dense attention: VSA/SLA kernels need sm_80."""
+    g = h3_r2v() if ref else h3()
+    g["unet"]["inputs"]["unet_name"] = H3_EROS_UNET
+    g["shift"] = {"class_type": "MiniMaxH3SigmaShift", "inputs": {
+        "model": ["unet", 0], "shift_video": 12.0, "shift_audio": 3.0}}
+    g["sel"]["inputs"]["sampler_name"] = "lcm"
+    g["sched"]["inputs"].update(model=["shift", 0], steps=steps)
+    g["guider"]["inputs"]["model"] = ["shift", 0]
+    g["save"]["inputs"]["filename_prefix"] = f"video/v100_eros_{'ref2va' if ref else 'fl2va'}"
+    return g
+
+
 # Ashmotv/H3-Style-Transfer-LoRA (tested 2026-12-04, outputs/h3-style-2026-12-04/index.html):
 # Style_transfer_merge_latetame2.safetensors (single-file rank-20 lossless merge of DS-1080 + v1.1-1600,
 # DS 1.0/v1.1 0.5 in blocks 0-16, DS 0.6/v1.1 0.9 in blocks 17-49). Trained on H3 Ref2VA only.
@@ -901,6 +921,8 @@ WORKFLOWS = {
     "H3 Pika Flex - reference to video 6-step": pika(ref=True),
     "H3 Pika Flex + Mystic XXX - text to video": pika(mystic=1.0),
     "H3 Pika Flex + Mystic XXX - reference to video": pika(ref=True, mystic=1.0),
+    "H3 10Eros-Max - text to video 8-step": eros(),
+    "H3 10Eros-Max - reference to video 8-step": eros(ref=True),
     "H3 Style Transfer - video Pika 6-step": h3_style(mode="pika6"),
     "H3 Style Transfer - video Pika 12-step": h3_style(mode="pika12"),
     "H3 Style Transfer - video 28 steps": h3_style(mode="base28"),

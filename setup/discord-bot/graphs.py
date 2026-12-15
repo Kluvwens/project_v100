@@ -263,7 +263,11 @@ VIDEO_LORAS = {"mystic": ("Mystic XXX V5 (NSFW anatomy)", "mystic", 1.0),
                # user's file, tested 2026-12-05 (outputs/loras-2026-12-05/frieren): all keys load, no time cost;
                # Frieren anime TV-series look (flat cel shading, her outfit details), doesn't turn other characters
                # into Frieren; 0.6 looked close to 1.0, so no light variant (user's call: keep the list short)
-               "frieren": ("Frieren H3 V1 (Frieren anime look)", "frieren", 1.0)}
+               "frieren": ("Frieren H3 V1 (Frieren anime look)", "frieren", 1.0),
+               # not a LoRA but a whole H3 finetune (user's call 2026-12-12: listed here as "(model)"): runs instead of
+               # Pika through make-workflows eros(), 8 steps. One list entry means it can't be stacked with the LoRAs,
+               # which degrade it (author). Tested 2026-12-12, outputs/eros-2026-12-12
+               "eros": ("10Eros-Max (model): full NSFW model, runs instead of Pika, 8 steps, a bit slower", None, None)}
 # /imagine and /edit `lora` option for the Qwen 2.1 models (user's call 2026-11-07): key -> (choice name, make-workflows
 # QI21_EXTRA_LORAS key, strength), chained after the few-step LoRAs (or on the 25-step graph at full quality)
 # Tested 2026-11-07 (outputs/furrylora-2026-11-07): works on base, redqw21 (split copy) and NoctQ, no time cost; pushes
@@ -601,6 +605,12 @@ def ref_names(p):
                   lambda m: f"<Picture {m.group(1)}>" if int(m.group(1)) <= n else m.group(0), text, flags=re.I)
 
 
+def video_eros(p):
+    """Whether the job runs on the 10Eros-Max model instead of Pika. Not with a style: the Style Transfer LoRA was only
+    tested on Pika (the bot says so in its Queued reply)."""
+    return p.get("lora") == "eros" and not p.get("style")
+
+
 def video(p):
     """p: prompt, seconds, shape, seed, lora (a VIDEO_LORAS key or None), quality ('normal' = 6 steps or
     'high' = 12 steps res_multistep/beta), style (True if refs[0] is a style reference for Ashmotv H3 Style
@@ -610,7 +620,8 @@ def video(p):
     (Pika H3 Flex; jobs logged with the old H3 8-step get Pika too, the 8-step LoRA is gone)."""
     refs = p.get("refs")
     high = p.get("quality") == "high" and p.get("style")  # 12 steps is a style-transfer option only (user, 2026-12-05)
-    extra = VIDEO_LORAS[p["lora"]][1:] if p.get("lora") in VIDEO_LORAS else None
+    eros = video_eros(p)
+    extra = VIDEO_LORAS[p["lora"]][1:] if p.get("lora") in VIDEO_LORAS and p["lora"] != "eros" else None
     w, h = VIDEO_SHAPES[p["shape"]]
     if p.get("style"):
         mode = "pika12" if high else "pika6"
@@ -619,13 +630,15 @@ def video(p):
                         width=w, height=h, length=VIDEO_FRAMES[p["seconds"]], extra=extra)
         del g["img1"], g["cond"]["inputs"]["ref_images.ref_image_0"]
     else:
-        g = mw.pika(ref=bool(refs), extra=extra)
+        g = mw.eros(ref=bool(refs)) if eros else mw.pika(ref=bool(refs), extra=extra)
         if refs:
             del g["img1"], g["cond"]["inputs"]["ref_images.ref_image_0"]
         g["cond"]["inputs"].update(prompt=h3_prompt(p), width=w, height=h, length=VIDEO_FRAMES[p["seconds"]])
     if VIDEO_FRAMES[p["seconds"]] > LONG_CONTEXT["context_length"] * 2:  # longer than 10 s: context windows
         g["ctx"] = {"class_type": "MiniMaxH3ContextWindows",
                     "inputs": {"model": g["guider"]["inputs"]["model"], **LONG_CONTEXT}}
+        if eros:  # every step window by window, as with Pika's 6
+            g["ctx"]["inputs"]["sequential_steps"] = g["sched"]["inputs"]["steps"]
         g["guider"]["inputs"]["model"] = ["ctx", 0]
     g["noise"]["inputs"]["noise_seed"] = p["seed"]
     g["save"]["inputs"]["filename_prefix"] = "discord/video"

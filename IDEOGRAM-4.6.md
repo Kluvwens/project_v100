@@ -225,6 +225,10 @@ touching the bot; the old node is in `~/ideogram_magic_fast.bak-20261211`. The b
   - Guards, each retrying on seed +1000 (3 tries): bad JSON; JSON leaking into a string; a quoted string missing; a
     photo or no medium without a style cue; nudity not asked for; a person or anthro with no garment named. On the
     last try they patch instead: append the text, prefix the medium, add a plain outfit.
+  - Output limit (since 2026-12-15): tries 1 and 2 get 2,048 tokens, the last try the full 4,096. Valid captions top
+    out at 1,390 tokens (32 logged, median 507). A caption that hits the limit is a runaway and is retried; 2 of 67
+    captions ran away, and job #658 lost 100 s to two of them at 4,096. The cut-off text isn't logged, so whether
+    runaways are loops is unknown.
   - String `minLength` in the schema was tried and dropped: when the model couldn't close the background string, it
     wrote the rest of the JSON inside it with curly quotes, and that still parsed.
   - **Thinking:** this Gemma build thinks by default (~1,000 hidden tokens per caption). `enable_thinking: false`

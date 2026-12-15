@@ -30,7 +30,7 @@ Full guide: Pika's `prompt-guidance.md` (it's in `E:\newnewdownloads`). MiniMax'
   `overall_soundscape`, `non_diegetic_music`. Give each reference one role.
 - **No negative prompt, no quality tags.** H3 is CFG-distilled.
 
-**Short idea?** `/video` and `/video_ref` have `magic_prompt` (since 2026-12-12, off by default): it writes the three fields for you,
+**Short idea?** `/video` and `/video_ref` have `magic_prompt` (since 2026-12-12, on by default since 2026-12-13; set it to False to keep your prompt as written): it writes the three fields for you,
 looking at the start/end image or your reference pictures. Details in `VIDEO-ENHANCER.md`.
 
 **The bot adds** (since 2026-10-31): with a start and/or end image, the alignment line the guides say must

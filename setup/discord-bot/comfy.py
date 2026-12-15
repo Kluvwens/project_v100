@@ -44,6 +44,7 @@ class Timing:
         self.first_step = {}      # node id -> seconds to its first progress message
         self.steps = {}           # node id -> its progress max (sampler steps)
         self.cached = []
+        self.vram = None          # the job's "v100.vram" message from custom node vram_probe (README "Job log")
         self._accepted = None
         self._node = None
         self._since = None
@@ -296,6 +297,8 @@ class Comfy:
                     await on_progress(d["node"], None, None)
             elif t == "execution_cached":
                 timing.cached = [str(n) for n in d.get("nodes", [])]
+            elif t == "v100.vram":  # sent just before the job's end message
+                timing.vram = {k: v for k, v in d.items() if k != "prompt_id"}
             elif t == "progress":
                 timing.progress(d.get("node"), d.get("value"), d.get("max"))
                 if on_progress:

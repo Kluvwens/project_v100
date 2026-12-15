@@ -2,7 +2,8 @@
 #   [PROMPT=…] python h3-compare.py base|ref2va|mysticN t2v|flf|ref [seed]
 # base = Pika Flex LoRA on the stock fp8 H3 models (make-workflows pika()); ref2va = same graph with the stock ref2va
 # model also driving frame mode (t2v/flf); mysticN = base + the Mystic XXX V5 LoRA at strength N (pika(mystic=N)).
-# To compare a new H3 finetune, add a variant that swaps unet_name.
+# eros = 10Eros-Max v1.0 (make-workflows eros(), 8 steps, no Pika). MW=path uses another copy of make-workflows.py.
+# LENGTH=243 makes 10 s clips. To compare another H3 finetune, add a variant that swaps unet_name.
 # (Written for the DaSiWa Hybrid V4 tests, 2026-10-30; DaSiWa was deleted, see OPTIMIZATIONS.md.)
 # ref is reference-to-video with v100_ref_fox.png (Pika uses the ref2va LoRA). flf wires ComfyUI/input/v100_flf_first.png and v100_flf_last.png (first/last frame of an earlier base
 # Pika beach clip). Prints one RESULT line (JSON) with total time and the sampler's progress-bar timing from comfy.log.
@@ -15,7 +16,7 @@ import sys
 import time
 import urllib.request
 
-spec = importlib.util.spec_from_file_location("mw", "/home/alara/make-workflows.py")
+spec = importlib.util.spec_from_file_location("mw", os.environ.get("MW", "/home/alara/make-workflows.py"))
 mw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mw)
 LOG = os.path.expanduser("~/comfy.log")
@@ -27,6 +28,10 @@ seed = int(sys.argv[3]) if len(sys.argv) > 3 else 42
 extra = (variant.split(":")[0], float(variant.split(":")[1] or 1.0)) if ":" in variant else None
 g = mw.pika(ref=mode == "ref", extra=extra,
             mystic=float(variant[len("mystic"):] or 1.0) if variant.startswith("mystic") and not extra else 0.0)
+if variant == "eros":
+    g = mw.eros(ref=mode == "ref")
+if os.environ.get("LENGTH"):
+    g["cond"]["inputs"]["length"] = int(os.environ["LENGTH"])
 if variant == "ref2va":
     g["unet"]["inputs"]["unet_name"] = "minimax_h3_ref2va_pruned_fp8_scaled.safetensors"
 if os.environ.get("PROMPT"):  # replaces the default scene (ref mode: keep <Picture 1> in it)

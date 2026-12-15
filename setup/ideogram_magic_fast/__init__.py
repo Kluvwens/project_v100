@@ -208,17 +208,22 @@ class LlamaClip:
 
 
 class EnhancerChat:
-    """chat(system, content, schema, seed) for prompt_enhancer: one chat request with the caption's JSON schema."""
+    """chat(system, content, schema, seed) for prompt_enhancer: one chat request with the caption's JSON schema.
+    Only the last try (prompt_enhancer.caption sets last_try) gets the whole output budget: valid captions top out
+    near 1,400 tokens (32 logged by 2026-12-15), so an earlier try cut at SHORT_LIMIT is a runaway and costs half
+    as long; a genuinely long caption still gets the full budget on the last try."""
+    SHORT_LIMIT = 2048
 
     def __init__(self, server, max_length, temperature, top_k, top_p):
-        self.server, self.outputs = server, []
-        self.sampling = {"max_tokens": min(max_length, 4096), "temperature": temperature, "top_k": top_k,
-                         "top_p": top_p, "min_p": 0.0, "repeat_penalty": 1.0}
+        self.server, self.outputs, self.last_try = server, [], False
+        self.max_tokens = min(max_length, 4096)
+        self.sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": 0.0, "repeat_penalty": 1.0}
 
     def __call__(self, system, content, schema, seed):
         t0 = time.time()
+        limit = self.max_tokens if self.last_try else min(self.max_tokens, self.SHORT_LIMIT)
         body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
-                "seed": seed % (2 ** 32), **self.sampling}
+                "seed": seed % (2 ** 32), "max_tokens": limit, **self.sampling}
         if schema is not None:  # None: free text (the edit's first look at the pictures)
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "caption", "schema": schema}}
         r = _post(self.server.url + "/v1/chat/completions", body)

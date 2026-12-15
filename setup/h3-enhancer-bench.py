@@ -4,8 +4,9 @@ Text only, no clips. 30 short prompts like the bot gets (text, start image, end 
 the user named. Details: VIDEO-ENHANCER.md. Run the server on :8080 (the bot holds new video jobs while it answers):
   CUDA_VISIBLE_DEVICES=1 llama-server -m <Qwen3-VL-8B abliterated Q4_K_M> --mmproj <its mmproj> --jinja
       --reasoning-budget 0 -ngl 99 -c 16384 -fa on --port 8080
---refs: the /video_ref cases instead (reference pictures, sounds as a number).
-usage: ~/ComfyUI/venv/bin/python h3-enhancer-bench.py URL OUT.json [--refs] [--seeds 1,2] [--temp 0.7] [--only name]
+--refs: the /video_ref cases instead (reference pictures, sounds as a number); --refs --places: is the scene where the
+prompt says, not in the picture's own background?
+usage: ~/ComfyUI/venv/bin/python h3-enhancer-bench.py URL OUT.json [--refs [--places]] [--seeds 1,2] [--temp 0.7] [--only name]
 """
 import json
 import os
@@ -90,8 +91,31 @@ REFS = [
     ("clay", "claymation, he trips over a banana peel", 5, [BOY], 0, [r"claymation", r"trip", r"banana"]),
     ("sing", "singing on stage, crowd cheering", 10, [OC], 1, [r"sing", r"stage", r"crowd", r"cheer"]),
 ]
+# /video_ref --places: the prompt names a place and the picture shows another one; the last field must NOT appear.
+# The keep_* cases name none or the picture's own, so its background has to stay.
+HILLS, SEA = r"cliff|castle|valley|\bhills?\b|\bmoss|meadow|mountain|rocky|ledge|grass", r"beach|\bwaves?\b|\bsea\b|ocean|shore|surf|\bsand|seagull"
+PLACES = [
+    ("fox_beach", "the fox adventurer runs along the beach, waves rolling in", 5, [FOX], 0, [r"\brun", r"beach", r"waves?"], HILLS),
+    ("fox_city", "he walks through a neon city at night in the rain", 5, [FOX], 0, [r"walk", r"neon", r"city", r"night", r"rain"], HILLS),
+    ("fox_kitchen", "the fox cooks soup in a small kitchen", 5, [FOX], 0, [r"cook|stir", r"soup", r"kitchen"], HILLS),
+    ("dog_snow", "the dog plays in the snow in a forest", 5, [DOG1], 0, [r"play", r"snow", r"forest"], SEA),
+    ("dog_bed", "he jumps onto a bed in a messy bedroom and falls asleep", 5, [DOG1], 0, [r"jump|leap", r"\bbed\b", r"bedroom", r"asleep|sleep"], SEA),
+    ("cat_space", "the cat floats through a space station", 5, [SHOP], 0, [r"\bcat\b", r"float", r"space station"], r"book|\brain|street|cobble|lantern|\bshop"),
+    ("tea_park", "a hand pours tea from it on a picnic blanket in the park", 5, [TEA], 0, [r"pour", r"picnic", r"park"], r"kitchen|window|\btable|radiator"),
+    ("fox_field", "she runs through a field of flowers", 5, [FOX], 0, [r"\brun", r"field", r"flower"], r"cliff|castle|\bmoss|rocky|ledge"),
+    ("cat_boat", "the cat sails a tiny boat on a lake at sunrise", 5, [SHOP], 0, [r"sail", r"boat", r"lake", r"sunrise|dawn"], r"book|\brain|street|cobble|\bshop"),
+    ("dog_subway", "the dog rides the subway, other passengers smile at him", 5, [DOG1], 0, [r"subway", r"passenger", r"smil"], SEA),
+    ("tea_dragon", "a tiny dragon climbs out of the teapot on a stone altar in a cave", 5, [TEA], 0, [r"tiny|small", r"dragon", r"climb", r"altar", r"cave"], r"kitchen|window|\btable|radiator"),
+    ("two_library", "they play chess in a library", 10, [FOX, DOG1], 0, [r"chess", r"library"], HILLS + "|" + SEA),
+    ("hug", "friends hugging", 5, [WOLF, FOX], 0, [r"hug", r"wolf", r"fox"], r"cliff|castle|valley|\bmoss"),
+    ("place", "the fox from image 1 walks into the bookshop from image 2 and pets the cat", 10, [FOX, SHOP], 0, [r"fox", r"shop", r"\bcat\b", r"pet|strok"], HILLS),
+    ("keep_fox", "he looks around and waves", 5, [FOX], 0, [r"wav", r"castle|\bhill|cliff|valley"], None),
+    ("keep_castle", "he runs toward the castle", 5, [FOX], 0, [r"\brun", r"castle"], None),
+    ("keep_dog", "the dog shakes the water off its fur", 5, [DOG1], 0, [r"shak", r"water", SEA], None),
+    ("keep_tea", "steam rises from the teapot", 5, [TEA], 0, [r"steam", r"table|kitchen|window"], None),
+]
 if "--refs" in sys.argv:
-    CASES = REFS
+    CASES = PLACES if "--places" in sys.argv else REFS
 
 
 def chat(system, content, schema, seed):
@@ -122,7 +146,7 @@ def portrait(path):
 
 
 res = []
-for name, prompt, secs, first, last, keys in CASES:
+for name, prompt, secs, first, last, keys, *away in CASES:
     if ONLY and ONLY not in name:
         continue
     refs = "--refs" in sys.argv
@@ -138,14 +162,19 @@ for name, prompt, secs, first, last, keys in CASES:
         else:
             text, why, used = ve.enhance(chat, prompt, seed, secs, *size, first=a, last=b)
         hits = [bool(re.search(k, text, re.I | re.S)) for k in keys]
+        # the scene only: definitions and looks don't place anything
+        scene = text.split("detailed_description:")[-1] + " ".join(re.findall(r"summary:\n.*", text)) if refs else text
+        leaks = sorted({m.lower() for m in re.findall(away[0], scene, re.I)}) if away and away[0] else []
         left = ([] if len(why) < ve.TRIES else why) if refs else (
             ve.problems(prompt, ve.parse(text), secs, a is not None, b is not None) if used else ["prompt unchanged"])
         res.append({"case": name, "prompt": prompt, "seconds_asked": secs, "pictures": first if refs else [p for p in (first, last) if p], "seed": seed,
-                    "text": text, "keys": keys, "hits": hits, "retries": why, "left": left, "raw": chat.raw,
+                    "text": text, "keys": keys, "hits": hits, "leaks": leaks, "used": used, "retries": why, "left": left, "raw": chat.raw,
                     "tokens": chat.tokens, "words": len(text.split()), "time": round(time.time() - t0, 1)})
-        print("%-11s s%d %d/%d %4dw %5.1fs %s %s" % (name, seed, sum(hits), len(keys), len(text.split()), time.time() - t0,
-              [k for k, h in zip(keys, hits) if not h] or "", why or ""), flush=True)
+        print("%-11s s%d %d/%d %4dw %5.1fs %s%s %s" % (name, seed, sum(hits), len(keys), len(text.split()), time.time() - t0,
+              "LEAK %s " % leaks if leaks else "", [k for k, h in zip(keys, hits) if not h] or "", why or ""), flush=True)
         json.dump(res, open(OUT, "w"), indent=1, ensure_ascii=False)
+if "--places" in sys.argv:
+    print("other place kept out %d/%d" % (sum(not r["leaks"] for r in res), len(res)))
 print("temp %s: details %d/%d, clean first try %d/%d, problems left %d, mean %d words, %.1f s" % (
     TEMP, sum(sum(r["hits"]) for r in res), sum(len(r["keys"]) for r in res), sum(not r["retries"] for r in res), len(res),
     sum(bool(r["left"]) for r in res), sum(r["words"] for r in res) / len(res), sum(r["time"] for r in res) / len(res)))

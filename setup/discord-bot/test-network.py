@@ -169,6 +169,8 @@ async def main():
                     timing.progress(node, value, 14)
                 await on_progress(node, value, 14 if value else None)
             timing.done()
+            timing.vram = {"card": 31.73, "free_min": 0.4, "nodes": {"sampler": [6.2, 21.0, 18.3, 0.4]},
+                           "models": {"MiniMaxH3": [21.0, 18.3]}}
             return [("img_00004_.png", b"x" * 100)]
 
     real_comfies, real_busy = dict(bot.comfies), bot.gpu_busy
@@ -191,6 +193,8 @@ async def main():
     ok("...the sampler's steps, time to its first step, cached nodes and the deliver time",
        t.get("steps") == {"sampler": 14} and "sampler" in t.get("first_step", {})
        and t.get("cached") == ["clip", "vae"] and "deliver" in t and t.get("other_busy") is False)
+    ok("...and the vram_probe numbers as their own field",
+       rec.get("vram", {}).get("nodes") == {"sampler": [6.2, 21.0, 18.3, 0.4]} and "vram" not in t)
 
     # 7. the worker survives a job that blows up in an unexpected way and runs the next one
     class BrokenComfy(FakeComfy):
@@ -628,6 +632,27 @@ async def main():
        len(bot.video.description) <= 100 and len(bot.video_ref.description) <= 100
        and all(len(str(o.description)) <= 100 for o in (*bot.video.parameters, *bot.video_ref.parameters))
        and all(len(v) <= 100 for v in G.VIDEO_QUALITIES.values()))
+
+    # 17b. 10Eros-Max (2026-12-12): a whole model in the lora list, instead of Pika
+    pe = {"prompt": "A fox trots.", "seconds": 5, "shape": "landscape", "quality": "normal", "seed": 42, "lora": "eros"}
+    g_e, g_er = G.video(pe), G.video({**pe, "refs": [{"kind": "image", "file": "fox.png", "slot": 1}]})
+    g_es = G.video({**pe, "style": True, "refs": [{"kind": "image", "file": "ink.png", "slot": 0}]})
+    g_e20 = G.video({**pe, "seconds": 20})
+    ok("eros: own model, 8 steps lcm/simple, shift 12/3, no LoRA loader, also for references and 20 s; style stays Pika",
+       all(g["unet"]["inputs"]["unet_name"] == G.mw.H3_EROS_UNET and g["sched"]["inputs"]["steps"] == 8
+           and g["sel"]["inputs"]["sampler_name"] == "lcm" and g["shift"]["inputs"]["shift_audio"] == 3.0
+           and not any("Lora" in n["class_type"] for n in g.values()) for g in (g_e, g_er, g_e20))
+       and g_e["guider"]["inputs"]["model"] == ["shift", 0] and g_er["cond"]["class_type"] == "MiniMaxH3ReferenceToVideo"
+       and g_e20["ctx"]["inputs"]["sequential_steps"] == 8 and g_e20["ctx"]["inputs"]["model"] == ["shift", 0]
+       and G.LONG_CONTEXT["sequential_steps"] == 6
+       and g_es["unet"]["inputs"]["unet_name"] != G.mw.H3_EROS_UNET)
+    j_e = make_job(72, "video", seconds=5, shape="landscape", model=None)
+    j_e.params.update(lora="eros")
+    d_e = bot.describe(j_e)
+    j_e.params.update(style=True, refs=[{"kind": "image", "file": "ink.png", "slot": 0}])
+    ok("describe() names 10Eros-Max instead of Pika, and Pika when a style overrides it; choice names fit 100 chars",
+       d_e.startswith("10Eros-Max video") and "Pika" not in d_e and bot.describe(j_e).startswith("Pika H3 Flex + Style")
+       and "Eros" not in bot.describe(j_e) and all(len(v[0]) <= 100 for v in G.VIDEO_LORAS.values()))
 
     # 18. owner-only 20 s /video (2026-12-07): MiniMaxH3ContextWindows, all 6 steps sequential; others see 5/10 only
     g_v20 = G.video({"prompt": "A fox trots.", "seconds": 20, "shape": "landscape", "quality": "normal", "seed": 42,
@@ -1131,6 +1156,12 @@ async def main():
        bot.graphs.video({**m, "magic_prompt": False, "refs": refs("image")})["cond"]["inputs"]["prompt"] == m["prompt"])
     ok("a skipped magic_prompt says why", "reference video" in bot.magic_note({**m, "refs": refs("image", "video")})
        and not bot.magic_note({**m, "refs": refs("image")}) and not bot.magic_note({"prompt": "x"}))
+    ok("magic_prompt left at its default (on) steps aside without a note",
+       not bot.magic_note({**m, "refs": refs("image", "video")}, False))
+    import inspect
+    ok("magic_prompt defaults to on in /video and /video_ref, and False turns it off",
+       all(inspect.signature(c.callback).parameters["magic_prompt"].default is None
+           and "magic_prompt is not False" in inspect.getsource(c.callback) for c in (bot.video, bot.video_ref)))
 
     print(f"\nall {len(passed)} checks passed")
 

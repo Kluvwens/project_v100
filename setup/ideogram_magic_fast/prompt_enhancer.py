@@ -339,6 +339,8 @@ def caption(chat, prompt, seed, width=None, height=None, images=None):
     notes = _look(chat, images, seed) if images and EDIT_LOOK else None
     for attempt in range(TRIES):
         last = attempt == TRIES - 1
+        if hasattr(chat, "last_try"):  # EnhancerChat: full output budget only on the last try
+            chat.last_try = last
         try:
             s = seed + 1000 * attempt
             cap = (_edit_once(chat, prompt, images, s, last, notes) if images else

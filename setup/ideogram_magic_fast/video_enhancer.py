@@ -8,8 +8,10 @@ species words (VIDEO-ENHANCER.md, setup/h3-enhancer-bench.py).
 The output is H3's three fields. The line that says where the start / end image sits in the clip is not left to the
 model: graphs.h3_align builds it and passes it as `align`, with LAST_SHOT where the number of the final shot goes.
 
-/video_ref (enhance_ref) needs H3's six reference fields. The model only fills in a JSON form (who is in which picture,
-what happens; system_prompts/h3_guide_ref.txt); the labels, what is kept and what the sounds are for are written by code.
+/video_ref (enhance_ref) needs H3's six reference fields. The model fills in JSON forms: the place the prompt names, who or
+what is in which picture (h3_guide_ref_look.txt), then, WITHOUT seeing the pictures, what happens (h3_guide_ref.txt). With the pictures in
+view it opened nearly every scene in the picture's own background, whatever place the prompt named. The labels, what is
+kept and what the sounds are for are written by code.
 
 A video job never fails because of the enhancer: every try is checked, the first clean one wins, otherwise the one
 with the fewest problems, and with no usable try at all the user's own prompt goes through.
@@ -34,6 +36,10 @@ def _read(name):
 
 
 SYSTEM = _read("h3_guide.txt")
+SYSTEM_IDEA = """Read the user's idea for a video and answer two questions from its words alone.
+place: where does it happen? Copy the words of the idea that name the place, indoors or outdoors. "none" when the idea names no place. People, things, movements and camera directions are not places.
+new_look: which clothes, hair, colors, age or body does the idea ask for? Copy the words, with whose they are. "none" when it describes no look. What somebody does, feels or is called is not a look."""
+SYSTEM_LOOK = _read("h3_guide_ref_look.txt")
 SYSTEM_REF = _read("h3_guide_ref.txt")
 
 SPEECH_ASKED = (r"[\"“]|\b(say|says|said|saying|speak\w*|spoke|talk\w*|tells?|telling|ask(?:s|ed|ing)?|repl(?:y|ies)|answers?|"
@@ -85,6 +91,7 @@ def words(prompt):
         w = w.lower()
         if w not in SKIP and w not in [o[0] for o in out]:
             stem = re.sub(r"(ing|ied|ies|ed|es|s|e|y)$", "", w)
+            stem = re.sub(r"([b-df-hj-np-tv-z])\1$", r"\1", stem)  # hugging -> hug, running -> run
             out.append((w, stem if len(stem) >= 3 else w))
     return out
 
@@ -226,9 +233,8 @@ def again(user, best):
     for w in best[1] if best else []:
         if w.startswith("words missing: "):
             note += "\nMUST APPEAR: the last draft dropped these words of the user idea, use them: %s." % w.split(": ", 1)[1]
-        elif w.startswith("backgrounds mixed: "):
-            note += ("\nLEAVE OUT: the last draft kept the backgrounds of single pictures (%s). Put everyone together in one new "
-                     "place from the first second." % w.split(": ", 1)[1])
+        elif w.startswith("pictures without an entry: "):
+            note += "\nMISSING: the last draft had no entry for picture %s. Add who or what it shows." % w.split(": ", 1)[1]
     if not note:
         return user
     return user + note if isinstance(user, str) else user[:-1] + [{"type": "text", "text": user[-1]["text"] + note}]
@@ -277,14 +283,18 @@ VOICE_ASKED = r"\b(voice|timbre|accent|speak\w*|says?|saying|talk\w*|narrat\w*|l
 EFFECT_ASKED = r"\b(sound effects?|sfx|noise)\b"
 
 
-def ref_schema(n):
-    text = {"type": "string"}
-    subject = {"pictures": {"type": "array", "minItems": 1, "maxItems": n, "items": {"type": "integer", "enum": list(range(1, n + 1))}},
-               "role": {"enum": list(ROLES)}, "who": text, "look": text, "changed": text, "background": text}
-    form = {"subjects": {"type": "array", "minItems": 1, "maxItems": 2 * n + 2, "items": {
-                "type": "object", "additionalProperties": False, "required": list(subject), "properties": subject}},
-            "summary": text, "place": text, "detailed_description": text, "overall_soundscape": text, "non_diegetic_music": text}
-    return {"type": "object", "additionalProperties": False, "required": list(form), "properties": form}
+def _form(**properties):
+    return {"type": "object", "additionalProperties": False, "required": list(properties), "properties": properties}
+
+
+TEXT = {"type": "string"}
+SCENE = _form(place=TEXT, summary=TEXT, detailed_description=TEXT, overall_soundscape=TEXT, non_diegetic_music=TEXT)
+
+
+def look_schema(n):
+    subject = _form(pictures={"type": "array", "minItems": 1, "maxItems": n, "items": {"type": "integer", "enum": list(range(1, n + 1))}},
+                    role={"enum": list(ROLES)}, who=TEXT, look=TEXT, background=TEXT)
+    return _form(subjects={"type": "array", "minItems": 1, "maxItems": 2 * n + 2, "items": subject})
 
 
 def sound_roles(prompt, sounds):
@@ -300,52 +310,110 @@ def sound_roles(prompt, sounds):
     return out
 
 
-def ref_request(prompt, seconds, ratio, pictures, roles):
-    lines = ["Duration: %d seconds. Shape: %s. Pictures: %d." % (seconds, ratio, len(pictures)), "User idea: %s" % prompt.strip()]
+def look_request(prompt, pictures):
+    content = []
+    for i, im in enumerate(pictures, 1):
+        content += [{"type": "text", "text": "Picture %d:\n" % i}, {"type": "image_url", "image_url": {"url": pe.data_url(im)}}]
+    return content + [{"type": "text", "text": "\nPictures: %d.\nUser idea: %s" % (len(pictures), prompt.strip())}]
+
+
+# light and weather fit any place: "a beach at sunset" isn't the picture's sunset castle
+ANYWHERE = set("""sunset sunrise dusk dawn night day evening morning sky clouds cloudy sun sunny moon rain rainy raining fog foggy mist
+misty snow snowy light lights lit glowing golden warm soft dark bright wet distant large small old plain white empty none blank
+simple""".split())
+COLORS = set("red orange yellow green blue purple pink brown black grey gray silver cream beige tan".split())
+
+
+def _shared(a, b):
+    """Do two texts name the same thing? Light, weather and sizes don't count."""
+    return any(re.search(r"\b" + re.escape(stem), b.lower()) for w, stem in words(a) if w not in ANYWHERE)
+
+
+def read_idea(chat, prompt, seed):
+    """(the place the prompt names, the look it asks for), in its own words, or "". Asked without the pictures, or their
+    background is the answer."""
+    try:
+        form = json.loads(chat(SYSTEM_IDEA, "Idea: " + prompt.strip(), _form(place=TEXT, new_look=TEXT), seed))
+        got = [" ".join(form[k].split()).strip(" .,;") for k in ("place", "new_look")]
+    except (ValueError, KeyError, TypeError):
+        return "", ""
+    place, look = (x if _shared(x, prompt) else "" for x in got)  # "none", or not the user's words
+    return place or ("" if got[0].lower() in ("", "none") else "the place the idea describes"), look
+
+
+POSE = re.compile(r"\b(?:st[ao]nd|sit|seat|kneel|crouch|l[iy]|curl|perch|rest|pos|lean|run|walk|jump|leap|lift|rais|splash|look|gaz|fac)"
+                  r"(?:n|t|p)?(?:s|es|ed|ing)\b(?! (?:shoe|boot|stick|cane|pants|shorts))|\bstaring\b", re.I)
+AROUND = re.compile(r"\b(?:in|on|off|from|by|through|against|behind|under|inside)\b(?: [\w-]+){0,3} (?:sand|rain|water|puddle|snow|grass|moss|"
+                    r"rocks?|cliff|ground|floor|glass|window|shop|street|table|wall|sunlight|sun)\b|\blight from\b", re.I)
+
+
+def only_look(look, background):
+    """A character's look without its pose and surroundings in the picture: "paws lifting off sand" puts sand in a bedroom."""
+    look = re.sub(r"(?: is| are)?(?: slightly| still)? (?:damp|wet) from [^,]*", "", look)
+    near = [re.sub(r"(s|y)$", "", w) for w, _ in words(background) if w not in ANYWHERE | COLORS]
+    parts = [x for x in look.split(", ") if not POSE.search(x) and not AROUND.search(x)
+             and not any(re.search(r"\b%s(s|es|y)?\b" % re.escape(w), x, re.I) for w in near)]
+    return ", ".join(parts) if sum(len(x.split()) for x in parts) > 2 else look
+
+
+def look_parse(prompt, out, named):
+    """The picture form -> {"subjects": [...], "place": the scene's place in words for the second request}"""
+    form = json.loads(out)
+    if any(pe.LEAK.search(x) for x in pe._strings(form)):
+        raise ValueError("JSON leaked into a string value")
+    subjects = form["subjects"]
+    for s in subjects:
+        s["pictures"] = sorted(set(s["pictures"]))
+        for k in ("who", "look", "background"):
+            s[k] = re.sub(r"\.\s+(\w)", lambda m: ", " + m.group(1).lower(), " ".join(s[k].split())).strip(" .,;")
+        if s["role"] == "character":  # where it stands in the picture isn't part of its look
+            s["look"] = only_look(s["look"], s["background"])
+        if not s["who"] or not s["look"]:
+            raise ValueError("a subject without a description")
+    if named:  # the bookshop around the cat, when the cat is wanted in a space station
+        subjects = [s for s in subjects if s["role"] != "place" or _shared(named, " ".join((s["who"], s["look"], s["background"])))
+                    or _shared(s["who"], prompt) or not any(x is not s and set(s["pictures"]) <= set(x["pictures"]) for x in subjects)]
+    places = ["<Subject %d>" % i for i, s in enumerate(subjects, 1) if s["role"] == "place"]
+    own = [s["background"] for s in subjects if s["role"] not in ("place", "style", "pose") and set(words(s["background"]))
+           and s["background"].lower() not in ("plain", "none")]
+    seen = [b for b in own if _shared(named, b)]
+    if places:
+        place = _and(places) + (", " + named if named else "")
+    elif named:
+        place = named + (" (it looks like this: %s)" % seen[0] if seen else "")
+    elif own and len({p for s in subjects for p in s["pictures"]}) == 1:
+        place = own[0]
+    else:
+        place = "the user names none: choose one simple place that fits the idea, the same for everyone"
+    return {"subjects": subjects, "place": place, "named": "" if places or not _shared(named, prompt) else named}
+
+
+def look_problems(look, n):
+    unused = [i for i in range(1, n + 1) if not any(i in s["pictures"] for s in look["subjects"])]
+    return ["pictures without an entry: " + _and([str(i) for i in unused])] if unused else []
+
+
+def ref_request(prompt, seconds, ratio, look, roles):
+    lines = ["Duration: %d seconds. Shape: %s." % (seconds, ratio), "User idea: %s" % prompt.strip()]
+    for i, s in enumerate(look["subjects"], 1):
+        lines.append("<Subject %d> (%s, from %s): %s, %s." % (
+            i, s["role"], _and(["<Picture %d>" % p for p in s["pictures"]]), s["who"], s["look"]))
+    lines.append("PLACE: %s." % look["place"])
     lines += hints(prompt)
     for i, role in enumerate(roles, 1):
         lines.append({"music": "SOUND: the user attached music, <Audio %d>. It plays from start to end and the movement follows its "
                                "beat. You can't hear it, so don't describe it.",
                       "voice": "SOUND: the user attached a voice, <Audio %d>; the speaker sounds like it. You can't hear it.",
                       "effect": "SOUND: the user attached a sound effect, <Audio %d>; say when it is heard."}[role] % i)
-    if len(pictures) > 1:
-        lines.append("PLACE: everyone is in the same place from the start. Characters leave the background of their own picture behind.")
     lines.append("LENGTH: detailed_description has 120 to 200 words.")
     lines.append("LABELS: in summary and detailed_description write <Subject 1> every time, not \"the girl\" or \"the man\".")
-    content = []
-    for i, im in enumerate(pictures, 1):
-        content += [{"type": "text", "text": "Picture %d:\n" % i}, {"type": "image_url", "image_url": {"url": pe.data_url(im)}}]
-    return content + [{"type": "text", "text": "\n" + "\n".join(lines)}]
+    return "\n".join(lines)
 
 
-def stray(prompt, place, subjects, body):
-    """Background words of a character's own picture that slipped into a scene made from several pictures ("stands on a
-    mossy cliff" while the other one is in a street). Not when the prompt, the chosen place or a place picture has them."""
-    if len({p for s in subjects for p in s["pictures"]}) < 2:
-        return []
-    wanted = " ".join([prompt] + [s["who"] + " " + s["look"] for s in subjects if s["role"] == "place"]).lower()
-    out = []
-    for s in subjects:
-        own = [(w, stem) for w, stem in words(s["background"]) if w not in ("plain", "white", "empty", "none", "blank", "simple")]
-        if s["role"] in ("place", "style") or any(re.search(r"\b" + re.escape(stem), wanted) for _, stem in own):
-            continue
-        out += [w for w, stem in own if w not in out and re.search(r"\b" + re.escape(stem), body.lower())
-                and not re.search(r"\b" + re.escape(stem), s["look"].lower())]
-    return out
-
-
-def ref_parse(prompt, out, n):
-    """The filled-in form, with its description repaired like /video's."""
+def ref_parse(prompt, out, look):
+    """The second form, with its description repaired like /video's."""
     form = json.loads(out)
-    subjects = form["subjects"]
-    for s in subjects:
-        s["pictures"] = sorted(set(s["pictures"]))
-        for k in ("who", "look", "changed", "background"):
-            s[k] = re.sub(r"\.\s+(\w)", lambda m: ", " + m.group(1).lower(), " ".join(s[k].split())).strip(" .,;")
-        if s["role"] == "character":  # where it stands in the picture isn't part of its look
-            s["look"] = re.sub(r"[,;]?\s*\b(?:standing|sitting|posing|set) (?:in|on|at|against|by|beside|near)\b[^,;]*", "", s["look"]).strip(" .,;")
-        if not s["who"] or not s["look"]:
-            raise ValueError("a subject without a description")
+    subjects = look["subjects"]
     got = {FIELDS[0]: form["detailed_description"], FIELDS[1]: form["overall_soundscape"], FIELDS[2]: form["non_diegetic_music"]}
     got = {k: " ".join(v.split()) or "N/A" for k, v in got.items()}
     if any(pe.LEAK.search(x) for x in pe._strings(form)):
@@ -370,6 +438,8 @@ def ref_parse(prompt, out, n):
     for i, s in enumerate(subjects, 1):  # a place is easily described without its label
         if s["role"] == "place" and "<Subject %d>" % i not in body:
             body = re.sub(r"^(?:\[Shot 1\]\s*)?", "[Shot 1] The scene is set in <Subject %d>. " % i, body, count=1)
+    if look["named"] and not _shared(look["named"], body):
+        body = re.sub(r"^(?:\[Shot 1\]\s*)?", lambda m: "[Shot 1] Setting: %s. " % look["named"], body, count=1)
     got[FIELDS[0]] = body if re.match(r"\[Shot 1\]", body) else "[Shot 1] " + body
     got = repair(prompt, got, False)
     people = [i for i, s in enumerate(subjects, 1) if s["role"] == "character"]
@@ -383,22 +453,16 @@ def ref_parse(prompt, out, n):
     for i, s in enumerate(subjects, 1):  # "<Subject 1>, the fox knight, rides": worse than no rewrite
         if s["role"] == "style" and "<Subject %d>" % i in got[FIELDS[0]]:
             raise ValueError("a style picture taken for a character")
-    got["stray"] = stray(prompt, form["place"], subjects, got[FIELDS[0]])
     return got
 
 
-def ref_problems(prompt, got, seconds, n):
+def ref_problems(prompt, got, seconds):
     text = {k: got[k] for k in FIELDS}
-    text["subjects"] = " ".join("%s %s %s" % (s["who"], s["look"], s["changed"]) for s in got["subjects"])  # count as said
+    text["subjects"] = " ".join("%s %s" % (s["who"], s["look"]) for s in got["subjects"])  # count as said
     why = problems(prompt, text, seconds, first=True)
-    unused = [i for i in range(1, n + 1) if not any(i in s["pictures"] for s in got["subjects"])]
-    if unused:
-        why.append("pictures without a role: %s" % unused)
     for i, s in enumerate(got["subjects"], 1):
         if s["role"] != "style" and "<Subject %d>" % i not in got[FIELDS[0]]:
             why.append("<Subject %d> is not used" % i)
-    if got["stray"]:
-        why.append("backgrounds mixed: " + ", ".join(got["stray"]))
     return why
 
 
@@ -406,7 +470,7 @@ def _and(items):
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
-def ref_assemble(prompt, got, roles):
+def ref_assemble(prompt, got, roles, new_look=""):
     """H3's six fields. Labels, retention markers and the sounds' jobs follow MiniMax's reference guide."""
     subjects, body = got["subjects"], got[FIELDS[0]]
     style = style_words(prompt)
@@ -427,7 +491,7 @@ def ref_assemble(prompt, got, roles):
             define.append("%s is %s in %s: %s.%s" % (me, s["who"], pics, s["look"], views))
             what = {"character": "the face, body, colors, markings and clothes", "place": "the layout, objects and light",
                     "object": "the shape, colors and details"}[s["role"]]
-            changed = "" if s["changed"].lower() in ("", "nothing", "none", "n/a", "no change", "no changes") else s["changed"]
+            changed = new_look if s["role"] == "character" else ""
             if style:
                 changed = "; ".join(x for x in (changed, "rendered as %s" % style) if x)
             keep.append("%s%s: %s" % (me, where, "partially_preserved - %s are retained, except: %s." % (what, changed) if changed else
@@ -468,9 +532,17 @@ def ref_assemble(prompt, got, roles):
 def enhance_ref(chat, prompt, seed, seconds, width, height, pictures, sounds=0):
     """enhance() for /video_ref: pictures [1, H, W, 3] in H3's order (<Picture 1>...), sounds = how many <Audio N>."""
     roles, n = sound_roles(prompt, sounds), len(pictures)
-    user = ref_request(prompt, seconds, "16:9" if width >= height else "9:16", pictures, roles)
-    best, notes = _best_of(chat, SYSTEM_REF, user, ref_schema(n), seed, lambda out: ref_parse(prompt, out, n),
-                           lambda got: ref_problems(prompt, got, seconds, n))
-    if best is None:
+    named, new_look = read_idea(chat, prompt, seed)
+    look, notes = _best_of(chat, SYSTEM_LOOK, look_request(prompt, pictures), look_schema(n), seed,
+                           lambda out: look_parse(prompt, out, named), lambda got: look_problems(got, n))
+    if look is None:
         return prompt, notes, False
-    return ref_assemble(prompt, best[0], roles), notes, True
+    known = " ".join(s["who"] + " " + s["look"] for s in look[0]["subjects"]).lower()
+    if not any(not re.search(r"\b" + re.escape(stem), known) for _, stem in words(new_look)):
+        new_look = ""  # "a fox", and it is one
+    user = ref_request(prompt, seconds, "16:9" if width >= height else "9:16", look[0], roles)
+    best, more = _best_of(chat, SYSTEM_REF, user, SCENE, seed, lambda out: ref_parse(prompt, out, look[0]),
+                          lambda got: ref_problems(prompt, got, seconds))
+    if best is None:
+        return prompt, notes + more, False
+    return ref_assemble(prompt, best[0], roles, new_look), notes + more, True

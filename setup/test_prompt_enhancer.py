@@ -116,6 +116,20 @@ class PromptChecks(unittest.TestCase):
         self.assertEqual([json.loads(c.args[0].data)["seed"] for c in post.call_args_list], [7, 1007])
         self.assertIn("Incomplete", reasons[0])
 
+    def test_split_limit(self):
+        def reply(reason):
+            return io.BytesIO(json.dumps({"choices": [{"finish_reason": reason, "message": {"content": response()}}]}).encode())
+        chat = node.EnhancerChat(types.SimpleNamespace(url="http://localhost"), 8192, 0.7, 20, 0.8)
+        with patch.object(node.urllib.request, "urlopen", side_effect=[reply("length"), reply("length"), reply("stop")]) as post:
+            cap, reasons = pe.caption(chat, "a park", 7)
+        self.assertEqual([json.loads(c.args[0].data)["max_tokens"] for c in post.call_args_list], [2048, 2048, 4096])
+        self.assertEqual(len(reasons), 2)
+        video = node.EnhancerChat(types.SimpleNamespace(url="http://localhost"), 2048, 0.7, 20, 0.8)
+        video.last_try = True
+        with patch.object(node.urllib.request, "urlopen", side_effect=[reply("stop")]) as post:
+            video("sys", "idea", None, 1)
+        self.assertEqual(json.loads(post.call_args.args[0].data)["max_tokens"], 2048)
+
     def test_cancel_cleans_up(self):
         with patch.object(node, "LlamaServer") as server, patch.object(node, "LOG", ""):
             srv = server.return_value
