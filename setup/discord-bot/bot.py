@@ -196,13 +196,21 @@ def describe(job):
         pics = f"{n} pictures" if n > 1 else "picture"
         ref = ""
         if family == "anima" and "character" in have:
-            tags = [t for t, on in (("strict", p.get("char_adapter") in ("snapref2", "snapref2s")),
+            layout = p.get("ref_layout")
+            two = layout == "two" and n == 2
+            side = n > 1 and (layout == "stitch" or (layout == "two" and n > 2))
+            adapter = graphs.SNAPREF_TWO_ADAPTER if two else (graphs.SNAPREF_STITCH_ADAPTER if layout == "two" and side
+                                                               else p.get("char_adapter"))
+            tags = [t for t, on in (("side by side", side),
+                                    ("strict", adapter in ("snapref2", "snapref2s") and not side),
+                                    ("loose", adapter == "snapref"),
                                     ("style from prompt", p.get("char_mode") == "char")) if on]
             ref = f" · character from {pics}{' (' + ', '.join(tags) + ')' if tags else ''}"
-            if p.get("ref_layout") == "stitch" and n > 1:
+            if two or side:
                 ref = f" · {n} characters from pictures{' (' + ', '.join(tags) + ')' if tags else ''}"
         elif family == "anima" and "style" in have:
-            ref = f" · style from {pics}{' (stronger)' if p.get('style_fit') == 'strong' else ''}"
+            fit = {"strong": " (stronger)", "light": " (lighter)"}.get(p.get("style_fit"), "")
+            ref = f" · style from {pics}{fit}"
         elif p["model"] in graphs.H3_STYLE_MODELS and "style" in have:
             ref = f" · style transfer ({graphs.h3_style_steps(p)} steps)"
         magic = " + Magic Prompt" if graphs.image_magic(p, pictures=bool(have & {"character", "style"})) else ""
@@ -1359,13 +1367,13 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
 @app_commands.describe(prompt="What to draw. Anima models like danbooru tags; Krea 2 and MOSS like plain sentences.",
                        character="Anima only: a character to draw (looks + outfit). Prompt = just the scene. Fast "
                                  "~10 s",
-                       character_fit="How closely to follow the character picture (default scene)",
+                       character_fit="How to follow the character picture (default SnapRef v3: looks + exact outfit)",
                        style="Anima or H3 (Pika/20-step): copy this picture's art style. Prompt = subject + scene",
-                       style_fit="With style: subtle/normal (default) or stronger (Anima ~1.5x; H3 uses 12 steps)",
+                       style_fit="With style: Anima stronger (default) or lighter (faster). H3: stronger = 12 steps",
                        picture_2="More of the same character (other angle, close-up) or the same style. Needs "
                                  "character/style",
                        picture_3="A third picture of the same character or style",
-                       pictures="With picture_2/3: more of the same character (default) or different characters",
+                       pictures="With picture_2/3: same character (default) or 2 different characters (v3)",
                        model="Empty = the loaded one (no wait). Anima: anime/furry. Krea 2, Qwen 2.1: realistic. "
                              "MOSS: text",
                        shape="Image shape (default square)",
@@ -1475,15 +1483,21 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
                 else:
                     params["char_adapter"] = char_adapter
                     params["char_mode"] = "cs"
-                if pictures == "group" and extras:
-                    params["ref_layout"] = graphs.PICTURE_LAYOUTS["group"][1]
-            elif graphs.STYLE_FITS.get(style_fit, (None, None))[1]:
-                params["style_fit"] = graphs.STYLE_FITS[style_fit][1]
+                if pictures in ("group", "stitch") and extras:
+                    params["ref_layout"] = graphs.PICTURE_LAYOUTS[pictures][1]
+                    # side by side: v2a (the clean one in the 2026-12-16 test) unless a character_fit was picked
+                    if pictures == "stitch" and not character_fit:
+                        params["char_adapter"] = graphs.SNAPREF_STITCH_ADAPTER
+            elif h3_style:  # H3: stronger = 12 steps, the default stays 6
+                if style_fit == "strong":
+                    params["style_fit"] = "strong"
+            else:  # Anima: stronger by default since 2026-12-16 (stored, so Again keeps it); lighter = SnapRef v3
+                params["style_fit"] = graphs.STYLE_FITS[style_fit or "strong"][1]
     elif extras:
         ack += "\n-# `picture_2` / `picture_3` add to a `character` or `style` picture, so they were ignored."
     if style_fit and not style:
         ack += "\n-# `style_fit` only matters with a `style` picture, so it was ignored."
-    if pictures == "group" and not (character and extras):
+    if pictures in ("group", "stitch") and not (character and extras):
         ack += "\n-# `pictures: different characters` needs a `character` picture plus `picture_2`, so it was ignored."
     if character_fit and not character:
         ack += "\n-# `character_fit` only matters with a `character` picture, so it was ignored."
@@ -2259,18 +2273,21 @@ async def show_help(interaction: discord.Interaction):
         "**Character picture** (Anima models): add a picture of a character as `character` and write only the "
         "scene (`1girl, solo, sitting in a cafe, rain outside`). The bot keeps their looks and outfit and follows "
         "your scene; no name or outfit tags needed. fast ~10 s, full ~30 s. Pose words like \"looking up\" are "
-        "weaker. `character_fit`: **scene** (default) lets the outfit and props change to suit the scene "
-        "(sometimes too much), **strict** keeps the outfit exactly, even a raincoat at the beach, and may also "
-        "copy things the character holds in the picture; the two **art style from model/prompt** choices keep the "
-        "character but not the picture's art style, so add style or artist tags to your prompt.\n"
+        "weaker. `character_fit`: **v3** (default, SnapRef v3) keeps the looks and the exact outfit and fits "
+        "them into your scene; **loose** (the older v1a) lets the outfit change to suit the scene (sometimes too "
+        "much); the two **art style from model/prompt** choices keep the character but not the picture's art "
+        "style, so add style or artist tags to your prompt.\n"
         "More pictures: `picture_2` / `picture_3` add other views of the same character (a back view, a close-up of "
-        "a detail), ~2-4 s each. For **two or three different characters** in one image, put one per picture, set "
-        "`pictures` to *different characters*, and say who is where (`2girls, the girl with the red scarf on the "
-        "left, …`).\n\n"
+        "a detail), ~2-4 s each. For **two different characters** in one image, put one per picture (`character` + "
+        "`picture_2`), set `pictures` to *2 different characters*, and write only the scene with a people tag "
+        "(`1girl, 1boy, walking side by side, park, autumn`); ~2-4 s more. Hair and faces stay apart well, outfits "
+        "can sometimes swap. If they blend (it happens more with furry pairs), try *side by side* (the older way, "
+        "also for three characters; say who is where).\n\n"
         "**Style picture** (Anima or H3 · Pika / 20 steps): add a picture as `style` to copy its art style "
-        "(linework, shading, palette) while writing the subject and scene in your prompt. On **Anima** (fast default, "
-        "~10 s) it's subtle — `style_fit: stronger` pushes harder (~1.5x time) and `picture_2`/`picture_3` add more "
-        "examples. Pick **H3 · Pika** (~25 s, 6 steps) or set `quality: full` / `hi-res` / `style_fit: stronger` / "
+        "(linework, shading, palette) while writing the subject and scene in your prompt. On **Anima** it's a nudge: "
+        "`style_fit` **stronger** (default, fast ~15 s) pushes hardest and may borrow bits of the picture's "
+        "character, **lighter** (SnapRef v3, ~10 s) is gentler; `picture_2`/`picture_3` add more examples. "
+        "Pick **H3 · Pika** (~25 s, 6 steps) or set `quality: full` / `hi-res` / `style_fit: stronger` / "
         "**H3 · 20 steps** (~45 s, 12 steps) for full style transfer at about 2 MP (1 picture; the H3 card may be "
         "busy with videos). Can't be combined with `character`.\n\n"
         "**/edit** changes a picture with words: relight it, swap clothes or backgrounds, remove or add "

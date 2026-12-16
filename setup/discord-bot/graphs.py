@@ -180,21 +180,32 @@ ANIMA_REF_ADAPTER = "anima_ref_adapter_v2_r64.safetensors"
 # Since 2026-11-29 SnapRef v2s PRE1 (0ppxnhximxr/snapref-v2s) adds Style mode (mode="style", extracts art style
 # only while leaving the character out) alongside bit-identical v2a weights for cs/char modes. All three files stay
 # installed: v1a ("scene"), v2a ("strict"), and v2s_pre1 ("style", plus optional strict choice in /character_adapter).
+# Since 2026-12-16 SnapRef v3 (0ppxnhximxr/snapref-v3, one file for every mode + a two-character branch; the v3 node
+# runs v1a/v2a/v2s bit-identically) is the default for characters, user's call after outputs/snapref-v3-2026-12-16:
+# same speed as v1a/v2a, holds the outfit like v2a without copying held props, and two different characters in one
+# picture (girl + boy 4/4 right vs the stitch hiding or dressing the boy wrong; wolf + fox only 2/4, where the
+# v2a stitch was cleaner at fast, so the stitch stays an option). v2a leaves the /imagine menu (v3 does strict
+# better), v1a stays as "loose" (outfit adapts to the scene). Style mode in v3 is as subtle as v2s: it becomes
+# style_fit "lighter", and v2s with reference guidance ("stronger") the Anima style default.
 SNAPREF_ADAPTERS = {"snapref": "snapref_v1a.safetensors", "snapref2": "snapref_v2a.safetensors",
-                    "snapref2s": "snapref_v2s_pre1.safetensors"}
+                    "snapref2s": "snapref_v2s_pre1.safetensors", "snapref3": "snapref_v3.safetensors"}
 SNAPREF_STYLE_ADAPTER = "snapref_v2s_pre1.safetensors"
+SNAPREF_TWO_ADAPTER = "snapref3"   # the only one with a two-character branch
+SNAPREF_STITCH_ADAPTER = "snapref2"  # side by side: v2a, the clean one in the 2026-12-16 wolf + fox test
 # owner menu; "snapref2s" (v2s PRE1, bit-identical to v2a in cs/char) stays in SNAPREF_ADAPTERS for old jobs only
-CHARACTER_ADAPTERS = {"snapref": "SnapRef v1a (default, faster)", "snapref2": "SnapRef v2a (strict: keeps the outfit)",
-                      "refadapter": "Anima Ref Adapter v2 (the old one)"}
+CHARACTER_ADAPTERS = {"snapref3": "SnapRef v3 (default)", "snapref": "SnapRef v1a (loose: outfit adapts to the scene)",
+                      "snapref2": "SnapRef v2a (strict, older)", "refadapter": "Anima Ref Adapter v2 (the old one)"}
 # /imagine character_fit choices -> (choice name <= 100 chars, adapter key, snapref mode). Keys are in the job log.
 # The choice names carry the tip (user prefers tips up front).
 CHARACTER_FITS = {
-    "scene": ("scene (default): outfit can change to suit the scene", "snapref", "cs"),
-    "strict": ("strict: keeps the exact outfit (may copy things they hold)", "snapref2", "cs"),
-    "scene_restyle": ("scene, art style from model/prompt instead of the picture", "snapref", "char"),
-    "strict_restyle": ("strict, art style from model/prompt instead of the picture", "snapref2", "char"),
+    "v3": ("v3 (default): keeps looks + exact outfit, fits the scene", "snapref3", "cs"),
+    "v3_restyle": ("v3, art style from model/prompt instead of the picture", "snapref3", "char"),
+    "loose": ("loose (v1a): outfit can change to suit the scene", "snapref", "cs"),
+    "loose_restyle": ("loose (v1a), art style from model/prompt instead of the picture", "snapref", "char"),
 }
-CHARACTER_ADAPTER = "snapref"
+CHARACTER_ADAPTER = "snapref3"
+TWO_NEEDS_V3 = "two characters need SnapRef v3, so v3 was used"
+TWO_MAX = ("SnapRef v3 takes two characters at most, so the 3 pictures were put side by side (v2a) instead")
 CHARACTER_SKIPPED = "the character picture only works with the Anima models, so it was skipped"
 # H3 · Pika and H3 · 20 steps also support /imagine style: (1-frame Ref2VA + Ashmotv Style Transfer latetame2 LoRA,
 # tested 2026-12-04, outputs/h3-style-2026-12-04/index.html; at the bot's ~2 MP (1760x1184) 2026-12-05, warm:
@@ -217,8 +228,11 @@ EXTRA_PICTURES = ("picture_2", "picture_3")
 # /imagine pictures: what picture_2 / picture_3 are -> (choice name, SnapRef multi_layout). Tested 2026-11-29
 # (outputs/snapref-multi-2026-11-29): two different characters fed "separate" bleed into each other (the boy got the
 # girl's uniform and hair clip); "stitch" (side by side in one reference, the node's documented way) keeps both.
+# Since 2026-12-16 "group" = SnapRef v3 two_characters ("two"); the older side-by-side stitch stays as "stitch".
 PICTURE_LAYOUTS = {"same": ("same character (other angles) or same style (default)", "separate"),
-                   "group": ("different characters, side by side (prompt: 2girls etc., say who is left)", "stitch")}
+                   "group": ("2 different characters (v3): prompt = 1girl, 1boy / 2girls etc. + only the scene", "two"),
+                   "stitch": ("different characters side by side (older; sometimes better for furry pairs)",
+                              "stitch")}
 # SnapRef "strength (log)" for style mode: 0 = as trained (set from the 2026-11-29 multi-picture test)
 STYLE_STRENGTH = 0.0
 # /imagine style_fit (user's call 2026-11-29): style mode is subtle; "strong" turns on SnapRef's separate reference
@@ -228,8 +242,12 @@ STYLE_STRENGTH = 0.0
 # ink picture into black-and-white manga hatching with the character in colour (3 and 5 weaker, nothing breaks at 9);
 # full with the bot's er_sde + quality prefix needs more (9 barely shows, 12 clearly inked, 12 also gave the girl a
 # fox nose once). Time: fast 10 -> 15.5 s, full 33 -> 48.5 s, hi-res ~70 s.
-STYLE_FITS = {"subtle": ("subtle (default): a light nudge toward the picture's look", None),
-              "strong": ("stronger: about 1.5x slower, may borrow bits of the picture's character", "strong")}
+# Since 2026-12-16 (user's call after outputs/snapref-v3-2026-12-16): "stronger" is the Anima default (bot.py stores
+# it on every new Anima style job), "lighter" = SnapRef v3 style mode. A job without style_fit (made before) keeps
+# the old subtle v2s, so Again repeats it. H3 style: "stronger" = 12 steps, its default stays 6 (lighter = 6).
+STYLE_FITS = {"strong": ("stronger (Anima default, ~1.5x slower; H3: 12 steps), may borrow bits of its character",
+                         "strong"),
+              "light": ("lighter: SnapRef v3, a light nudge toward the picture's look, faster", "light")}
 STYLE_GUIDANCE = {"fast": 9.0, "hires": 9.0, "full": 12.0}
 CHAR_AND_STYLE_CONFLICT ="SnapRef can't combine a character picture and a style picture in one image yet, so the style picture was skipped"
 VIDEO_SHAPES ={"landscape": (864, 480), "portrait": (480, 864)}
@@ -513,7 +531,21 @@ def image(p, anima_prefix=""):
             key = "character" if p.get("character") else "style"
             adapter = (p.get("char_adapter") or CHARACTER_ADAPTER) if key == "character" else "style"
             extra = [p[k] for k in EXTRA_PICTURES if p.get(k)]
+            layout = p.get("ref_layout") or "separate"
+            two = key == "character" and layout == "two" and bool(extra)
+            if two and len(extra) > 1:  # v3 reads two characters at most: three go side by side
+                notes.append(TWO_MAX)
+                two, layout, adapter = False, "stitch", SNAPREF_STITCH_ADAPTER
+            elif two:
+                if adapter != SNAPREF_TWO_ADAPTER:
+                    notes.append(TWO_NEEDS_V3)
+                adapter, layout = SNAPREF_TWO_ADAPTER, "separate"
+            elif layout == "two":   # one picture: nothing to tell apart
+                layout = "separate"
             guidance = None
+            style_file = SNAPREF_STYLE_ADAPTER
+            if adapter == "style" and p.get("style_fit") == "light":
+                style_file = SNAPREF_ADAPTERS["snapref3"]
             if adapter == "style":
                 guidance = p.get("style_guidance") or (
                     STYLE_GUIDANCE.get(quality, STYLE_GUIDANCE["fast"]) if p.get("style_fit") == "strong" else None)
@@ -524,7 +556,7 @@ def image(p, anima_prefix=""):
                 g["snapref"] = {"class_type": "SnapRef", "inputs": {
                     "model": g["sampler"]["inputs"]["model"], "clip": ["clip", 0], "vae": ["vae", 0],
                     "image": ["refimg", 0],
-                    "adapter": SNAPREF_STYLE_ADAPTER if adapter == "style" else SNAPREF_ADAPTERS[adapter],
+                    "adapter": style_file if adapter == "style" else SNAPREF_ADAPTERS[adapter],
                     "mode": "style" if adapter == "style" else p.get("char_mode") or "cs",
                     "ref_in_uncond": False, "ref_megapixels": 1.0,
                     "strength": float(p["ref_strength"] if p.get("ref_strength") is not None
@@ -534,7 +566,10 @@ def image(p, anima_prefix=""):
                     "correction": "apg", "ref_end": 1.0,
                     # extra pictures: more views of the same character / more pictures in the same style, each
                     # encoded on its own; "stitch" (two different characters) puts them side by side in one
-                    "multi_layout": p.get("ref_layout") or "separate",
+                    "multi_layout": layout,
+                    # two different characters (v3 two-character branch): image + image_2, one each. Only set when on,
+                    # so the graph also runs on a pre-v3 node
+                    **({"two_characters": True} if two else {}),
                     **{f"image_{i}": [f"refimg{i}", 0] for i in range(2, len(extra) + 2)}}}
             else:
                 if extra:

@@ -5,7 +5,7 @@
 #   [REF_PIXELS=n SEED=n TAG=x PROMPT=… MAGIC=1] venv/bin/python test-graphs.py ref FILE...  one 5 s Pika reference clip (pictures, videos, sounds
 #                                               by extension, shrunk with media.py like the bot does)
 #   (imagine and edit also take LORA=a graphs.IMAGE_LORAS key, e.g. LORA=furry)
-#   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref|snapref2|snapref2s|refadapter,
+#   (imagine: CHARACTER=picture.png for an Anima character job, CHAR_ADAPTER=snapref3|snapref|snapref2|snapref2s|refadapter,
 #    CHAR_MODE=cs|char; or STYLE=picture.png [STYLE_FIT=strong] for SnapRef v2s style mode; PICTURE_2= / PICTURE_3= more pictures of
 #    the same character or style)
 #   [QUALITY=fast|full|hires SEED=n NEGATIVE=…] venv/bin/python test-graphs.py imagine MODEL "PROMPT" [shape]   one /imagine
@@ -107,7 +107,7 @@ async def main():
                 with open(os.environ["CHARACTER"], "rb") as f:
                     png, _ = media.image(f.read())
                 p["character"] = await c.upload(png, "test-character.png")
-                p["char_adapter"] = os.environ.get("CHAR_ADAPTER")  # snapref (default), snapref2 (v2a), snapref2s, refadapter
+                p["char_adapter"] = os.environ.get("CHAR_ADAPTER")  # snapref3 (v3, default), snapref (v1a), snapref2 (v2a), snapref2s, refadapter
                 p["char_mode"] = os.environ.get("CHAR_MODE", "cs")  # cs or char
             if os.environ.get("STYLE"):  # a style picture for SnapRef v2s (Anima models)
                 with open(os.environ["STYLE"], "rb") as f:

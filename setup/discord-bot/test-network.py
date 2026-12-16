@@ -549,13 +549,45 @@ async def main():
     j_up.uploads = [("style", "s.png", b""), ("picture_2", "b.png", b"")]
     ok("describe() counts the pictures, before and after upload",
        "character from 3 pictures" in bot.describe(j_multi) and "style from 2 pictures" in bot.describe(j_up))
-    g_two, _ = G.image({"model": "animaika", "prompt": "2girls", "shape": "portrait", "quality": "fast",
-                        "negative": "", "rating": "safe", "seed": 1, "character": "a.png", "picture_2": "b.png",
-                        "ref_layout": G.PICTURE_LAYOUTS["group"][1]})
+    cp = {"model": "animaika", "prompt": "1girl, 1boy", "shape": "portrait", "quality": "fast", "negative": "",
+          "rating": "safe", "seed": 1, "character": "a.png", "picture_2": "b.png"}
+    g_two, n_two = G.image({**cp, "ref_layout": G.PICTURE_LAYOUTS["group"][1], "char_adapter": "snapref3"})
+    g_st, n_st = G.image({**cp, "ref_layout": G.PICTURE_LAYOUTS["stitch"][1], "char_adapter": "snapref2"})
     j_two = make_job(64)
-    j_two.params.update(character="a.png", picture_2="b.png", ref_layout="stitch")
-    ok("pictures: different characters stitches them; describe() says 2 characters",
-       g_two["snapref"]["inputs"]["multi_layout"] == "stitch" and "2 characters from pictures" in bot.describe(j_two))
+    j_two.params.update(character="a.png", picture_2="b.png", ref_layout="two", char_adapter="snapref3")
+    j_st = make_job(66)
+    j_st.params.update(character="a.png", picture_2="b.png", ref_layout="stitch", char_adapter="snapref2")
+    ok("pictures: 2 different characters = SnapRef v3 two_characters (separate); side by side = stitch v2a",
+       n_two is None and g_two["snapref"]["inputs"]["two_characters"] is True
+       and g_two["snapref"]["inputs"]["adapter"] == "snapref_v3.safetensors"
+       and g_two["snapref"]["inputs"]["multi_layout"] == "separate"
+       and g_two["snapref"]["inputs"]["image_2"] == ["refimg2", 0]
+       and n_st is None and g_st["snapref"]["inputs"]["multi_layout"] == "stitch"
+       and g_st["snapref"]["inputs"]["adapter"] == "snapref_v2a.safetensors"
+       and "two_characters" not in g_st["snapref"]["inputs"])
+    ok("describe(): 2 characters (v3) and 2 characters (side by side)",
+       "2 characters from pictures ·" in bot.describe(j_two) and "(side by side" in bot.describe(j_st)
+       and "strict" not in bot.describe(j_st))
+    g_two1, n_two1 = G.image({**cp, "ref_layout": "two", "char_adapter": "snapref"})
+    ok("2 different characters with a v1a character_fit uses v3 with a note",
+       g_two1["snapref"]["inputs"]["adapter"] == "snapref_v3.safetensors" and n_two1 and G.TWO_NEEDS_V3 in n_two1)
+    g_three, n_three = G.image({**cp, "picture_3": "c.png", "ref_layout": "two", "char_adapter": "snapref3"})
+    j_three = make_job(67)
+    j_three.params.update(character="a.png", picture_2="b.png", picture_3="c.png", ref_layout="two",
+                          char_adapter="snapref3")
+    ok("3 different characters fall back to side by side (v2a) with a note",
+       g_three["snapref"]["inputs"]["multi_layout"] == "stitch"
+       and g_three["snapref"]["inputs"]["adapter"] == "snapref_v2a.safetensors"
+       and "two_characters" not in g_three["snapref"]["inputs"] and n_three and G.TWO_MAX in n_three
+       and "3 characters from pictures (side by side" in bot.describe(j_three))
+    g_def, _ = G.image({**cp, "picture_2": None})
+    j_loose = make_job(68)
+    j_loose.params.update(character="a.png", char_adapter="snapref")
+    ok("SnapRef v3 is the default character adapter (no tag); v1a shows as loose",
+       G.CHARACTER_ADAPTER == "snapref3" and bot.char_adapter in G.CHARACTER_ADAPTERS
+       and g_def["snapref"]["inputs"]["adapter"] == "snapref_v3.safetensors"
+       and "two_characters" not in g_def["snapref"]["inputs"]
+       and "character from picture (loose)" in bot.describe(j_loose))
     ok("/imagine choice names fit Discord's 100-char limit",
        all(len(v[0]) <= 100 for d in (G.PICTURE_LAYOUTS, G.STYLE_FITS) for v in d.values()))
     sp = {"model": "animaika", "prompt": "1girl", "shape": "portrait", "negative": "", "rating": "safe", "seed": 1,
@@ -570,9 +602,18 @@ async def main():
        and g_sfull["snapref"]["inputs"]["ref_guidance"] == G.STYLE_GUIDANCE["full"]
        and g_sub["snapref"]["inputs"]["ref_guidance_on"] is False
        and g_chs["snapref"]["inputs"]["ref_guidance_on"] is False)
+    g_light, _ = G.image({**sp, "quality": "fast", "style_fit": "light"})
+    ok("style_fit light = SnapRef v3 style mode without guidance; an old job (no style_fit) keeps v2s",
+       g_light["snapref"]["inputs"]["adapter"] == "snapref_v3.safetensors"
+       and g_light["snapref"]["inputs"]["mode"] == "style" and g_light["snapref"]["inputs"]["ref_guidance_on"] is False
+       and g_sub["snapref"]["inputs"]["adapter"] == G.SNAPREF_STYLE_ADAPTER
+       and g_sf["snapref"]["inputs"]["adapter"] == G.SNAPREF_STYLE_ADAPTER)
     j_sf = make_job(65)
     j_sf.params.update(style="s.png", style_fit="strong")
-    ok("describe() marks a stronger style", "style from picture (stronger)" in bot.describe(j_sf))
+    j_sl = make_job(69)
+    j_sl.params.update(style="s.png", style_fit="light")
+    ok("describe() marks a stronger / lighter style", "style from picture (stronger)" in bot.describe(j_sf)
+       and "style from picture (lighter)" in bot.describe(j_sl))
     ok("/imagine option descriptions fit Discord's 100-char limit",
        all(len(str(o.description)) <= 100 for o in bot.imagine.parameters))
 
@@ -704,6 +745,38 @@ async def main():
 
     def fits(parts):
         return all(0 < len(p.encode("utf-16-le")) <= 4000 for p in parts)
+
+    # /imagine handler (2026-12-16): what SnapRef v3 rollout stores in params for new jobs
+    async def imagine_params(**kw):
+        a = interaction_for()
+        a.response.defer = AsyncMock()
+        pic = MagicMock()
+        with patch.object(bot, "submit", AsyncMock()) as sub, \
+                patch.object(bot, "read_attachment", AsyncMock(return_value=("image", b"x"))), \
+                patch.object(bot.media, "image", MagicMock(return_value=(b"png", (512, 512)))):
+            kw = {k: (pic if v == "PIC" else v) for k, v in kw.items()}
+            await bot.imagine.callback(a, "1girl, 1boy, park", **kw)
+        return sub.call_args.args[2] if sub.call_args else {}
+
+    p_char = await imagine_params(model="animaika", character="PIC")
+    p_two = await imagine_params(model="animaika", character="PIC", picture_2="PIC", pictures="group")
+    p_st = await imagine_params(model="animaika", character="PIC", picture_2="PIC", pictures="stitch")
+    p_stl = await imagine_params(model="animaika", character="PIC", picture_2="PIC", pictures="stitch",
+                                 character_fit="loose")
+    p_sty = await imagine_params(model="animaika", style="PIC")
+    p_styl = await imagine_params(model="animaika", style="PIC", style_fit="light")
+    p_h3 = await imagine_params(model="h3", style="PIC")
+    p_h3s = await imagine_params(model="h3", style="PIC", style_fit="strong")
+    ok("/imagine: character defaults to the owner's adapter in cs mode (SnapRef v3 unless switched)",
+       p_char.get("char_adapter") == bot.char_adapter and p_char.get("char_mode") == "cs")
+    ok("/imagine pictures: 2 different characters -> ref_layout two; side by side -> stitch with v2a "
+       "unless a character_fit was picked",
+       p_two.get("ref_layout") == "two" and p_st.get("ref_layout") == "stitch"
+       and p_st.get("char_adapter") == "snapref2" and p_stl.get("char_adapter") == "snapref")
+    ok("/imagine style: Anima stores stronger by default, lighter when picked; H3 stays 6 steps unless stronger",
+       p_sty.get("style_fit") == "strong" and p_styl.get("style_fit") == "light"
+       and "style_fit" not in p_h3 and p_h3s.get("style_fit") == "strong"
+       and G.h3_style_steps({**p_h3, "quality": "fast"}) == 6)
 
     for tp in (discord.ChannelType.text, discord.ChannelType.private):
         a = interaction_for()
