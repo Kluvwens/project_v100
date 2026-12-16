@@ -19,10 +19,10 @@ with patch.dict(sys.modules, {"comfy": types.SimpleNamespace(model_management=ma
 pe = node.prompt_enhancer
 
 
-def response(description="A man wearing a shirt", title="A painted illustration", text=""):
+def response(description="A man wearing a shirt", title="A painted illustration", text="", text_desc=None):
     elements = [{"type": "obj", "desc": d} for d in (description, "Tree", "Bench", "Grass")]
-    if text:
-        elements.append({"type": "text", "text": text, "desc": "Sign reading " + text})
+    if text or text_desc is not None:
+        elements.append({"type": "text", "text": text, "desc": "Sign reading " + text if text_desc is None else text_desc})
     return json.dumps({"aspect_ratio": "auto", "high_level_description": title,
                        "compositional_deconstruction": {"background": "Park", "elements": elements}})
 
@@ -141,6 +141,28 @@ class PromptChecks(unittest.TestCase):
             self.assertFalse(server.call_args.kwargs["keep_words"])
             self.assertEqual(server.call_args.kwargs["ctx"], 16384)
             srv.stop.assert_called_once()
+
+    def test_unasked_lettering(self):
+        """When the prompt asks for no text, only text on something in the scene stays (2026-12-16)."""
+        overlay = "Bold white sans-serif text positioned at the bottom center of the image."
+        def texts(prompt, text, desc=overlay):
+            cap = json.loads(pe.caption(Mock(return_value=response(text=text, text_desc=desc)), prompt, 1)[0])
+            return [e["text"] for e in cap["compositional_deconstruction"]["elements"] if e["type"] == "text"]
+        self.assertEqual(texts("a man in a snowy forest", "Man\nSnow Forest"), [])
+        self.assertEqual(texts("a man in a park", "WARM DAY", "Text block positioned top-center above the man's head."), [])
+        self.assertEqual(texts("a man in a park", "Nude", "A floating text element near the chest, on her tank top"), [])
+        self.assertEqual(texts("a man in a park", "1:1", "Sign reading 1:1"), [])
+        self.assertEqual(texts("a man in a park", "", "Sign with no visible text"), [])
+        self.assertEqual(texts("a lifeguard man on a beach", "LIFEGUARD ON DUTY", "White text on a blue sign on a post"),
+                         ["LIFEGUARD ON DUTY"])
+        self.assertEqual(texts("a man at the gym", "LIFT ZONE", "Bold letters printed on the front of his tank top"),
+                         ["LIFT ZONE"])
+        self.assertEqual(texts("a busty man in a park", "BUSTY", "A badge printed on his shirt"), [])
+        self.assertEqual(texts("a man in a snowy forest with a sign", "Snow Forest"), ["Snow Forest"])
+        self.assertEqual(texts("the funniest meme about a man", "A man"), ["A man"])
+        self.assertEqual(texts('a man holding a sign "Snow Forest"', "Snow Forest"), ["Snow Forest"])
+        self.assertEqual(texts("My sincerest thanks to Alara for the power, man", "My sincerest thanks to Alara for the power, man"),
+                         ["My sincerest thanks to Alara for the power, man"])
 
     def test_accepted_retry(self):
         chat = Mock(side_effect=[response("A nude man"), response()])

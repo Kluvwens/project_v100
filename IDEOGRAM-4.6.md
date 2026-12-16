@@ -318,6 +318,43 @@ touching the bot; the old node is in `~/ideogram_magic_fast.bak-20261211`. The b
 - **Magic Prompt `llama-server` flags ruled out:** `-ctk q8_0 -ctv q8_0` KV cache slows short-context Magic Prompt (`98.8 → 91.0 t/s`). N-gram speculative decoding (`ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-cache`) gave no net speedup (`12.4–13.1 s` vs `12.34 s` baseline on f16 KV) because Step 2 paraphrases rather than copying long verbatim spans. A small `Qwen3-0.6B` draft model (`--spec-type draft-simple --spec-draft-model`, same 151,936 vocab, ~600 MB VRAM) remains an untested option if Magic Prompt ever needs further acceleration.
 - **Flux2 VAE & Snapback:** Live ComfyUI decodes 1 MP in `~0.6 s` and 2 MP in `~2.5 s` with no OOM/tiling under DynamicVRAM. `Ideogram46Snapback` runs in `57 ms` (1 MP) / `105 ms` (2 MP) on CUDA — neither is a bottleneck.
 
+## Magic Prompt speed and Qwen3.5 enhancer test (2026-12-15/16)
+
+Where an Ideogram T2I caption's ~12 s goes (live Qwen3-VL-8B Q4_K_M, llama-volta, 32 GB card): llama-server start
+~2.0 s, reading the 7,049-token instructions 2.6-3.5 s (per-job server, never cached), writing 500-940 tokens at
+~87 t/s = 6-11 s, then the image model reloads after `unload_all_models` (Ideogram first step 1.1 → 2.3-4.7 s, H3
+~+6 s). Saving the instruction KV with `--slot-save-path` and restoring it in a fresh server: 0.29 s instead of 3.5 s
+(1.17 GB f16 file). ninfer can't run Qwen3-VL-8B even converted (its decoder is head_dim 256 only).
+
+Huihui Qwen3.5 abliterated 9B / 4B (mradermacher Q4_K_M + mmproj f16; deleted 2026-12-16 at the user's request)
+through the node's own enhancer code, same benches and sampling (`setup/qwen35-enhancer-bench.sh`, results in
+`~/qwen35-bench/`). Qwen3.5 needs `--chat-template-kwargs '{"enable_thinking":false}'` (or `--reasoning off`);
+`--reasoning-budget 0` alone leaves thinking on and every reply runs to the token cap.
+
+| Bench | Qwen3-VL-8B (live) | Qwen3.5-9B | Qwen3.5-4B |
+|---|---|---|---|
+| Writing speed | 87 t/s | 85 t/s | 114 t/s |
+| Ideogram T2I, 204 details | 203, 9.6 s, 10 retries | **203, 6.2 s**, 4 retries | 197, 9.2 s, 13 retries |
+| Ideogram edits, 99 checks | **95, 4.6 s** | 91, 5.9 s | 84, 6.5 s |
+| /video, 238 details | **237, 3.6 s** | 232, 4.7 s | 229, 3.9 s |
+| /video_ref, 118 details | **117, 9.5 s** | 116, 11.3 s | 116, 8.1 s |
+| /video_ref other place kept out, 36 | **35, 9.1 s** | 34, 10.9 s | 23, 9.0 s |
+
+- 9B: same ~285-word T2I captions in ~500 tokens instead of ~790, hence faster there; elsewhere slower and drops more
+  (lost the boy's quoted line in all 3 tries). 4B: drops nudity details in T2I and opens /video_ref clips in the
+  picture's own background again (13 of 36). Neither replaces Qwen3-VL-8B.
+- Unasked text elements (T2I prompts with no quotes / text request): Qwen3-VL-8B 17 of 39 bench captions (10 just
+  echo the prompt's words, e.g. "SUNNY FOREST"), 9B 28 of 39, 4B 8 of 39; live log 6 of 18 ("Red Fox / Snow Forest").
+- **Fixed, live 2026-12-16 15:42 UTC** (`prompt_enhancer.unasked_label`, both ComfyUIs restarted; backup
+  `~/backup-lettering-20261216/`): when the prompt quotes nothing and names no text (sign, says, meme, poster, logo…),
+  a text element is dropped, never retried, if it is empty or the aspect ratio, only repeats the prompt's words, or
+  its desc puts it on the picture rather than on something in the scene (floating, overlay, "of the image",
+  a corner, no sign / shirt / clock / poster / plate…). The whole prompt written out as a message stays. Replayed on
+  the stored captions: Qwen3-VL bench 25 dropped / 6 kept (menu, gym signs, weight plate, clock, poster), live 2
+  dropped / 3 kept (LIFEGUARD ON DUTY sign, the thanks plaque, "#Gaming" by the head); prompts that ask for text are
+  untouched. Live check: seed 2 of "a red fox in a snowy forest" still writes "Red Fox / Snow Forest", the node
+  drops it. Unit tests in `setup/test_prompt_enhancer.py`.
+
 ## Open
 
 - Keep `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` (needed to rebuild the merged GGUF). Delete leftover `~/ideogram46/dl/` metadata if not needed; `qwen3vl_8b_fp16` and the bf16 DiT/TE downloads were already removed.

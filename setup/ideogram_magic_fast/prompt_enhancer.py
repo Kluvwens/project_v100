@@ -18,7 +18,8 @@ MEDIUM / CLOTHING / ANTHRO hints go into every text-to-image request too.
 Guards retry on seed + 1000 (3 tries): bad JSON, JSON leaked into a string, a quoted string missing, nudity not
 asked for, an unasked transparent background, a person or anthro with no garment named, an anthro with no species
 traits. Nudity and species traits only cause retries: the last try is used as it is, they never fail the job (user's
-call, 2026-12-12). Other checks can repair missing text, clothing, medium or background. Quoted lettering keeps its exact capitalization. Edits use the official prompt plus the binding-words rule; EDIT_LOOK / EDIT_HINTS /
+call, 2026-12-12). Other checks can repair missing text, clothing, medium or background. When the prompt asks for no
+text, text elements that are not on anything in the scene (overlay labels) are dropped (unasked_label, 2026-12-16). Quoted lettering keeps its exact capitalization. Edits use the official prompt plus the binding-words rule; EDIT_LOOK / EDIT_HINTS /
 EDIT_GUARDS stay off (they did not help Qwen3-VL: 94/99 vs 95/99, more JSON breaks).
 Output is post-processed like ComfyUI's Ideogram46MagicPrompt (aspect_ratio / target_canvas and bbox dropped).
 """
@@ -174,6 +175,49 @@ SPECIES_SAID = (r"\b(fur|furred|furry|feather\w*|plumage|scales?|scaly|ears?|muz
                 r"horns?|mane)\b")
 # JSON written inside a string value (a key, then a colon, then a value opener): the caption parses but is garbage
 LEAK = re.compile(r'[`"“”]\s*:\s*[\[{`"“”]|[`“”](?:type|desc|elements|text)[`“”]')
+# Lettering nobody asked for (2026-12-16): the official prompt's "populate the scene" let the model put labels on the
+# picture, often the prompt's own words ("Red Fox / Snow Forest" for "a red fox in a snowy forest", "WARM DAY" at the
+# bottom of the image; 17 of 39 bench captions, 6 of 18 live). When the prompt quotes nothing and names no text, a text
+# element stays only if it sits on something in the scene (a sign, a shirt, a clock, a poster: "LIFEGUARD ON DUTY" on
+# a sign by the tower) and has words of its own; overlays, echoes of the prompt, empty ones and the aspect ratio are
+# dropped, never retried. The whole prompt written out as a message stays.
+TEXT_ASKED = (r"\b(text|sign|signs|signage|signboard|say|says|saying|read|reads|reading|written|writing|word|words|"
+              r"letter\w*|title\w*|logo\w*|label\w*|caption\w*|banner\w*|poster\w*|memes?|headline\w*|slogan\w*|"
+              r"quote\w*|typograph\w*|fonts?|inscri\w*|spell\w*|cards?|cover|magazine|newspaper|menu|graffiti|"
+              r"neon|t-?shirt print|plaque|billboard|watermark)\b")
+# where the text sits, read from the element's desc
+OVERLAY_SAID = (r"\b(overlay\w*|floating|floats|hover\w*|text label|label floating|negative space|title card|"
+                r"(?:of|across|on) the (?:image|composition|canvas|picture|artwork)|"
+                r"(?:top|bottom|upper|lower)[- ](?:left|right|center|centre)? ?corner)\b")
+CARRIER_SAID = (r"\b(signs?|signboard|signpost|board|chalkboard|whiteboard|plaque|plates?|poster|clock|watch|screen|"
+                r"display|monitor|phone|tablet|laptop|tv|television|scoreboard|billboard|banner|flag|patch|badge|tag|"
+                r"sticker|tattoo|shirt|t-shirt|(?:tank|crop|bikini) top|hoodie|sweater|jersey|jacket|cap|hat|bikini|"
+                r"shorts|uniform|apron|mug|cup|bottle|can|jar|box|package|crate|sack|bag|book|page|paper|newspaper|"
+                r"magazine|menu|card|note|ticket|envelope|scroll|map|label on|door|window|storefront|awning|"
+                r"facade|fa[cç]ade|building|wall|counter|pedestal|machine|vehicle|truck|car|bus|boat|hull|neon|"
+                r"graffiti|mural|stone|rock|tree|sand|cake|(?:written|painted|printed|carved|scrawled|stamped) "
+                r"(?:on|onto|into|across|in the)|etched|engraved|embroidered|stitched|sewn|spray-painted)\b")
+ECHO_STOP = {"a", "an", "the", "in", "on", "at", "of", "and", "with", "to", "for", "by", "is", "are", "its", "it", "s",
+             "her", "his", "she", "he", "they", "their"}
+
+
+def _tokens(s):
+    return re.findall(r"[a-z0-9]+", s.lower())
+
+
+def unasked_label(text, desc, prompt):
+    """An unasked text element that is not on anything in the scene: an overlay label, an empty one, the aspect ratio."""
+    if not text.strip() or re.fullmatch(r"\s*\d+\s*[:x]\s*\d+\s*", text):
+        return True
+    words, said = _tokens(text), _tokens(prompt)
+    if len(words) >= 0.9 * len(said):  # the prompt written out as a message ("My sincerest thanks to …")
+        return False
+    # only the prompt's own words ("BUSTY" on her chest, "DISCORD SERVER" over the head); 4 letters match snow/snowy
+    if all(w in ECHO_STOP or any(w == p or (len(w) >= 4 and w[:4] == p[:4]) for p in said) for w in words):
+        return True
+    return bool(re.search(OVERLAY_SAID, desc, re.I)) or not re.search(CARRIER_SAID, desc, re.I)
+
+
 TRIES = 3
 
 
@@ -241,6 +285,9 @@ def _t2i_once(chat, prompt, width, height, seed, last):
     comp["elements"] = [{k: e[k] for k in [*ideo.ELEMENT_KEYS, *e] if k in e and k != "bbox"}
                         for e in comp.get("elements", [])]
     requested = list(dict.fromkeys(quoted(prompt)))  # the same text quoted twice is one request
+    if not requested and not re.search(TEXT_ASKED, prompt, re.I):
+        comp["elements"] = [e for e in comp["elements"]
+                            if not (e["type"] == "text" and unasked_label(e.get("text", ""), e.get("desc", ""), prompt))]
     for e in comp["elements"]:
         if e["type"] == "text":
             actual = e.get("text", "")
