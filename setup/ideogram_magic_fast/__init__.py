@@ -11,8 +11,14 @@ backend "qwen-magic": the official Magic Prompt LoRA merged into Qwen3-VL-8B, as
 ComfyUI's own Ideogram46MagicPrompt decodes Qwen3-VL-8B + the Magic Prompt LoRA at ~5.7 tokens/s on a V100 (fp8
 weights are dequantized for every token), ~4 min per text-to-image job. This node runs the same model with the LoRA
 merged in (setup/ideogram-magic-merge.py, Q4_K_M GGUF, ~97 tokens/s) on a llama-server it starts for the job, on the
-card this ComfyUI uses (CUDA_VISIBLE_DEVICES is inherited), and stops afterwards so nothing stays in VRAM. ComfyUI's
-models are unloaded first. Edits load the vision projector too (the LoRA also trained the vision tower).
+card this ComfyUI uses (CUDA_VISIBLE_DEVICES is inherited), and stops afterwards so nothing stays in VRAM. Edits load
+the vision projector too (the LoRA also trained the vision tower).
+
+Speed (2026-12-16, IDEOGRAM-4.6.md "Magic Prompt speed"): ComfyUI frees only what the server needs (make_room, sized
+from measurements) instead of unloading every model, so the image or video model mostly stays loaded (it used to
+reload, +2-6 s). The qwen3vl server reuses each system prompt's processed tokens across jobs: the first job primes it
+and saves the slot to SLOT_DIR (~1 GB for the 7k-token T2I prompt), later jobs restore it in ~0.3 s instead of
+reading it again (~3.5 s). Both fall back to the old way if anything goes wrong.
 
 Everything else (system prompts, user turns, JSON clean-up, key order) is the original node's code: it gets a
 stand-in `clip` whose generate() goes to llama-server, so upstream fixes to the node carry over.
@@ -22,10 +28,11 @@ dropping details the user wrote (mostly bodies). Every run appends the prompt, t
 then the caption) and the final caption to IDEOGRAM_MAGIC_LOG (JSON lines; the bot's seed matches jobs.jsonl).
 
 Paths: IDEOGRAM_MAGIC_GGUF, IDEOGRAM_MAGIC_MMPROJ, IDEOGRAM_MAGIC_KEEPWORDS, IDEOGRAM_ENHANCER_GGUF,
-IDEOGRAM_ENHANCER_MMPROJ, IDEOGRAM_MAGIC_SERVER, IDEOGRAM_MAGIC_LOG override the defaults below; IDEOGRAM_MAGIC_BACKEND
-overrides the backend for every run (qwen3vl / qwen-magic).
+IDEOGRAM_ENHANCER_MMPROJ, IDEOGRAM_MAGIC_SERVER, IDEOGRAM_MAGIC_LOG, IDEOGRAM_MAGIC_SLOTS override the defaults below;
+IDEOGRAM_MAGIC_BACKEND overrides the backend for every run (qwen3vl / qwen-magic).
 """
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -40,6 +47,7 @@ import urllib.request
 from io import BytesIO
 
 import numpy as np
+import torch
 from PIL import Image
 from typing_extensions import override
 
@@ -60,7 +68,40 @@ ENHANCER_MMPROJ = os.environ.get("IDEOGRAM_ENHANCER_MMPROJ",
 BACKENDS = ["qwen3vl", "qwen-magic"]
 SERVER = os.environ.get("IDEOGRAM_MAGIC_SERVER", os.path.expanduser("~/llm/llama-volta/build/bin/llama-server"))
 LOG = os.environ.get("IDEOGRAM_MAGIC_LOG", os.path.expanduser("~/discord-bot/magic-captions.jsonl"))
+SLOT_DIR = os.environ.get("IDEOGRAM_MAGIC_SLOTS", os.path.expanduser("~/.cache/magic-prompt-slots"))
+SLOT_KEEP = 12  # saved system prompts kept (newest used first); a changed prompt gets a new file
 log = logging.getLogger("ideogram_magic_fast")
+
+
+def server_mib(vision, ctx):
+    """llama-server's VRAM for a Qwen3-VL-8B Q4_K_M, measured 2026-12-16 on the V100 (CUDA context included): 4.9 GB
+    of weights and buffers + 0.142 MiB of KV per context token; the vision projector ~1.1 GB plus ~0.45 GB while it
+    encodes. 512 MiB on top as margin."""
+    return 4930 + 0.142 * ctx + (1600 if vision else 0) + 512
+
+
+def make_room(mib):
+    """Free just enough of ComfyUI's models for the server (the rest stays loaded for the job's own sampling); if the
+    card still has too little free, unload everything as before."""
+    mm = comfy.model_management
+    need = int(mib * 1024 ** 2)
+    try:
+        dev = mm.get_torch_device()
+        # ComfyUI stops once its own count says enough is free, which came out a few MB short of what the driver
+        # reports (2026-12-16: 7.6 GB free, 7.6 needed): ask for 1 GB more than the server needs
+        mm.free_memory(need + 1024 ** 3, dev)
+        mm.soft_empty_cache()
+        free = torch.cuda.mem_get_info(dev)[0] if getattr(dev, "type", None) == "cuda" else need
+    except Exception as e:  # e.g. a ComfyUI update changed free_memory: the old way
+        log.warning("Magic Prompt: partial free failed (%s)", e)
+        free = 0
+    if free < need:
+        mm.unload_all_models()
+        mm.soft_empty_cache()
+        log.info("Magic Prompt: unloaded all models (%.1f GB free after a partial free, %.1f GB needed)",
+                 free / 1024 ** 3, need / 1024 ** 3)
+    else:
+        log.info("Magic Prompt: %.1f GB free for llama-server (%.1f GB needed)", free / 1024 ** 3, need / 1024 ** 3)
 
 
 def _free_port():
@@ -69,7 +110,8 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _post(url, body, timeout=600):
+def _post(url, body, timeout=600, check=True):
+    """check: a reply cut at the token limit raises ValueError (off for slot calls and the 1-token prime)."""
     result = Future()
 
     def fetch():
@@ -94,6 +136,8 @@ def _post(url, body, timeout=600):
         wait([result], timeout=0.25)
     comfy.model_management.throw_exception_if_processing_interrupted()
     r = result.result()
+    if not check:
+        return r
     reason = r["choices"][0].get("finish_reason") if "choices" in r else r.get("stop_type")
     log.info("Caption finish reason %s", reason)
     if reason in ("length", "limit") or r.get("stopped_limit") or r.get("truncated"):
@@ -114,11 +158,18 @@ class LlamaServer:
                 raise FileNotFoundError("Ideogram Magic Prompt (fast): missing %s" % path)
         self.port = _free_port()
         self.url = "http://127.0.0.1:%d" % self.port
+        st = os.stat(model)
+        self.model_id = "%s|%d|%d" % (model, st.st_size, int(st.st_mtime))  # saved slots are only valid for this file
         self.log = tempfile.NamedTemporaryFile("w+", prefix="ideogram-magic-", suffix=".log", delete=False)
         cmd = [SERVER, "-m", model, "-ngl", "99", "-c", str(ctx), "-np", "1", "-fa", "on", "--no-warmup",
                "--host", "127.0.0.1", "--port", str(self.port), "--no-webui"]
         if enhancer:  # chat template + JSON schema; budget 0 keeps any thinking off (Gemma ignored enable_thinking)
             cmd += ["--jinja", "--reasoning-budget", "0"]
+            try:
+                os.makedirs(SLOT_DIR, exist_ok=True)
+                cmd += ["--slot-save-path", SLOT_DIR]  # EnhancerChat saves / restores system prompts there
+            except OSError as e:
+                log.warning("Magic Prompt: no slot folder %s: %s", SLOT_DIR, e)
         if vision:
             cmd += ["--mmproj", mmproj]
         if keep_words and not enhancer:
@@ -159,6 +210,26 @@ class LlamaServer:
                 self.proc.wait()
         self.log.close()
         os.unlink(self.log.name)
+
+
+def start_server(mib, **kwargs):
+    """make_room(mib), then a LlamaServer(**kwargs) that is up -> (server, seconds to come up). If it doesn't come up
+    (e.g. out of memory after the partial free), every ComfyUI model is unloaded and it is started once more."""
+    make_room(mib)
+    for attempt in range(2):
+        server = LlamaServer(**kwargs)
+        try:
+            return server, server.wait()
+        except RuntimeError as e:
+            server.stop()
+            if attempt:
+                raise
+            log.warning("Magic Prompt: llama-server failed after a partial free, unloading all models: %s", str(e)[-300:])
+            comfy.model_management.unload_all_models()
+            comfy.model_management.soft_empty_cache()
+        except BaseException:
+            server.stop()
+            raise
 
 
 def _data_url(image):
@@ -218,8 +289,42 @@ class EnhancerChat:
         self.server, self.outputs, self.last_try = server, [], False
         self.max_tokens = min(max_length, 4096)
         self.sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": 0.0, "repeat_penalty": 1.0}
+        self.slot = None  # key of the system prompt the server's slot holds
+
+    def _system_ready(self, system):
+        """Put the system prompt's processed tokens in the slot: restore them from SLOT_DIR, or (first time) read it
+        with a 1-token request and save the slot. Each request then only reads its own user turn. Never fails."""
+        model_id = getattr(self.server, "model_id", None)
+        if not isinstance(model_id, str):  # not a LlamaServer of ours (tests, benches)
+            return
+        key = hashlib.sha1((model_id + "\0" + system).encode()).hexdigest()[:24]
+        if key == self.slot:
+            return
+        name = key + ".bin"
+        path, url, t0 = os.path.join(SLOT_DIR, name), self.server.url, time.time()
+        try:
+            if os.path.exists(path):
+                r = _post(url + "/slots/0?action=restore", {"filename": name}, timeout=120, check=False)
+                os.utime(path)
+                log.info("Magic Prompt: system prompt restored (%s tokens) in %.2f s", r.get("n_restored"), time.time() - t0)
+            else:
+                _post(url + "/v1/chat/completions", {
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": "."}],
+                    "max_tokens": 1, "temperature": 0.0}, check=False)
+                tmp = "%s.tmp%d" % (key, self.server.port)  # both cards may save the same prompt at once
+                r = _post(url + "/slots/0?action=save", {"filename": tmp}, timeout=120, check=False)
+                os.replace(os.path.join(SLOT_DIR, tmp), path)
+                saved = sorted((os.path.join(SLOT_DIR, f) for f in os.listdir(SLOT_DIR) if f.endswith(".bin")),
+                               key=os.path.getmtime, reverse=True)
+                for old in saved[SLOT_KEEP:]:
+                    os.unlink(old)
+                log.info("Magic Prompt: system prompt read and saved (%s tokens) in %.2f s", r.get("n_saved"), time.time() - t0)
+            self.slot = key
+        except (OSError, ValueError, RuntimeError, KeyError) as e:  # the request below just reads it the slow way
+            log.warning("Magic Prompt: system prompt cache skipped: %s", e)
 
     def __call__(self, system, content, schema, seed):
+        self._system_ready(system)
         t0 = time.time()
         limit = self.max_tokens if self.last_try else min(self.max_tokens, self.SHORT_LIMIT)
         body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
@@ -274,17 +379,17 @@ class Ideogram46MagicPromptFast(io.ComfyNode):
             raise ValueError("Ideogram Magic Prompt: unknown backend %r" % backend)
         refs = [b[i:i + 1] for b in (images or {}).values() if b is not None for i in range(b.shape[0])]
         n_images = len(refs)
-        comfy.model_management.unload_all_models()
-        comfy.model_management.soft_empty_cache()
         # Reserve room for the instructions and user input in addition to the output.
         max_length = min(max_length, 4096 if backend == "qwen3vl" else 8192)
         ctx = (12288 if backend == "qwen3vl" else 8192) + max_length + 1100 * n_images
         keep_words = keep_words and backend == "qwen-magic"
-        server = LlamaServer(vision=n_images > 0, ctx=ctx, keep_words=keep_words, backend=backend)
-        out, why, t0 = None, [], time.time()
+        t0 = time.time()
+        server, up = start_server(server_mib(n_images > 0, ctx) + (300 if keep_words else 0),
+                                  vision=n_images > 0, ctx=ctx, keep_words=keep_words, backend=backend)
+        out, why = None, []
         clip = (EnhancerChat(server, max_length, temperature, top_k, top_p) if backend == "qwen3vl" else LlamaClip(server))
         try:
-            log.info("Ideogram Magic Prompt (%s): llama-server up in %.1f s", backend, server.wait())
+            log.info("Ideogram Magic Prompt (%s): llama-server up in %.1f s", backend, up)
             if backend == "qwen3vl":
                 cap, why = prompt_enhancer.caption(clip, prompt, seed, width=width, height=height, images=refs)
                 if why:
@@ -332,12 +437,11 @@ class H3MagicPrompt(io.ComfyNode):
                 **pictures) -> io.NodeOutput:
         refs = [ideo.magic_prompt_reference(pictures[k][:1]) for k in sorted(pictures) if pictures[k] is not None]
         n_images = len(refs) or sum(f is not None for f in (first_frame, last_frame))
-        comfy.model_management.unload_all_models()
-        comfy.model_management.soft_empty_cache()
+        ctx = 8192 + 1100 * n_images
         text, why, outputs, server, t0 = None, [], [], None, time.time()
         try:
-            server = LlamaServer(vision=n_images > 0, ctx=8192 + 1100 * n_images, backend="qwen3vl")
-            log.info("H3 Magic Prompt: llama-server up in %.1f s", server.wait())
+            server, up = start_server(server_mib(n_images > 0, ctx), vision=n_images > 0, ctx=ctx, backend="qwen3vl")
+            log.info("H3 Magic Prompt: llama-server up in %.1f s", up)
             chat = EnhancerChat(server, 2048, 0.7, 20, 0.8)
             outputs = chat.outputs
             if refs:
@@ -360,6 +464,45 @@ class H3MagicPrompt(io.ComfyNode):
         return io.NodeOutput(text)
 
 
+class ShortMagicPrompt(io.ComfyNode):
+    """prompt_enhancer.short on the per-job server: ~1 s of writing once it is up (~3 s a job in all)."""
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ShortMagicPrompt",
+            display_name="Short Magic Prompt (llama.cpp)",
+            category="text",
+            description="Quick prompt rewrite for the fast image models (Qwen3-VL-8B on a per-job llama-server): "
+                        "natural = one paragraph (Qwen 2.1, Krea, MOSS), tags = Danbooru tags (Anima). If it fails, "
+                        "the prompt goes through unchanged.",
+            inputs=[
+                io.String.Input("prompt", multiline=True, default=""),
+                io.Combo.Input("style", options=list(prompt_enhancer.SHORT_SYS), default="natural"),
+                io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
+            ],
+            outputs=[io.String.Output(display_name="prompt")],
+        )
+
+    @classmethod
+    def execute(cls, prompt, style, seed) -> io.NodeOutput:
+        ctx, text, why, outputs, server, t0 = 4096, None, [], [], None, time.time()
+        try:
+            server, up = start_server(server_mib(False, ctx), vision=False, ctx=ctx, backend="qwen3vl")
+            chat = EnhancerChat(server, 600, 0.7, 20, 0.8)
+            outputs = chat.outputs
+            text, why = prompt_enhancer.short(chat, prompt, seed, style)
+            log.info("Short Magic Prompt (%s): server up in %.1f s, done in %.1f s%s", style, up, time.time() - t0,
+                     "; tries with problems: %s" % why if why else "")
+        except Exception as e:  # a cancelled job raises a BaseException and passes through
+            log.exception("Short Magic Prompt failed, prompt unchanged")
+            why, text = why + ["failed: %s" % str(e)[:200]], prompt
+        finally:
+            if server:
+                server.stop()
+            _log_caption(prompt, seed, 0, False, "short-" + style, outputs, why, text, time.time() - t0)
+        return io.NodeOutput(text)
+
+
 def _log_caption(prompt, seed, n_images, keep_words, backend, raw, retries, caption, seconds):
     if not LOG:
         return
@@ -376,7 +519,7 @@ def _log_caption(prompt, seed, n_images, keep_words, backend, raw, retries, capt
 class IdeogramMagicFastExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [Ideogram46MagicPromptFast, H3MagicPrompt]
+        return [Ideogram46MagicPromptFast, H3MagicPrompt, ShortMagicPrompt]
 
 
 async def comfy_entrypoint() -> IdeogramMagicFastExtension:

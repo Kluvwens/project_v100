@@ -205,7 +205,8 @@ def describe(job):
             ref = f" · style from {pics}{' (stronger)' if p.get('style_fit') == 'strong' else ''}"
         elif p["model"] in graphs.H3_STYLE_MODELS and "style" in have:
             ref = f" · style transfer ({graphs.h3_style_steps(p)} steps)"
-        return f"{label}{lora} · {graphs.quality_text(p)} · {p['shape']}{rating}{ref} · seed {p['seed']}"
+        magic = " + Magic Prompt" if graphs.image_magic(p, pictures=bool(have & {"character", "style"})) else ""
+        return f"{label}{lora}{magic} · {graphs.quality_text(p)} · {p['shape']}{rating}{ref} · seed {p['seed']}"
     if job.kind == "song":
         has_cover = bool(p.get("cover")) or any(k == "cover" for k, _, _ in job.uploads)
         plan = p.get("plan") or ("melody" if has_cover else "full")
@@ -1348,6 +1349,7 @@ class Bot(discord.Client):
 
 
 bot = Bot()
+IMAGE_MAGIC_HELP = "Qwen 2.1 / Anima: fleshes out short prompts first, ~3-4 s (default: on; False = as written)"
 SHAPE_CHOICES = [app_commands.Choice(name=f"{k} ({w}x{h})", value=k) for k, (w, h) in graphs.SHAPES.items()]
 IMAGE_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.IMAGINE_LORAS.items()]
 EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.EDIT_LORAS.items()]
@@ -1371,6 +1373,7 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
                        negative="Things to avoid. Only used at full quality by Anima models and NoctQ.",
                        rating="Anima models only: how spicy (default safe; safe still often comes out NSFW)",
                        lora="Extra LoRA. Furry: Qwen 2.1. rdbt: MOSS SFT/PornMaster. Realism: Ideogram 4.6. Else skipped",
+                       magic_prompt=IMAGE_MAGIC_HELP,
                        seed="Reuse a seed to get the same image again")
 # quality is autocomplete (not choices) so the owner's list can carry H3 · Image's 8 / 16 MP
 @app_commands.choices(shape=SHAPE_CHOICES,
@@ -1385,7 +1388,7 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
                   style: discord.Attachment | None = None, style_fit: str | None = None,
                   picture_2: discord.Attachment | None = None,
                   picture_3: discord.Attachment | None = None, pictures: str | None = None,
-                  lora: str | None = None,
+                  lora: str | None = None, magic_prompt: bool | None = None,
                   seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
     if character and style:
         return await answer(interaction, "A `character` picture and a `style` picture can't go in the same image "
@@ -1425,7 +1428,7 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
         ack = (f"\nModel: **{models[model][0]}**{which}{hint}.\n-# Optional: `model`, `shape` "
                "(portrait, landscape, tall, wide), `quality` (full, hi-res), `negative`, `rating`, `character` "
                "(+ `character_fit`) or `style` (+ `picture_2`, `picture_3`), "
-               "`lora`, `seed`. The menus under the result switch model or shape too.")
+               "`lora`, `magic_prompt`, `seed`. The menus under the result switch model or shape too.")
     elif model not in models:
         # the list is autocomplete, so Discord lets people type anything: accept a model's name as well as its key
         model = next((k for k, (label, _, _) in models.items() if model.strip().lower() == label.lower()),
@@ -1435,6 +1438,11 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
     rating = rating or DEFAULTS.get("anima_rating", "safe")
     params = {"prompt": prompt, "model": model, "shape": shape, "quality": quality, "negative": negative,
               "rating": rating, "seed": seed, "lora": lora}
+    if magic_prompt is not False:  # on unless turned off (2026-12-16, the user's call); Qwen 2.1 + Anima only
+        params["magic_prompt"] = True
+    if magic_prompt:  # picked by hand: say so when it can't apply
+        why = graphs.image_magic_skip(params, pictures=bool(character or style))
+        ack += f"\n-# `magic_prompt` was skipped: {why}." if why else ""
     uploads = []
     main = "character" if character else "style"
     extras = [a for a in (picture_2, picture_3) if a]

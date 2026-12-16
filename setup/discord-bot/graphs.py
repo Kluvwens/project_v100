@@ -318,6 +318,39 @@ def _api(g):
     return {k: {"class_type": n["class_type"], "inputs": n["inputs"]} for k, n in g.items()}
 
 
+# magic_prompt on /imagine (2026-12-16, on by default; IDEOGRAM-4.6.md "Short mode"): a quick rewrite of short prompts
+# on the shared Qwen3-VL-8B (ShortMagicPrompt node, ~3-4 s a job), per family the style that model reads
+IMAGE_MAGIC = {"qwen21": "natural", "anima": "tags"}
+MAGIC_LONG_WORDS = 60  # a prompt this long is already detailed: left as written
+MAGIC_LONG_TAGS = 15
+
+
+def image_magic_skip(p, pictures=False):
+    """Why magic_prompt doesn't apply to these /imagine params, or None. pictures: a character / style picture is
+    still waiting to be uploaded (describe() before the run)."""
+    family = ALL_MODELS[p["model"]][1]
+    if family == "ideogram":
+        return "Ideogram 4.6 has its own Magic Prompt model in the `model` list"
+    if family not in IMAGE_MAGIC:
+        return "it only works with Qwen 2.1 and Anima models so far"
+    if p.get("refs"):
+        return "edits keep the instruction as written"
+    if pictures or p.get("character") or p.get("style"):
+        return "with a character or style picture the prompt is just the scene"
+    if family == "qwen21" and mw.QI21_RGBA_ASK.search(p["prompt"]):
+        return "transparent backgrounds need the exact wording"
+    if len(p["prompt"].split()) >= MAGIC_LONG_WORDS or p["prompt"].count(",") + 1 >= MAGIC_LONG_TAGS:
+        return "the prompt is already detailed"
+    return None
+
+
+def image_magic(p, pictures=False):
+    """The ShortMagicPrompt style for these params, or None (off, or skipped)."""
+    if p.get("magic_prompt") is False or not p.get("magic_prompt") or image_magic_skip(p, pictures):
+        return None
+    return IMAGE_MAGIC[ALL_MODELS[p["model"]][1]]
+
+
 def image(p, anima_prefix=""):
     """p: model, prompt, negative, shape, quality, rating, seed, and for edits refs ([{file, size}], the ComfyUI input
     names and (w, h) of 1-3 pictures), for Anima optionally character (ComfyUI input name of a character picture)
@@ -440,6 +473,9 @@ def image(p, anima_prefix=""):
         prompt, fast, route_notes = mw.qwen21_route(prompt, edit=bool(refs))
         notes += route_notes  # keep the LoRA / character skip notes from above
         own_turbo = unet in mw.QI21_OWN_TURBO  # Omni: always its ChatR turbo 8-step (mw.qwen21), no upsampler
+        if image_magic(p):  # the rewrite does the upsampler LoRA's job for short prompts
+            fast = mw.QI21_DEFAULT_FAST
+            notes = [n for n in notes if not n.startswith("short prompt")]
         if quality == "full" or own_turbo:
             notes = [n for n in notes if not n.startswith("short prompt")]
         if quality == "full" and own_turbo:
@@ -533,6 +569,17 @@ def image(p, anima_prefix=""):
         g["latent"]["inputs"].update(width=w, height=h)
         if family == "qwen21" and unet in mw.QI21_OWN_TURBO:
             g["sigmas"]["inputs"]["sigmas"] = mw.qi21_chatr_sigmas(w, h)
+    magic = image_magic(p)
+    if magic:  # setup/ideogram_magic_fast ShortMagicPrompt rewrites the user's words; the bot's own additions stay
+        g["magic"] = {"class_type": "ShortMagicPrompt", "inputs": {"prompt": p["prompt"], "style": magic,
+                                                                   "seed": p["seed"]}}
+        if family == "qwen21":
+            g["cond"]["inputs"]["prompt"] = ["magic", 0]
+        else:  # Anima: rating and quality tags in front, as for a prompt as written
+            prefix = prompt[:len(prompt) - len(p["prompt"])] if prompt.endswith(p["prompt"]) else ""
+            g["magic_text"] = {"class_type": "StringConcatenate", "inputs": {
+                "string_a": prefix, "string_b": ["magic", 0], "delimiter": ""}}
+            g["pos"]["inputs"]["text"] = ["magic_text", 0]
     if "sampler" in g and g["sampler"].get("inputs", {}).get("cfg") == 1.0 \
             and g.get("neg", {}).get("class_type") == "CLIPTextEncode":
         # CFG 1 ignores negative: skip running the text encoder (e.g. 9B MOSS / 4B Krea) a second time after switches

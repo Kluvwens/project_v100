@@ -355,6 +355,47 @@ through the node's own enhancer code, same benches and sampling (`setup/qwen35-e
   untouched. Live check: seed 2 of "a red fox in a snowy forest" still writes "Red Fox / Snow Forest", the node
   drops it. Unit tests in `setup/test_prompt_enhancer.py`.
 
+### Speed-ups live 2026-12-16 (`setup/ideogram_magic_fast/__init__.py`, backup `~/backup-magicspeed-20261216/`)
+
+- **Free only what llama-server needs** (`make_room`, `server_mib`: 4.93 GB + 0.142 MiB per context token, +1.6 GB
+  with vision, +0.5 GB margin, measured per mode: T2I 7.25 GB, edit 9.0-9.3, /video 6.1-8.0, /video_ref 5 pictures
+  8.4). ComfyUI is asked for 1 GB more than that (its own count stopped a few MB short); if the card still has too
+  little free, or llama-server dies on start, everything is unloaded and it starts again (old behaviour).
+- **System prompt saved across jobs:** the first job reads it with a 1-token request and saves the slot to
+  `~/.cache/magic-prompt-slots/` (T2I prompt 6,955 tokens = 1.0 GB, /video 969 tokens; 12 newest kept, key = model
+  file + prompt text); later jobs restore it in 0.25 s (T2I) / 0.07 s (/video) instead of reading it (~3.5 s / 0.45 s).
+- Measured on the live ComfyUIs, same prompts and seeds (bot graphs through test-graphs.py):
+
+| Job | Before | After |
+|---|---|---|
+| Ideogram 4.6 + Magic Prompt, 1 MP, warm | 31.3-36.1 s | 26.2-27.5 s (caption part ~10 → ~6.5 s; the DiT stays loaded) |
+| /video 5 s + magic_prompt, warm | 134.7 s | 123.5 s (no reload of H3 or its encoder; first step 29 → 22 s) |
+
+### Short mode for the fast image models (2026-12-16; in the bot since 17:08 UTC as /imagine `magic_prompt`, on by default)
+
+`prompt_enhancer.short` + node `ShortMagicPrompt`: "natural" = one paragraph of 50-90 words (Qwen 2.1, Krea, MOSS),
+"tags" = 15-30 Danbooru tags (Anima; the bot keeps adding rating + quality tags). Same binding-words, clothing,
+anthro and lettering rules as the T2I enhancer, JSON with a length cap. Code then sets the tag list's count tag from the
+prompt (the model started nearly every list with 1girl, the old man too), drops furry tags on humans, and takes out a
+medium (~1 in 3 replies said "realistic 3D render" / "anime style") or writing (an invented headline) the prompt didn't
+ask for. Retries: bad JSON, missing quoted text, unasked nudity; after 3 the prompt goes through unchanged.
+
+Bench (`setup/short-enhancer-bench.py`, the 14 T2I prompts x 3 seeds above, writing time once the server is up):
+natural 185/186 details, 1.1 s, ~66 words; tags 186/186, 0.9 s, ~32 tags; no unasked nudity, no runaways.
+End to end on the 16 GB card (bot graphs + the node, warm): Qwen 2.1 base fast 12.4 → 16.7 s (+4.2 s), Anima
+animaika fast 7.0 → 9.9 s (+3 s). The node takes 2.3-3.4 s, of which 1.8 s is starting llama-server.
+
+In the bot (`graphs.image_magic`, `bot.py` /imagine; backups `~/discord-bot/*.bak-20261216-imagemagic`): Qwen 2.1
+and Anima text-to-image only; skipped for edits, character / style pictures, Qwen transparency requests and prompts of
+60+ words or 15+ tags; on Qwen it replaces the short-prompt upsampler LoRA. The count-tag word list was widened after
+the first bot-graph run ("an old lighthouse keeper" had come out "no humans").
+
+**Keeping llama-server running between jobs (looked at, not built):** its start is 1.9 s, 1.62 s of it loading the
+5 GB GGUF onto the card (~3 GB/s from the page cache); `--load-mode` none 2.0 s, mmap+mlock 1.9 s, dio 3.1 s, so no
+quicker cold start. A warm server would hold ~6 GB while the image model samples, which only fits next to Anima, and
+ComfyUI would have to stop it before loading anything bigger. It saves 1.9 s only on back-to-back jobs: of the last
+36 Anima / Qwen 2.1 text-to-image jobs, 4 came within 2 min of one of the same family.
+
 ## Open
 
 - Keep `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` (needed to rebuild the merged GGUF). Delete leftover `~/ideogram46/dl/` metadata if not needed; `qwen3vl_8b_fp16` and the bf16 DiT/TE downloads were already removed.

@@ -1163,6 +1163,35 @@ async def main():
        all(inspect.signature(c.callback).parameters["magic_prompt"].default is None
            and "magic_prompt is not False" in inspect.getsource(c.callback) for c in (bot.video, bot.video_ref)))
 
+    # /imagine magic_prompt (2026-12-16): ShortMagicPrompt for Qwen 2.1 (natural) and Anima (tags), on by default
+    img = {"prompt": "a fox", "model": "qwen21base", "shape": "square", "quality": "fast", "negative": "",
+           "rating": "safe", "seed": 5, "lora": None}
+    q_plain, q_magic = bot.graphs.image(img)[0], bot.graphs.image({**img, "magic_prompt": True})[0]
+    ok("Qwen 2.1 magic_prompt: the rewrite feeds the encoder and replaces the upsampler LoRA",
+       q_magic["cond"]["inputs"]["prompt"] == ["magic", 0] and q_magic["magic"]["inputs"]["style"] == "natural"
+       and q_magic["magic"]["inputs"]["seed"] == 5 and "magic" not in q_plain
+       and "short prompt" not in (bot.graphs.image({**img, "magic_prompt": True})[1] or "")
+       and json.dumps(q_plain) != json.dumps({k: v for k, v in q_magic.items() if k != "magic"}))
+    a_magic = bot.graphs.image({**img, "model": "animaika", "magic_prompt": True}, "masterpiece, ")[0]
+    ok("Anima magic_prompt: tags, with the rating and quality tags still in front",
+       a_magic["magic"]["inputs"]["style"] == "tags" and a_magic["pos"]["inputs"]["text"] == ["magic_text", 0]
+       and a_magic["magic_text"]["inputs"]["string_a"] == "masterpiece, safe, "
+       and a_magic["magic"]["inputs"]["prompt"] == "a fox")
+    ok("magic_prompt steps aside for other models, edits, pictures, transparency and long prompts",
+       all(bot.graphs.image_magic({**img, "magic_prompt": True, **x}) is None for x in (
+           {"model": "ideogram46"}, {"model": "kroma"}, {"refs": [{"file": "a.png"}]},
+           {"model": "animaika", "character": "c.png"}, {"prompt": "a fox sticker, transparent background"},
+           {"prompt": " ".join(["word"] * 60)}, {"model": "animaika", "prompt": ", ".join(["tag"] * 15)}))
+       and bot.graphs.image_magic({**img, "magic_prompt": True}, pictures=True) is None
+       and bot.graphs.image_magic(img) is None and bot.graphs.image_magic({**img, "magic_prompt": False}) is None)
+    ok("magic_prompt defaults to on in /imagine, and False turns it off",
+       inspect.signature(bot.imagine.callback).parameters["magic_prompt"].default is None
+       and "magic_prompt is not False" in inspect.getsource(bot.imagine.callback))
+    job = make_job(9001, "image", **{**img, "magic_prompt": True})
+    ok("the result line says Magic Prompt only when it ran",
+       "+ Magic Prompt" in bot.describe(job)
+       and "+ Magic Prompt" not in bot.describe(make_job(9002, "image", **{**img, "model": "kroma", "magic_prompt": True})))
+
     print(f"\nall {len(passed)} checks passed")
 
 

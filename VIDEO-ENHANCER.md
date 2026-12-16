@@ -16,6 +16,10 @@ prompt into H3's three fields on our abliterated Qwen3-VL-8B, looking at the sta
 **Little tested on video:** /video's rewrites were only checked as text. /video_ref: three clips on 2026-12-12 (below), 13-17 s
 extra per job. Whether clips get better overall than with the plain prompt is open.
 
+**Speed (2026-12-16):** the node frees only the ~6-8.5 GB llama-server needs instead of unloading H3 and its encoder,
+and reuses the saved system prompt (IDEOGRAM-4.6.md "Speed-ups live 2026-12-16"). A warm 5 s /video job with
+magic_prompt went from 134.7 to 123.5 s: nothing reloads afterwards, the first step is 22 s instead of 29 s.
+
 ## /video_ref
 
 63 jobs were logged before this: all had pictures (47 exactly one), 9 also a sound (nearly always music to dance to), none a

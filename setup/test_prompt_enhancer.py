@@ -1,6 +1,7 @@
 """Exercise Magic Prompt control flow with synthetic captions and no server, GPU or uploads."""
 import io
 import json
+import os
 import sys
 import types
 import unittest
@@ -163,6 +164,86 @@ class PromptChecks(unittest.TestCase):
         self.assertEqual(texts('a man holding a sign "Snow Forest"', "Snow Forest"), ["Snow Forest"])
         self.assertEqual(texts("My sincerest thanks to Alara for the power, man", "My sincerest thanks to Alara for the power, man"),
                          ["My sincerest thanks to Alara for the power, man"])
+
+    def test_make_room(self):
+        """Only the server's share is freed; too little free afterwards means unloading everything, as before."""
+        dev = types.SimpleNamespace(type="cuda")
+        for free_gb, unloads in ((20, 0), (3, 1)):
+            management.reset_mock()
+            management.get_torch_device.return_value = dev
+            with patch.object(node.torch.cuda, "mem_get_info", return_value=(free_gb * 1024 ** 3, 32 * 1024 ** 3)):
+                node.make_room(node.server_mib(False, 16384))
+            self.assertEqual(management.free_memory.call_args.args[0], int(node.server_mib(False, 16384) * 1024 ** 2) + 1024 ** 3)
+            self.assertEqual(management.unload_all_models.call_count, unloads)
+        management.reset_mock()
+        management.free_memory.side_effect = TypeError("changed signature")
+        node.make_room(1000)
+        management.unload_all_models.assert_called_once()
+        management.free_memory.side_effect = None
+
+    def test_start_server_retry(self):
+        """A server that dies after the partial free is stopped; everything is unloaded and it is started again."""
+        first, second = Mock(), Mock()
+        first.wait.side_effect = RuntimeError("llama-server exited (1): out of memory")
+        second.wait.return_value = 2.0
+        management.reset_mock()
+        with patch.object(node, "LlamaServer", side_effect=[first, second]), patch.object(node, "make_room"):
+            server, up = node.start_server(9000, vision=False, ctx=16384, backend="qwen3vl")
+        self.assertIs(server, second)
+        self.assertEqual(up, 2.0)
+        first.stop.assert_called_once()
+        management.unload_all_models.assert_called_once()
+
+    def test_system_prompt_cache(self):
+        """First job: 1-token prime, slot saved under the prompt's key; the next job restores it; retries skip both."""
+        import tempfile
+        calls = []
+
+        def post(url, body, timeout=600, check=True):
+            calls.append(url.split("/", 3)[-1])
+            if "action=save" in url:
+                open(os.path.join(slots, body["filename"]), "wb").close()
+                return {"n_saved": 7000}
+            if "action=restore" in url:
+                return {"n_restored": 7000}
+            return {"choices": [{"message": {"content": "{}"}}], "usage": {"completion_tokens": 1}}
+        with tempfile.TemporaryDirectory() as slots, patch.object(node, "SLOT_DIR", slots), \
+                patch.object(node, "_post", side_effect=post):
+            server = types.SimpleNamespace(url="http://localhost:1", port=1, model_id="qwen3vl|1|2")
+            chat = node.EnhancerChat(server, 2048, 0.7, 20, 0.8)
+            chat("SYSTEM", "idea", None, 1)
+            chat("SYSTEM", "idea", None, 1001)
+            self.assertEqual(calls, ["v1/chat/completions", "slots/0?action=save", "v1/chat/completions",
+                                     "v1/chat/completions"])
+            self.assertEqual([f for f in os.listdir(slots)], [chat.slot + ".bin"])
+            calls.clear()
+            node.EnhancerChat(server, 2048, 0.7, 20, 0.8)("SYSTEM", "idea", None, 1)
+            self.assertEqual(calls, ["slots/0?action=restore", "v1/chat/completions"])
+
+    def test_short_mode(self):
+        """Short rewrite: count tag from the prompt, unasked medium and writing taken out, never fails the job."""
+        self.assertEqual(pe.count_tag("a skinny elderly man feeding pigeons"), "1boy")
+        self.assertEqual(pe.short_clean("1girl, furry, anthro, elderly male, beard", "a skinny elderly man feeding pigeons",
+                                        "tags"), "1boy, elderly male, beard")
+        self.assertEqual(pe.count_tag("she is on her back in a dark room"), "1girl")
+        self.assertEqual(pe.count_tag("a fox astronaut reading a newspaper"), "solo")
+        self.assertEqual(pe.count_tag("a bakery storefront at dawn"), "no humans")
+        self.assertEqual(pe.count_tag("an old lighthouse keeper drinking tea"), "solo")
+        self.assertEqual(pe.short_clean("1girl, furry, human, wolf, gym, anime style, realistic fur, sign reads 'GYM'",
+                                        "a muscular anthro wolf man at the gym", "tags"), "1boy, furry, wolf, gym")
+        self.assertEqual(pe.short_clean("A fox in a spacesuit reads a paper. The headline reads 'MOON CARROTS'. "
+                                        "Shot in realistic 3D render style, low angle, soft light.",
+                                        "a fox astronaut reading a newspaper", "natural"),
+                         "A fox in a spacesuit reads a paper. Low angle, soft light.")
+        self.assertEqual(pe.short_clean("An anime girl, cel shading.", "an anime girl", "natural"), "An anime girl, cel shading.")
+        reply = lambda text: json.dumps({"prompt": text})  # noqa: E731
+        chat = Mock(side_effect=[reply("A nude man stands in a quiet park at dawn."),
+                                 reply("A man in a grey coat stands in a quiet park at dawn.")])
+        text, why = pe.short(chat, "a man in a park", 3)
+        self.assertEqual(text, "A man in a grey coat stands in a quiet park at dawn.")
+        self.assertEqual([c.args[3] for c in chat.call_args_list], [3, 1003])
+        text, why = pe.short(Mock(return_value="not json"), "a man in a park", 3)
+        self.assertEqual((text, len(why)), ("a man in a park", 3))
 
     def test_accepted_retry(self):
         chat = Mock(side_effect=[response("A nude man"), response()])

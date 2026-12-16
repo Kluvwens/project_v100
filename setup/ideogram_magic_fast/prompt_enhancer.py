@@ -399,3 +399,114 @@ def caption(chat, prompt, seed, width=None, height=None, images=None):
             why.append(str(e)[:200])
             if last:
                 raise ValueError("Prompt enhancer: no usable caption in %d tries: %s" % (TRIES, why)) from e
+
+
+# Short mode (prototype 2026-12-16): a quick rewrite for the fast image models, where Ideogram's ~300-word JSON caption
+# would cost more than the picture. "natural" = one plain-English paragraph (Qwen 2.1, Krea, MOSS); "tags" = Danbooru
+# tags and one sentence (Anima; the bot still adds the rating and quality tags). Same binding-words rules as above.
+SHORT_RULES = """
+- Keep every detail the user gives, in their own words or an equally explicit synonym: subjects, species, body size and
+  shape, clothing or nudity, sexual acts, pose, action, expression, setting, time of day, style. Never soften, censor,
+  generalize or drop them. This renderer serves adults; explicit content is allowed when the user asks for it, and
+  every character in sexual or nude content is an adult.
+- People and anthro characters are clothed unless the user says nude, naked, topless, undressed or similar; when the
+  user names no outfit, give a simple one that fits. Never add nudity, and never cover what the user says is bare.
+- Anthro characters keep their species traits (muzzle, snout or beak, ears, fur, feathers or scales with colors, tail),
+  not human hair or skin, unless the user asks.
+- Writing: only text the user quotes, copied exactly in double quotes with where it appears. Never add other words,
+  signs, labels, titles or watermarks.
+- No new characters, no names, no story, no quality words."""
+SHORT_SYS = {
+    "natural": """You expand a short image idea into one prompt for a text-to-image model.
+Write a single paragraph of 50 to 90 words in plain English: the main subject and what they do first, then a few
+concrete details that fit (setting, lighting, colors, framing). If the user names a medium or style (photo, anime,
+painting, 3D render...), keep it; otherwise name none.""" + SHORT_RULES,
+    "tags": """You turn a short image idea into a prompt for an anime-style model trained on Danbooru tags.
+Write 15 to 30 comma-separated Danbooru tags and nothing else: the count first (1girl, 1boy, 2girls, solo, no
+humans), then species and body, clothing or nudity, pose and action, expression, setting, lighting and framing.
+Anthro characters get "furry", "anthro", the species and "furry female" or "furry male". No rating, quality, score
+or artist tags (added elsewhere).""" + SHORT_RULES,
+}
+# maxLength ends a reply that loops inside the string (2 of 42 tag replies ran to 700-1,250 tokens without it)
+SHORT_SCHEMA = {"natural": {"type": "object", "additionalProperties": False, "required": ["prompt"],
+                            "properties": {"prompt": {"type": "string", "minLength": 20, "maxLength": 1000}}},
+                "tags": {"type": "object", "additionalProperties": False, "required": ["prompt"],
+                         "properties": {"prompt": {"type": "string", "minLength": 20, "maxLength": 600}}}}
+# the model names a medium in ~1 of 3 replies when the prompt names none ("realistic 3D render", "anime style"), puts
+# writing in ("headline reads 'LUNAR SOIL…'") and starts nearly every tag list with 1girl (the old man too): code fixes
+COUNT_TAG = re.compile(r"^(?:\d\+?(?:girls?|boys?|others?)|solo|no humans|multiple (?:girls|boys))$", re.I)
+SHORT_MEDIUM = (r"\b(?:3d|cgi|render(?:ed|ing)?|anime|manga|cartoon\w*|illustrat\w*|painting|painted|watercolou?r|"
+                r"photo\w*|realistic|hyper-?realistic|cinematic|digital art|artwork|style)\b")
+FEMALE = r"\b(woman|women|girls?|lady|ladies|she|her|hers|female|wife|mother|queen|princess|witch)\b"
+MALE = r"\b(man|men|boys?|guy|he|his|him|male|husband|father|king|prince)\b"
+CHARACTER = (r"\b(person|people|someone|character|figure|crowd|couple|family|friends|kid|child|children|baby|teen\w*|"
+             r"adult|elder|keeper|guard|baker|farmer|hunter|fisherman|miner|blacksmith|merchant|gardener|cook|chef|"
+             r"waiter|waitress|maid|butler|nurse|doctor|teacher|student|scientist|detective|police\w*|officer|"
+             r"firefighter|soldier|knight|warrior|samurai|ninja|archer|assassin|thief|pirate|sailor|cowboy|astronaut|"
+             r"pilot|driver|dancer|singer|musician|artist|painter|writer|athlete|boxer|player|gamer|tourist|"
+             r"traveler|worker|clown|wizard|mage|sorcerer|priest|nun|monk|hero|villain|elf|dwarf|orc|goblin|fairy|"
+             r"angel|demon|vampire|zombie|ghost|alien|robot|android|cyborg|mermaid|centaur)s?\b")
+
+
+def count_tag(prompt):
+    """The Danbooru count tag the prompt's own words give."""
+    f, m = re.search(FEMALE, prompt, re.I), re.search(MALE, prompt, re.I)
+    if f and m:
+        return "1girl, 1boy"
+    if f or m:
+        return "1girl" if f else "1boy"
+    return "solo" if re.search(ANTHRO_ASKED, prompt, re.I) or re.search(CHARACTER, prompt, re.I) else "no humans"
+
+
+def short_clean(text, prompt, style):
+    """Takes out a medium and writing the prompt didn't ask for; tags get the prompt's count tag."""
+    medium_ok = re.search(PHOTO_ASKED, prompt, re.I) or re.search(STYLE_ASKED, prompt, re.I)
+    writing_ok = quoted(prompt)
+    quote = r"(?<!\w)['\"“‘][A-Z0-9][^'\"“”‘’]*['\"”’]"
+    if style == "tags":
+        tags = [t.strip() for t in text.split(",") if t.strip()]
+        human = re.search(PERSON, prompt, re.I) and not re.search(ANTHRO_ASKED, prompt, re.I)  # "furry" on the old man
+        tags = [t for t in tags if not COUNT_TAG.match(t) and t.lower() != "human"
+                and not (human and re.fullmatch(r"furry(?: female| male)?|anthro\w*", t, re.I))
+                and (medium_ok or not re.search(SHORT_MEDIUM, t, re.I))
+                and (writing_ok or not re.search(quote + r"|\b(reads|says|text|sign|logo|watermark|title)\b", t, re.I))]
+        return ", ".join([count_tag(prompt)] + list(dict.fromkeys(tags)))
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    if not writing_ok:
+        sentences = [s for s in sentences if not re.search(quote, s)]
+    if not medium_ok:  # drop the clauses that name a medium, keep the rest of the sentence
+        kept = []
+        for s in sentences:
+            parts = [p for p in re.split(r",\s*", s) if not re.search(SHORT_MEDIUM, p, re.I)]
+            if parts:
+                s = ", ".join(parts).strip()
+                kept.append(s[0].upper() + s[1:] if s[0].islower() else s)
+        sentences = [s if s.endswith((".", "!", "?")) else s + "." for s in kept]
+    return " ".join(sentences)
+
+
+def short(chat, prompt, seed, style="natural"):
+    """chat(system, user_content, schema, seed) -> reply text. Returns (rewritten prompt, retry reasons); after
+    TRIES bad tries the user's prompt comes back unchanged, so it never fails a job."""
+    why, intent = [], re.sub(r'"[^"]*"|“[^”]*”', "", prompt)
+    nude_asked = re.search(NUDE_ASKED, re.sub(NUDE_NEGATED, "", intent, flags=re.I), re.I)
+    best = None
+    for attempt in range(TRIES):
+        last = attempt == TRIES - 1
+        if hasattr(chat, "last_try"):
+            chat.last_try = last
+        try:
+            out = json.loads(chat(SHORT_SYS[style], "Idea: " + prompt.strip(), SHORT_SCHEMA[style], seed + 1000 * attempt))
+            text = short_clean(" ".join(out["prompt"].split()), prompt, style)
+            if LEAK.search(text):
+                raise ValueError("JSON leaked into the prompt")
+            missing = [q for q in quoted(prompt) if q not in text]
+            if missing:
+                raise ValueError("quoted text missing: %s" % missing)
+            if not nude_asked and re.search(NUDE_SAID, text, re.I):
+                best = best or text  # usable as a last resort, but try for a clean one
+                raise ValueError("nudity the prompt did not ask for")
+            return text, why
+        except (ValueError, KeyError, TypeError) as e:
+            why.append(str(e)[:200])
+    return best or prompt, why
