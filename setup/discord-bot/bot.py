@@ -40,6 +40,8 @@ DEFAULTS = CFG.get("defaults", {})
 COMFY_CFG = CFG.get("comfy", {})
 GUILD_IDS = set(CFG.get("guild_ids", []))
 ADMIN_IDS = set(CFG.get("admin_ids", []))
+# people who may also use the bot in DMs (nothing else of the owner's); the owner always can
+DM_IDS = set(CFG.get("dm_ids", []))
 # top level of config.toml. Until 2026-11-24 the list sat below [comfy] there, which made it comfy.blocked_words,
 # so the filter was off from the start; a list found there is still used, with a warning in main()
 BLOCKED_WORDS = CFG.get("blocked_words") or COMFY_CFG.get("blocked_words") or []
@@ -165,7 +167,7 @@ def is_admin(user):
 
 
 def models_for(channel):
-    """The /imagine models offered in a channel: the server list, plus the DM-only ones in DMs (owner only)."""
+    """The /imagine models offered in a channel: the server list, plus the DM-only ones in DMs (owner + config dm_ids)."""
     return graphs.ALL_MODELS if getattr(channel, "type", None) == discord.ChannelType.private else graphs.MODELS
 
 
@@ -512,7 +514,7 @@ def refusal(interaction, kind, prompt):
     """Why this request can't be queued, or None."""
     user, channel = interaction.user, interaction.channel
     if interaction.guild is None:
-        if user.id not in ADMIN_IDS:  # DMs are for the owner only
+        if user.id not in ADMIN_IDS | DM_IDS:  # DMs are for the owner and config dm_ids only
             return "I only work in servers, not DMs."
     elif GUILD_IDS and interaction.guild_id not in GUILD_IDS:
         return "I'm not enabled on this server."
@@ -1282,8 +1284,8 @@ async def rerun(interaction, job_id, **changes):
 
 class Tree(app_commands.CommandTree):
     async def interaction_check(self, interaction):
-        """In DMs only the owner gets anything (/queue, /help too); in servers each command checks for itself."""
-        if interaction.guild is None and interaction.user.id not in ADMIN_IDS:
+        """In DMs only the owner and dm_ids get anything (/queue, /help too); in servers each command checks itself."""
+        if interaction.guild is None and interaction.user.id not in ADMIN_IDS | DM_IDS:
             if interaction.type == discord.InteractionType.application_command:
                 await interaction.response.send_message("I only work in servers, not DMs.", ephemeral=True)
             return False
@@ -1301,7 +1303,7 @@ class Bot(discord.Client):
         if GUILD_IDS:
             for gid in GUILD_IDS:
                 await self.sync_guild(gid)
-            # the same commands globally, but only in DMs with the bot, so the owner can use it there
+            # the same commands globally, but only in DMs with the bot, so the owner (and dm_ids) can use it there
             # (others see them in DMs too but get refused); in servers the per-server copies above apply
             self.tree.allowed_contexts = app_commands.AppCommandContext(guild=False, dm_channel=True)
             await self.tree.sync()

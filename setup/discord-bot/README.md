@@ -114,6 +114,8 @@ chmod 600 ~/discord-bot/token.txt
 In `~/discord-bot/config.toml`, set:
 - `guild_ids`: your server's ID, so commands appear instantly instead of within an hour.
 - `admin_ids`: your user ID.
+- `dm_ids` (optional): other people who may use the bot in DMs. They get the DM-only models but keep the normal limits and no owner commands. They need to share a server with the bot to open a DM with it.
+- To use the bot in another server too, invite it there with the same OAuth2 URL and add that server's ID to `guild_ids` (a non-empty list refuses every other server).
 - Check the limits.
 
 ### 3. Try it in tmux
