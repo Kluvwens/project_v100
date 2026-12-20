@@ -265,6 +265,12 @@ Full deployment log and timings: `IDEOGRAM-4.6.md`. Backups before Tier 1: `~/ba
 | 💡 **tested 2026-12-10, Tier 2 candidate** | **`qwen3vl_8b_nvfp4` (and stripping unused `lm_head` + `visual.*`)** for `CLIPTextEncode` | On the 16 GB card, `qwen3vl_8b_nvfp4` is **2.9 s faster** on every cold/swapped encode (`5.41 vs 8.32 s`), faster warm (`872 vs 1,022 ms`), and peaks 1.4 GB lower (`13.17 vs 14.56 GB`). Both `fp8_scaled` and `nvfp4` carry **2.40 GB of unused weights** (`lm_head` 1.25 GB + `visual.*` 1.15 GB); stripping them from `nvfp4` yields a **5.15 GB** text-only encoder that fits alongside the 9.29 GB DiT (`14.44 GB < 16 GB`) at 1 MP. |
 | ❌ **tested 2026-12-10**, ruled out | **Magic Prompt `llama-server` `q8_0` KV cache and n-gram speculative decoding** (`-ctk/-ctv q8_0`, `ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-cache`) | `q8_0` KV slowed short-context Magic Prompt (`98.8 → 91.0 t/s`). None of the `ngram-*` modes beat plain f16 KV (`12.4–13.1 s` vs `12.34 s` baseline) because Step 2 paraphrases rather than copying verbatim spans. Flux2 VAE (`0.6 s` 1 MP / `2.5 s` 2 MP live) and `Ideogram46Snapback` (`57 / 105 ms` CUDA) are already fast and not bottlenecks. |
 
+## CUDA graphs for Qwen Image 2.1 and Krea 2 (ComfyUI v0.49.0 `--fast diffusion_graphs`, tested 2026-12-20, off)
+
+| Status | What | Result |
+|---|---|---|
+| ❌ **tested 2026-12-20, left off** | **`--fast diffusion_graphs`** on the 16 GB card (`bash ~/start-comfy16.sh --fp16-unet --fast diffusion_graphs`; it needs the cudaMallocAsync allocator, which both ComfyUIs already use). Timed with `setup/graphs-bench.sh` (`/imagine` fast, square, seeds 42-44, 3 runs per model). | The graphs really were captured and replayed: a temporary probe counted ~85 % of block calls replaying a graph. Even so, warm times were unchanged: Qwen 2.1 turbo 11.11 → 11.14 s, base 11.16 → 11.21, noctq 10.99 → 11.00, omni 11.16 → 11.19, Kroma 17.46 → 17.53, Wulver 17.65 → 17.76. All 18 images were byte-identical. The V100 is compute-bound here (~1.2 s per step at 1 MP), so saving kernel launches doesn't show. |
+
 ## comfy_kitchen Triton backend (all models, tried 2026-12-10, off)
 
 | Status | What | Result |

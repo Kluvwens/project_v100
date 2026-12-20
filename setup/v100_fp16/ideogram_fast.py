@@ -347,6 +347,7 @@ def install_ideogram_fast(flash_d256=None, check_fn=None):
             flash_d256 is not None
             and attn.head_dim == 256
             and "optimized_attention_override" not in (transformer_options or {})
+            and not (transformer_options or {}).get("torus")  # seamless tiling needs ComfyUI's attention wrapper
             and getattr(attn.comfy_attention, "function", None) is None
         )
         if use_flash:
@@ -409,6 +410,7 @@ def install_ideogram_fast(flash_d256=None, check_fn=None):
             or attention_mask is not None
             or comfy.model_management.in_training
             or not _is_pow2(self.head_dim)
+            or (transformer_options or {}).get("seamless_tiling")  # stock forward builds the torus layout
         ):
             return orig_model_fwd(
                 self, x, timesteps, context=context, attention_mask=attention_mask,
@@ -530,10 +532,12 @@ def install_ideogram_fast(flash_d256=None, check_fn=None):
                 h[:, L_text:L_cond].add_(w_ref[1])
             h[:, L_cond:].add_(w_ref[0])
 
+        transformer_options = transformer_options if transformer_options is not None else {}
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
         freqs_cs = (cos, sin)
-        for layer in self.layers:
+        for i, layer in enumerate(self.layers):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, layer, h.dtype)
+            transformer_options["block_index"] = i
             h = layer(h, None, freqs_cs, adaln_input, transformer_options=transformer_options)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
 

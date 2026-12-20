@@ -1,7 +1,7 @@
 #!/bin/bash
 # Roll ComfyUI back to the last known-good version before an update, then restart it.
-#   ~/comfyui-rollback.sh            -> master 56af7a596 (Ideogram 4.6, the version from 2026-12-09 until the same
-#                                       day's update to the v0.48.0 tag 96489a738)
+#   ~/comfyui-rollback.sh            -> the v0.48.0 tag 96489a738 (2026-12-10 until the 2026-12-20 update to the
+#                                       v0.49.0 tag 81ede5430)
 #   ~/comfyui-rollback.sh <commit> <frontend> <templates> <embedded-docs> <comfy-kitchen> <comfy-aimdo>
 # Only ComfyUI's own git checkout and its pinned pip packages change. Custom nodes (v100_fp16, h3attn build),
 # models, workflows and the bot live outside the checkout and are left alone. Check the bot queue is empty first
@@ -9,6 +9,7 @@
 # `bash ~/start-comfy16.sh` (kill tmux -t =comfy16 first) or let the bot start it.
 #
 # Older points:
+#   56af7a596 1.61.13 0.11.128 0.5.19 0.2.43 0.6.2 (master with Ideogram 4.6, 2026-12-09 .. 12-10).
 #   43fe2cb06 1.61.13 0.11.127 0.5.18 0.2.42 0.6.2 (v0.47+, 2026-12-07 .. 12-09). Can't load Ideogram 4.6: take the
 #     ideogram46 models out of the bot/workflows before rolling back that far.
 #   989d93d0d 1.58.5 0.11.105 0.5.16 0.2.41 0.6.0 (v0.45.0, 2026-11-10 .. 12-07). Can't load Ideogram 4.6 either.
@@ -19,9 +20,9 @@
 #     make-workflows.py and restart the bot (see COMMANDS.md). That VAE was deleted 2026-10-31; re-download it (4.9 GB):
 #   wget -c -O ~/ComfyUI/models/vae/minimax_h3_video_vae_fp16.safetensors https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors
 set -e
-COMMIT=${1:-56af7a596}
+COMMIT=${1:-96489a738}
 FRONTEND=${2:-1.61.13}
-TEMPLATES=${3:-0.11.128}
+TEMPLATES=${3:-0.11.130}
 DOCS=${4:-0.5.19}
 KITCHEN=${5:-0.2.43}
 AIMDO=${6:-0.6.2}

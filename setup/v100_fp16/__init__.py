@@ -227,7 +227,8 @@ def _patch_minimax_h3():
 
         if (flash is not None and self.head_dim == 128 and q.dtype == F16 and self.comfy_attention.function is None
                 and not comfy.model_management.in_training
-                and "optimized_attention_override" not in transformer_options):
+                and "optimized_attention_override" not in transformer_options
+                and not transformer_options.get("torus")):  # seamless tiling wraps attention in ComfyUI's own path
             if DUMP_DIR and s >= 1024:
                 _dump_attention(q, k, v)
             with _rf("flash_v100"):
@@ -443,6 +444,8 @@ def _patch_ideogram4_attention():
             why = "reshape flags"
         elif "optimized_attention_override" in (kwargs.get("transformer_options") or {}):
             why = "attention override"
+        elif (kwargs.get("transformer_options") or {}).get("torus"):
+            why = "seamless tiling"
         elif getattr(kwargs.get("preferred_attention"), "function", None) is not None:
             why = "preferred attention backend"
         elif comfy.model_management.in_training:
