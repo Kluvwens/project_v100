@@ -43,6 +43,9 @@ SAMPLER = {
     "high": dict(temperature=0.6, top_p=0.95, top_k=20),
     "xhigh": dict(temperature=0.6, top_p=0.95, top_k=20),
 }
+# another model's card settings for every effort, e.g. BENCH_SAMPLER='{"temperature":1.0,"top_p":0.95,"top_k":64}'
+if os.environ.get("BENCH_SAMPLER"):
+    SAMPLER = {e: json.loads(os.environ["BENCH_SAMPLER"]) for e in SAMPLER}
 MAX_TOKENS = {"none": 6144, "low": 16384, "high": 32768, "xhigh": 40960}
 
 
@@ -147,7 +150,7 @@ def run_items(path, items, fn):
 
 
 def seed_of(s):
-    return sum(map(ord, s)) % 100000 + 1
+    return sum(map(ord, s)) % 100000 + 1 + int(os.environ.get("BENCH_SEED", 0))
 
 
 # ---------------------------------------------------------------- math
