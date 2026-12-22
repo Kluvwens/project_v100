@@ -379,3 +379,54 @@ speed are level. v2.0's one clear gain is min-window (3 of 3, against 1 of 6 for
 and hard coding matter more than spice. Neither v1.3 nor v2.0 trails v1.4 on these tool tasks. Glimmer had the best scores on
 hard problems and code, though its code lead over v2.0 could be chance (p=0.30). It writes at under a third of the speed and
 lost the RP read 7-2 (p=0.18), so it suits the occasional hard question. ninfer 0.27.0 is fine to keep.
+
+## Realistic long-context test: v1.3, v2.0 and Glimmer (2026-12-22)
+
+A harder, more lifelike test than the number lookups above (`setup/qwen4-bench/longreal/`, run with `setup/longreal-run.sh`, raw answers in
+`outputs/longreal-2026-12-22/`). Two texts, all questions asked twice, low reasoning effort, launcher settings:
+
+- **Roleplay (rp):** a 204-scene chat written by a model that isn't being tested (Qwen3.8-27B), with 50 story facts woven in without labels.
+  Many change later (who has the key, the new knock, a delayed barge) or have look-alikes. 22 questions.
+- **Project (proj):** this repo's bot, fan control and notes, with ComfyUI source added at 900k. 20 questions that need the code or
+  notes read properly, plus 4 planted bugs to find from the symptom alone.
+- **Short** holds only the passages with the answers, so it shows what a model can work out with nothing in the way.
+
+| Text | Size (Qwen tokens) | v1.3 | v2.0 | Glimmer |
+|---|---|---|---|---|
+| rp | short (21k) | 35/44 | 36/44 | **41/44** |
+| rp | 116k | 24/44 | 24/44 | **35/44** |
+| rp | 220k | 21/44 | 27/44 | **35/44** |
+| proj | short (11k) | 42/48 | 42/48 | 42/48 |
+| proj | 141k | 45/48 | 46/48 | 44/48 |
+| proj | 245k | 47/48 | 46/48 | 47/48 |
+| proj | 470k | 42/48 | 42/48 | 44/48 |
+| proj | 854k | 45/48 | skipped | cancelled |
+
+| Time to read the text once | v1.3 / v2.0 | Glimmer |
+|---|---|---|
+| rp 116k | 64 s | 190 s |
+| rp 220k | 120 s | 455 s |
+| proj 470k | 220 / 279 s | 1,302 s |
+| proj 854k | 358 s | ~59 min (projected) |
+
+- **Long roleplay: Glimmer is ahead.** Over 116k and 220k together it scored 70 of 88, against 45 (v1.3) and 51 (v2.0). Counted per question
+  that is 12 better and 3 worse than v1.3 (p=0.035), and 8 to 2 against v2.0 (p=0.11, so less certain).
+- **How the Qwens miss:** they often give the first version of something that changed later: the old knock, the date before the delay, the
+  key's earlier holder. Glimmer mostly follows the changes. It misses sums over several payments, the order of events, and two
+  disguises of one person. This measures memory only: in the blind RP read above, Glimmer lost 7-2 on the writing itself.
+- **Code and notes: level.** No model drops off clearly with length, and v1.3 still gets 45/48 at 854k tokens. The planted bugs cause
+  most of the misses. This is much better than the number lookups suggested, since real questions have more to hold on to.
+- **v1.3 vs v2.0:** 51 to 45 on long roleplay could be chance (p=0.23).
+- **Glimmer at 900k:** with `VISION=0` and `CTX=1048576` it loads and reads (30.0 GB used), but the run was projected at about 73 minutes
+  and cancelled at the user's one-hour limit. v2.0's 900k run was skipped because it had tracked v1.3 so closely.
+- **Not tested:** roleplay past 220k tokens.
+- **One unfair question:** `enh4b` (worst enhancer variant) also fits a second table that is only in the 470k and 854k texts. It cost both Qwens
+  2 points at 470k and v1.3 1 point at 854k.
+- **ninfer's saved chats:** when the store (4 GB RAM + 16 GB NVMe) is full of chats that have been reused, those are protected, and a new
+  long chat isn't saved until it has come back a few times. In the test a 220k chat was re-read 3 times (about 2 minutes each)
+  before it stuck. This is by design (`docs/serving.md`, "Proven entries are protected"); restarting the server empties the store.
+- **ninfer reuses a chat only from a message boundary:** a question put in the same message as a long text makes every new question re-read
+  it. Send the text as its own message first.
+
+**Verdict:** v1.3 stays a good default: fast, and reliable on code and notes at any size tested. For very long roleplay where the story's
+details matter, Glimmer remembers better, at 3 to 6 times the reading time and a much slower writing speed.
