@@ -1,5 +1,6 @@
 audio_encoders/sheetsage2_fp16.safetensors	1386867114	2026-12-09
 checkpoints/yue2_3b_fp16.safetensors	7799983588	2026-12-09
+diffusion_models/10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix_fp8_scaled.safetensors	21035762464	2026-12-12
 diffusion_models/animaika_v49_fp16.safetensors	4182235984	2026-10-28
 diffusion_models/ideogram_4.6_fp8_scaled.safetensors	9285477644	2026-12-09
 diffusion_models/kroma-v0.3.1-turbo-opd_fp8_scaled.safetensors	13784878488	2026-10-28

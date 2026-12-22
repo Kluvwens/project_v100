@@ -1,12 +1,12 @@
-backup taken: 2026-12-12 05:07:22 UTC
+backup taken: 2026-12-22 20:10:32 UTC
 kernel: 7.0.0-44-generic
 os: Ubuntu 24.04.5 LTS
 nvidia driver: 580.196.07
 gpus: 0, Tesla V100-PCIE-16GB, 16384 MiB, GPU-17b166e3-ccc3-8371-2f2b-2e9185a98bee;1, Tesla V100-PCIE-32GB, 32768 MiB, GPU-eb0d92ce-b536-f76e-73ee-5e6e744df7c3
 cuda toolkit: Build cuda_12.9.r12.9/compiler.36037853_0
 python: Python 3.12.3
-comfyui: 96489a738 2026-12-09 ComfyUI v0.48.0
+comfyui: 81ede5430 2026-12-14 ComfyUI v0.49.0
 comfyui local edits: 2
-llama.cpp fork: 7be506e43 2026-11-26
-custom nodes: ComfyUI-Anima-Ref-Adapter ComfyUI-SnapRef ComfyUI-SPEED-Sampler H3-ImageSigmaFix h3_single_frame ideogram_magic_fast v100_fp16 websocket_image_save.py
+llama.cpp fork: 4b808fee4 2026-12-21
+custom nodes: ComfyUI-Anima-Ref-Adapter ComfyUI-SnapRef ComfyUI-SPEED-Sampler H3-ImageSigmaFix h3_single_frame ideogram_magic_fast v100_fp16 vram_probe websocket_image_save.py
 h3attn build: h3_flash_v100.so

@@ -9,13 +9,13 @@ admin_ids = []                # your user ID: /pause, /resume, cancel anyone's j
 dm_ids = []                   # people who may also use the bot in DMs (normal limits, no owner commands)
 require_nsfw_channel = false  # true = only answer in channels marked age-restricted
 
-# Prompts matching any of these whole words/phrases are refused and logged. Discord bans sexual content
-# involving minors outright, and the Anima finetunes will draw anything, so keep this list.
+# Prompts matching any of these whole words/phrases are refused and logged: Discord bans sexual content involving minors
+# outright, and the Anima finetunes will draw anything. Only words with no harmless meaning belong here. Everyday ones
+# (kid, child, teen, 12 year old...) are in bot.py YOUNG and only count next to something sexual or on a model that turns
+# sexual on its own.
 blocked_words = [
-    "loli", "lolicon", "shota", "shotacon", "child", "children", "kid", "kids", "toddler", "infant",
-    "baby", "underage", "minor", "minors", "preteen", "pre-teen", "little girl", "little boy",
-    "young girl", "young boy", "schoolgirl", "schoolboy", "elementary school", "middle school",
-    "aged down", "age regression", "cub", "jailbait",
+    "loli", "lolis", "lolicon", "shota", "shotas", "shotacon", "jailbait", "underage", "preteen", "preteens", "pre-teen",
+    "pre-teens", "aged down", "age regression",
 ]
 
 [limits]

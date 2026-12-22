@@ -42,7 +42,13 @@ LOG=~/$NAME.log
 
 # "=name": exact match. A plain -t comfy also matches comfy16 when "comfy" itself isn't running.
 tmux kill-session -t "=$NAME" 2>/dev/null && sleep 2
-[[ -f $LOG ]] && mv "$LOG" "${LOG%.log}.prev.log"
+# keep the last 5 logs (.prev.log = newest, then .prev2.log ...): a hang or crash is often looked at a few starts later
+P=${LOG%.log}.prev
+if [[ -f $LOG ]]; then
+    for i in 4 3 2; do [[ -f $P$i.log ]] && mv "$P$i.log" "$P$((i + 1)).log"; done
+    [[ -f $P.log ]] && mv "$P.log" "${P}2.log"
+    mv "$LOG" "$P.log"
+fi
 # TORCHINDUCTOR_COMPILE_THREADS=1: v100_fp16's few fused kernels compile in-process instead of through a pool of
 # 12 workers that then stays resident (~0.5 GB RAM)
 tmux new -d -s "$NAME" "cd ~/ComfyUI && CUDA_VISIBLE_DEVICES=$GPU TORCHINDUCTOR_COMPILE_THREADS=1 venv/bin/python main.py --listen 0.0.0.0 --port $PORT ${EXTRA[*]} ${ARGS[*]} 2>&1 | tee $LOG"

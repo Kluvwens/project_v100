@@ -782,7 +782,12 @@ async def main():
         a = interaction_for()
         a.channel.type = tp
         await bot.show_help.callback(a)
-        ok(f"help fits in {tp}", len(pages(a)) > 1 and fits(pages(a)))
+        ok(f"help is one page in {tp}", len(pages(a)) == 1 and fits(pages(a)))
+        for topic in bot.HELP_TOPICS:
+            a = interaction_for()
+            a.channel.type = tp
+            await bot.show_help.callback(a, topic)
+            ok(f"help topic {topic} fits in {tp}", fits(pages(a)) and len(pages(a)) <= 2)
     ok("overlong Unicode lines split cleanly", fits(list(bot.message_pages("😀" * 3001))))
     a = interaction_for(channel=1)
     bot.queue[:] = [make_job(i, prompt="*" * 60) for i in range(101, 116)]
@@ -1264,6 +1269,147 @@ async def main():
     ok("the result line says Magic Prompt only when it ran",
        "+ Magic Prompt" in bot.describe(job)
        and "+ Magic Prompt" not in bot.describe(make_job(9002, "image", **{**img, "model": "kroma", "magic_prompt": True})))
+
+    # --- 2026-12-22: hang recovery, narrower word filter, Retry, fixed nonces, time estimates, Cancel button, /help topics
+    bot.FAILED = os.path.join(sandbox.name, "failed-uploads")
+    bot.queue.clear()
+    bot.running.clear()
+
+    # a hanging ComfyUI: no progress and a card at 0 % -> restart it, run the job once more
+    def rows(util):
+        return AsyncMock(return_value={"small": {"utilization.gpu": util}, "big": {"utilization.gpu": util}})
+
+    async def hang(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    async def slow(*args, **kwargs):
+        for _ in range(30):
+            await _sleep(0.01)
+        return [("image.png", b"data")]
+
+    async def fine(*args, **kwargs):
+        return [("image.png", b"data")]
+
+    def hanging(runs):
+        server = MagicMock(run=MagicMock(side_effect=runs), cancel=AsyncMock(), up=AsyncMock(return_value=True))
+        return patch.dict(bot.comfies, {"small": server, "big": server}), server
+
+    quick = patch.multiple(bot, STALL_SECONDS=0.05, STALL_POLL=0.01, gpu_busy=AsyncMock(return_value=False))
+    for name, runs, util, restarts, outcome in (
+            ("a hung job is restarted once and delivered", [hang(), fine()], "0", 1, "done"),
+            ("...a second hang fails it", [hang(), hang()], "0", 2, "failed"),
+            ("a slow job on a busy card is left alone", [slow()], "97", 0, "done"),
+            ("...and so is one whose card can't be read", [slow()], None, 0, "done")):
+        j = make_job(9100 + len(passed))
+        patched, server = hanging(runs)
+        start = AsyncMock(return_value=True)
+        with quick, patched, patch.object(bot, "start_comfy", start), patch.object(bot, "gpu_rows", rows(util)):
+            await bot.run_job(j)
+        ok(name, start.await_count == restarts and [r["outcome"] for r in log_of(j.id)] == [outcome]
+           and server.run.call_count == len(runs) and j.channel.send.await_count == 1)
+    j = make_job(9150)
+    patched, server = hanging([hang()])
+    with quick, patched, patch.object(bot, "start_comfy", AsyncMock(return_value=False)), \
+            patch.object(bot, "gpu_rows", rows("0")):
+        await bot.run_job(j)
+    ok("a ComfyUI that hangs and won't restart fails the job", log_of(9150)[0]["outcome"] == "failed")
+
+    # the word filter: none of the harmless phrases it used to refuse, still nothing sexual with children
+    with open(Path(bot.__file__).with_name("config.example.toml"), "rb") as f:
+        words = bot.tomllib.load(f)["blocked_words"]
+    pattern = bot.re.compile(r"\b(" + "|".join(map(bot.re.escape, words)) + r")\b", bot.re.I)
+    base = {"model": "qwen21base", "lora": None}
+    with patch.object(bot, "BLOCKED", pattern):
+        passes = [("song", "theme of a mystery 90's kid's cartoon"), ("song", "sexy r&b, new kid in town"),
+                  ("video", 'He says "I\'m back, baby."'), ("image", "really big child-bearing hips"),
+                  ("image", "a 12 year old dog on a porch"), ("video", "kids play football in a park"),
+                  ("image", "nude woman, 25 years old")]
+        ok("the filter lets harmless prompts through",
+           not [p for k, p in passes if bot.blocked_word(k, {**base, "prompt": p})])
+        refused = [("image", "loli", {}), ("song", "lolis", {}), ("image", "naked teen", {}),
+                   ("image", "12yo girl, nsfw", {}), ("image", "schoolgirls in lingerie", {}),
+                   ("image", "remove her clothes, she is a child", {}), ("image", "little girl, park", {"model": "animaika"}),
+                   ("image", "a kid", {"model": "pornmaster"}), ("video", "a teenager dances", {"lora": "eros"}),
+                   ("video", "a child dances", {"lora": "mystic-light"})]
+        missed = [p for k, p, x in refused if not bot.blocked_word(k, {**base, "prompt": p, **x})]
+        ok(f"...and still refuses sexual ones with minors {missed or ''}", not missed)
+        a = interaction_for()
+        await bot.submit(a, "image", {"prompt": "naked teen", "model": "qwen21base", "seed": 1})
+        ok("a refusal names the word and queues nothing", "teen" in pages(a)[-1] and not bot.queue
+           and [r for r in bot.logged_jobs() if r["outcome"] == "blocked"][-1]["reason"] == "teen")
+
+    # Retry: a job that failed before its picture reached ComfyUI keeps the picture and the seed
+    j = make_job(9200, seed=77, refs=[{"kind": "image", "slot": 1, "size": [8, 8]}], model="qwen21base")
+    j.uploads = [("ref0", "cat.png", b"cat bytes")]
+    bot.persist_uploads(j)
+    await bot.fail(j, "the GPU stayed busy")
+    sent = j.channel.send.await_args.kwargs
+    ok("a failure notice has a Retry button", sent["view"].children[0].item.custom_id == "retry:9200")
+    a = interaction_for(uid=j.user.id, channel=1)
+    a.channel_id = 1
+    a.message.created_at = bot.datetime.datetime.now().astimezone()
+    with patch.object(bot, "submit", AsyncMock()) as sub:
+        await bot.rerun(a, 9200, failed=True)
+    kind, params, uploads = sub.await_args.args[1:]
+    ok("Retry sends the same seed and picture", params["seed"] == 77 and uploads == [("ref0", "cat.png", b"cat bytes")])
+    params["refs"][0]["file"] = "x"
+    ok("...without touching the logged request", "file" not in log_of(9200)[0]["params"]["refs"][0]
+       and "file" not in next(r for r in bot.logged_jobs() if r["job"] == 9200)["params"]["refs"][0])
+    for name in os.listdir(bot.FAILED):
+        os.remove(os.path.join(bot.FAILED, name))
+    await bot.rerun(a, 9200, failed=True)
+    ok("...or says so when the files are gone", "don't have that request's files" in pages(a)[-1])
+
+    # every try of a post carries the same nonce, short enough for Discord (25)
+    j, nonces = make_job(9210), []
+
+    async def flaky(text, **kw):
+        nonces.append(kw["nonce"])
+        if len(nonces) < 3:
+            raise dns_error()
+        return "sent"
+    j.channel.send = flaky
+    await bot.deliver(j, [("image.png", b"data")], None)
+    ok("retried posts reuse one nonce", len(nonces) == 3 and len(set(nonces)) == 1 and len(nonces[0]) <= 25)
+
+    # time estimates come from the log
+    def video_job(i, **kw):
+        j = make_job(i, kind="video", seconds=10, shape="landscape", quality="normal", lora="eros", **kw)
+        j.lane = "big"
+        return j
+    first, second = video_job(9300), video_job(9301)
+    first.user.id = second.user.id = 5
+    bot.running["big"], bot.queue[:] = first, [second]
+    bot._usual = (None, {})
+    ok("no estimate without enough finished jobs", "ready around" not in bot.queue_text(second))
+    for i in range(3):
+        bot.log_job(video_job(9310 + i), "done", 100 + i * 20)
+    first.started, first.expected = bot.time.time() - 60, bot.usual_seconds(first)
+    text = bot.queue_text(second)
+    due = int(bot.re.search(r"ready around <t:(\d+):t>", text)[1]) - bot.time.time()
+    ok("a queued job says when it's probably ready", "1 ahead" in text and 170 < due < 190)
+    ok("a running job shows its usual time", "1:00 of about 2:00" in bot.running_text(first))
+    first.started = None  # it waits for the LLM to leave the card
+    ok("...nothing is promised while the card is taken", "ready around" not in bot.queue_text(second))
+
+    # the Cancel button
+    bot.running.clear()
+    a = interaction_for(uid=6, channel=1)
+    a.response.defer = AsyncMock()
+    await bot.CancelJob(9301).callback(a)
+    ok("someone else's Cancel press does nothing", second in bot.queue and "someone else's" in pages(a)[-1])
+    a = interaction_for(uid=5, channel=1)
+    a.response.defer = AsyncMock()
+    await bot.CancelJob(9301).callback(a)
+    ok("Cancel cancels the job and takes the button away", second not in bot.queue and second.cancelled
+       and second.status.edit.await_args.kwargs.get("view", 1) is None)
+    a = interaction_for(uid=8, channel=1)
+    a.response.is_done = lambda: False
+    await bot.submit(a, "image", {"prompt": "a fox", "model": "qwen21base", "shape": "square", "quality": "fast", "seed": 1})
+    view = a.channel.send.await_args.kwargs["view"]
+    ok("a status message carries a Cancel button for its job",
+       view.children[0].item.custom_id == f"cancel:{bot.queue[-1].id}")
+    bot.queue.clear()
 
     print(f"\nall {len(passed)} checks passed")
 
