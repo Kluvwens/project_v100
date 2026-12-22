@@ -77,7 +77,8 @@ Run on the server (copies of this folder's scripts and patches are in `~/llm/spe
     git -C ~/llm/ninfer-dev/src fetch --tags && bash ~/llm/speedup/build-ninfer.sh NEW_TAG
     git -C ~/llm/llama-dev fetch origin && bash ~/llm/speedup/build-glimmer.sh NEW_COMMIT
 
-Each applies the patches and builds (ninfer takes about 20 minutes), or stops if a patch no longer fits. For a new ninfer version, put the
+Tested end to end on 2026-12-22: `build-ninfer.sh` up to its last step, which copies the engine into place (added afterwards, done by hand
+that time). `build-glimmer.sh` has not been run yet. Each applies the patches and builds (ninfer takes about 20 minutes), or stops if a patch no longer fits. For a new ninfer version, put the
 path it prints into `BIN` in `start-ninfer.sh`; the Glimmer build replaces the one the launcher uses. Then compare with `speed_ab.py` in `setup/qwen4-bench/`.
 The ninfer build uses these apt packages, installed 2026-12-22: pkg-config, libavcodec-dev, libavformat-dev, libavutil-dev,
 libswscale-dev, libcurl4-openssl-dev, libzstd-dev.
@@ -89,9 +90,9 @@ libswscale-dev, libcurl4-openssl-dev, libzstd-dev.
 - Other V100 work: https://github.com/ddominet/volta-revival-35B
 - Models we did not download: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 , https://huggingface.co/WarlaxZ/Qwen4-35B-A3B-NInfer-V100 , https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090
 
-What to delete afterwards: `CLEANUP.md`.
+What is on the server because of this: `CLEANUP.md`.
 
 ## Swapping between Qwen and Glimmer
 
 If one is started within about a minute of stopping the other, it can fail with "couldn't bind" on port 8080: Linux still holds the old
-server's closed connections. The released engines do the same (tested 2026-12-22). Wait a minute and start it again.
+server's closed connections. The released Glimmer engine does the same (tested 2026-12-22). Wait a minute and start it again.
