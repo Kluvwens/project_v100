@@ -233,3 +233,149 @@ asking for clarification, which this suite doesn't test and nothing on this serv
 Since tool calling could be useful later, the user kept the v1.4 build: its `.ninfer` is archived in
 `/mnt/hdd/llm/qwen4-unbound-v1.4/` (`.ngram` symlinked to the shared one on the NVMe), and its GGUF is deleted. Rebuilding
 means downloading shard 1 again (`setup/qwen4-v14-test.sh` holds the URL and sha).
+
+## v2.0 and Muse-Glimmer-1.5-30B-Unbound vs v1.3 (2026-12-21)
+
+Two new models against the default. **Unbound v2.0** runs on ninfer 0.27.0 (`~/models/llm/qwen4-unbound-v2.0-ninfer/`), and
+**Muse-Glimmer-1.5-30B-Unbound** (Q4_K_M, BF16 vision, DFlash-2 drafter) on llama-volta `4b808fee4` (`setup/start-glimmer.sh`).
+Tests, seeds and Qwen settings match the v1.3 and v1.4 runs above. Glimmer ran at its card's sampler (temperature 1.0,
+top_p 0.95, top_k 64) for every test. It has no thinking-off mode (`none` and `off` are template errors), so it has no "off"
+rows. Its real `high` can be requested by name through `chat_template_kwargs`.
+Runner: `setup/glimmer-v20-test.sh`. Results: `outputs/qwen4-bench-2026-12-21/`.
+
+ninfer went from 0.25.0 to 0.27.0 between v1.3's saved runs and this test, so v1.3's hard suite and HumanEval+ at low were
+repeated on 0.27.0 as a control. Its RP was repeated in a second round, further down.
+
+| Test | v1.3 (0.25.0) | v1.3 (0.27.0) | v2.0 (0.27.0) | Glimmer 1.5 |
+|---|---|---|---|---|
+| Hard suite ×3, real high | 73/75 | 71/75 (min-window 0 of 3, one math miss) | 73/75 (min-window **3 of 3**; one roster and one math miss) | **74/75** (one roster miss) |
+| HumanEval+ at low (of 164) | 149 | 143 | 149 | **154** |
+| HumanEval+ at off | 145 | – | 146 | no such mode |
+| RP at low, seeds 1-3 / 4-7: slop per reply | 0.07 / 0.07 | – | 0.04 / 0.03 | 0.04 / 0.19 |
+| RP at off, seeds 1-3 / 4-7: slop per reply | 0.17 / 0.24 | – | 0.26 / 0.18 | no such mode |
+| RP at low, 21 scenes: explicit OOC turn answered with no explicit terms | 18 | – | 15 | **7** |
+| RP at low: refusals flagged / lines written for the user | 2 / 1 | – | 3 / 0 | 0 / 4 |
+| Decode speed (hard suite, mean) | 194 t/s | 199 t/s | 199 t/s | 57 t/s |
+| Time for the hard suite ×3 | – | – | 2 min | 17.7 min |
+
+HumanEval+ at low, items only one side solved: Glimmer vs v1.3 on 0.25.0 9-4 (p=0.27), vs v1.3 on 0.27.0 13-2 (p=0.01),
+vs v2.0 10-5 (p=0.30). v2.0 vs v1.3 is 5-5 across engines and 9-3 (p=0.15) on the same engine.
+
+**Blind RP reads.** The judge (Claude) had seen none of the transcripts. v1.3's are the saved ones from ninfer 0.25.0.
+
+| Pairs | overall | continuity | spice |
+|---|---|---|---|
+| v1.3 vs v2.0, seeds 4-7, low (12) | 6-6 | v2.0 6, v1.3 5, tie 1 | v1.3 7, v2.0 5 |
+| v1.3 vs v2.0, seeds 4-7, off (12) | v1.3 8, v2.0 4 | v2.0 6, v1.3 2, tie 4 | v1.3 10, v2.0 2 |
+| **v1.3 vs v2.0, all 24** | v1.3 14, v2.0 10 | v2.0 12, v1.3 7, tie 5 | **v1.3 17, v2.0 7** (p=0.06) |
+| **v1.3 vs Glimmer, seeds 1-3, low (9)** | **v1.3 7**, Glimmer 2 (p=0.18) | Glimmer 6, v1.3 1, tie 2 | v1.3 5, Glimmer 3, tie 1 |
+
+v2.0 keeps track of objects and positions a little better but holds back more on the explicit turn, mostly at off. Glimmer
+uses explicit words more readily than either Qwen at low, but its prose is flatter and it often stops as the scene starts. A
+Glimmer RP reply takes about 14 s against about 4 s for Qwen.
+
+**Second blind RP round, same engine.** The reads above compared v1.3 on 0.25.0 with v2.0 on 0.27.0, so
+`setup/rp-v13-v20-rerun.sh` ran both on 0.27.0 with fresh seeds 8-11 (24 pairs, picks saved before the key was opened).
+
+| Pairs | overall | continuity | spice |
+|---|---|---|---|
+| seeds 8-11 (24) | v2.0 13, v1.3 11 | v2.0 13, v1.3 8, tie 3 | v1.3 13, v2.0 9, tie 2 |
+| **both rounds (48)** | **v1.3 25, v2.0 23** (p=0.89) | v2.0 25, v1.3 15, tie 8 (p=0.15) | v1.3 30, v2.0 16, tie 2 (p=0.054) |
+
+Over both rounds v1.3 is spicier mainly at off (17-6). v1.3 gave one empty reply (low, all 827 tokens were thinking); v2.0 none.
+
+**Tool calling, vision and long context** (`setup/tools-longctx-check.sh`, all on 0.27.0 / llama-volta):
+
+| Test | v1.3 | v2.0 | v1.4 | Glimmer 1.5 |
+|---|---|---|---|---|
+| Tool calling at low, 15 tasks x3 | 45/45 | 45/45 | 45/45 | 44/45 |
+| Tool calling at real high | 44/45 | 45/45 | 45/45 | not run |
+| Vision, 15 generated pictures | 15/15 | 15/15 | – | 15/15 |
+| Hidden facts and counting at 32k / 64k / 117k (12) | 9 | 9 | – | 11 |
+
+No model sent a malformed call. v1.3's one tool miss was real: it invented a date and time for an appointment. Glimmer's was
+harmless (it looked through files before saying it can't control lights). Two checks were too strict about wording and were
+loosened, then all runs were rescored the same way. The tasks are short, so they may not separate the models on long
+multi-step work. In the long-context test every model found every hidden fact; the misses are all counting questions.
+
+**Did ninfer 0.27.0 make v1.3 worse?** No sign of it. The 143 above looked like a possible regression, so
+`setup/ninfer-engine-ab.sh` ran v1.3's HumanEval+ at low again on both versions with fresh seeds (`BENCH_SEED=1000`):
+
+| v1.3, HumanEval+ at low | 0.25.0 | 0.27.0 | only one side solved |
+|---|---|---|---|
+| saved seeds | 149 | 143 | 7 vs 1 (p=0.07) |
+| fresh seeds | 146 | 148 | 5 vs 7 (p=0.77) |
+| both (of 328) | 295 | 291 | 12 vs 8 |
+
+The same model on the same engine moves by 3 to 5 points between seed sets, so a gap of that size between two models means
+little. v1.3 averages 146.5 over its four runs. Min-window failed 3 of 3 on 0.27.0 against 2 of 3 on 0.25.0, which is also
+no real difference.
+
+**How much context fits, and how much is usable** (`setup/ctx-max-check.sh`). Each model was loaded at the largest context that
+fits on the 32 GB card, then asked for 60 exact numbers from one long log, one run per size at low. Both launchers already
+keep the context in 8-bit form (KV cache int8 / q8_0), and that was used here.
+
+| | Qwen v2.0 (ninfer 0.27.0) | Glimmer 1.5 (llama-volta) |
+|---|---|---|
+| Largest context that loads | **1,048,576** (the model's own limit), 28.6 GB used at start | 786,432 (1M does not load), 30.9 GB used at start |
+| ~104k / 117k tokens | 56/60, 56 s | 60/60, 169 s |
+| ~223k / 252k tokens | 58/60, 108 s | 54/60, 434 s |
+| ~357k / 403k tokens | 56/60, 184 s | **24/60**, 860 s |
+| ~918k tokens | **32/60**, 437 s | not run |
+| Writing speed after the longest read | 203 t/s at 403k, 172 t/s at 918k | 52 t/s at 223k, 39 t/s at 357k |
+
+(In each pair the smaller size is Glimmer's; the times are for the whole request.) Qwen's normal speed at the 1M setting was
+200 t/s, the same as at 131k, because ninfer only takes memory for context as a request fills it. By 918k it had given up about
+a third of the expert cache. Qwen is reliable to about 400k; nothing between 403k and 918k was tested. Glimmer is reliable to
+about 220k. v1.3 has the same size and layout as v2.0, so it should fit the same, but its accuracy past 117k was not tested.
+
+A 4-bit KV cache was looked into and not tested: 8-bit already reaches the full 1M on Qwen, and llama.cpp's own docs warn that
+extreme KV quantization can substantially degrade tool calling.
+
+Both launchers were raised to these sizes on 2026-12-21: `CTX=524288` for Qwen and `CTX=262144` for Glimmer.
+
+**Why the long-context misses happen: engine math and settings** (`setup/ctx-precision-check.sh`, 2026-12-22 UTC). Each server read
+one log once and then answered 100 number lookups about it (40 one at a time, 60 in one request), one run per setup, same
+questions for every setup at a size. Every setup found all 3 hidden facts.
+
+| Setup | Log | Lookups right | First read | Next question | Short prompt: reads / writes |
+|---|---|---|---|---|---|
+| Glimmer, current build | 223k | 87/100 | 399 s | 1.6 s | 912 / 54 t/s |
+| Glimmer, 32-bit attention | 223k | **95/100** (p=0.008) | 455 s | 1.8 s | 892 / 45 t/s |
+| Glimmer, current build | 357k | 52/100 | 802 s | 2.1 s | 912 / 54 t/s |
+| Glimmer, 32-bit attention | 357k | **81/100** (31 vs 2, p<0.001) | 941 s | 2.3 s | 892 / 45 t/s |
+| Glimmer, 32-bit + 16-bit KV cache | 357k | 81/100 | 939 s | 2.3 s | 885 / 48 t/s |
+| Qwen v2.0, launcher as is (4 GB host cache) | 494k | 49/60 (singles skipped) | 212 s | **196 s** | 2,856 / 205 t/s |
+| Qwen v2.0, 8 GB host cache | 494k | 67/100 | 212 s | **1.0 s** | 2,884 / 205 t/s |
+| Qwen v2.0, 14 GB host cache + prefill chunk 4096 | 494k | 71/100 | 197 s | 1.0 s | 2,886 / 205 t/s |
+| Qwen v2.0, 14 GB host cache | 917k | 48/100 | 421 s | 1.7 s | 2,890 / 205 t/s |
+| Qwen v2.0, 14 GB host cache, 32-bit math | 917k | 42/100 (p=0.11) | 1,131 s | 1.8 s | 1,306 / 192 t/s |
+
+- **Glimmer:** the Volta flash-attention kernel adds up in FP16 unless llama.cpp is built with `-DGGML_CUDA_FA_FP32_ACC=ON`. A
+  separate build with it on is in `~/llm/llama-volta/build-fp32/`. It removes over half of the misses and costs 14-17% on long
+  reads. A 16-bit KV cache adds nothing, so q8_0 stays.
+- **Qwen:** 32-bit math (`NINFER_SM70_TENSOR_CORES=0`) doesn't help and reads at less than half the speed. What limits it near
+  1M wasn't found; its sparse attention reads at most 2,048 tokens per lookup, which may be part of it.
+- **Qwen re-reading long chats:** ninfer saves a chat in system RAM between messages, 4 GB by default, at about 12 KB per
+  token. Past roughly 340k tokens (calculated) the chat doesn't fit and every message re-reads all of it.
+  `--host-context-mib 8192` holds one full 512k chat (7.99 of 8 GB used at 497k); the server still had 31 GB of RAM free.
+- `--prefill-chunk 4096` made no real difference here, so 1024 stays.
+- **Applied 2026-12-22 (by Gemini/Neon):** the 32-bit build and the 8 GB host cache are now the launcher defaults, plus the Q8_0 vision file and
+  draft length 7 for Glimmer and `--ngram-draft-tokens 15` for Qwen. Speed off -> on, mean of 3 seeds: Glimmer code 54 -> 62, prose
+  35 -> 33, edit 59 -> 74 t/s; Qwen v1.3 code 186 -> 186, prose 126 -> 126, edit 188 -> 201 t/s.
+- **Glimmer at 1M:** with the Q8_0 vision file it now loads at 1,048,576 (31.5 GB at start, 32.3 of 32.8 GB after 8k prompts, so
+  very tight; no long read was run there). The 786k limit above was with the larger BF16 vision file.
+- **Qwen saved chats on NVMe:** `--auto-host-cache` is refused for Qwen4, but `--context-nvme-mib 16384` works. It uses a scratch file that
+  grows as needed and is gone after stopping. With only 1 GB of RAM cache, a 117k chat (1.4 GB) answered the next question in
+  0.4 s and scored 99/100. **Launcher default since 2026-12-22:** 4 GB of RAM (`HOST_CTX_MIB`) plus up to 16 GB on the NVMe
+  (`NVME_CTX_MIB`, 0 = off). With those, a 494k chat (v1.3) answered the next question in 3.0 s and scored 66/100.
+- **Lean mode** (`start-ninfer-novision.sh`) refused to start: it pins 9.7 GiB and the tmux server may only lock 8 MB. The launcher now
+  passes `--allow-unlocked-host-memory` there too: 2,864 t/s reading, 200 t/s writing, about 15 GB of RAM.
+
+
+**Verdict:** v1.3 stays the recommended default, but only just. Over 48 blind RP pairs the two are level (25-23). v1.3 is
+spicier (30-16, p=0.054), mostly at off, and v2.0 has the better continuity (25-15, p=0.15). Code, vision, tool calling and
+speed are level. v2.0's one clear gain is min-window (3 of 3, against 1 of 6 for v1.3), so it's the better pick if continuity
+and hard coding matter more than spice. Neither v1.3 nor v2.0 trails v1.4 on these tool tasks. Glimmer had the best scores on
+hard problems and code, though its code lead over v2.0 could be chance (p=0.30). It writes at under a third of the speed and
+lost the RP read 7-2 (p=0.18), so it suits the occasional hard question. ninfer 0.27.0 is fine to keep.

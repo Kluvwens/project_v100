@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# (Re)start ninfer-serve (0.25.0, V100 build) with Inkling-2-Mini-Unbound v3.1 in tmux session "llm" on :8080.
+# (Re)start ninfer-serve (0.27.0, V100 build) with Inkling-2-Mini-Unbound v3.1 in tmux session "llm" on :8080.
 # The artifact is our exact repack of nokeepai's v3.1 NVFP4 checkpoint (setup/inkling2-to-gguf.sh, then
 # ninfer's inkling2_gguf recipe via setup/inkling2-ninfer-convert.sh), with Unsloth's DSpark drafter and BF16
 # vision tower: nothing re-quantized. Stop the 32 GB ComfyUI first (`tmux kill-session -t =comfy`).
@@ -16,7 +16,7 @@
 #   SPEC=none VISION=0 CTX=262144 LOOP=off bash start-inkling.sh
 set -euo pipefail
 
-BIN=${BIN:-$HOME/llm/ninfer-v100/ninfer-v100-linux-x64-0.25.0-rtx3090/ninfer-serve}
+BIN=${BIN:-$HOME/llm/ninfer-v100/ninfer-v100-linux-x64-0.27.0-rtx3090/ninfer-serve}
 MODEL=${1:-$HOME/models/llm/inkling2-unbound-ninfer/inkling2-mini-unbound-v31.ninfer}
 DFLASH2_DIR=${DFLASH2_DIR:-$HOME/models/llm/inkling2-unbound-ninfer/dflash2}
 DEVICE=${DEVICE:-1}

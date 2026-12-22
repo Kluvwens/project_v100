@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# (Re)start RustingStrata v1.7.0 in tmux session "llm" on :8080, LAN-visible.
+# (Re)start RustingStrata v1.8.7 in tmux session "llm" on :8080, LAN-visible.
 # Defaults to Qwen4-35B-A3B-Unbound (Q4_K_M + Q8_0 engram + mmproj-Q8_0) on the 32 GB V100,
 # 131k ctx, q8 KV, and MTP-2 (~103-127 t/s decode, ~1,989 t/s 22k prefill, 25.3 GiB VRAM).
 # Stop the 32 GB ComfyUI first (`tmux kill-session -t =comfy`): both won't fit in VRAM.

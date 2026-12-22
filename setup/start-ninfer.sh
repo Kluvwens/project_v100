@@ -1,32 +1,38 @@
 #!/usr/bin/env bash
-# (Re)start ashalliants/ninfer-3090 v0.25.0 (V100 build) in tmux session "llm" on :8080, LAN-visible.
+# (Re)start ashalliants/ninfer-3090 v0.27.0 (V100 build) in tmux session "llm" on :8080, LAN-visible.
 # Defaults to our converted Qwen4-35B-A3B-Unbound v1.3 (since 2026-12-11; v1.2 and v1.0 are archived in /mnt/hdd/llm/qwen4-unbound-v1.2/ and -v1/)
 # (Q4_K_M + Q5_K/Q6_K cap + Q8_0 engram + vision) on
-# the 32 GB V100: 131k ctx, INT8 KV, MTP-3, 100% of all 10,240 experts in VRAM (~28.4 GiB, 4.06 GiB
+# the 32 GB V100: 512k ctx, INT8 KV, MTP-3, 100% of all 10,240 experts in VRAM (~28.4 GiB, 4.06 GiB
 # free via elastic KV), --vision ready (~192 ms encode, 1.75 s total, ~24 GiB host RSS / 37 GiB free),
 # and the 20.35 GiB n-gram table read via O_DIRECT NVMe (NGRAM_RAM=0, ~143-158 t/s decode, ~1,985 t/s
 # 22k prefill; pass NGRAM_RAM=auto to hold the n-gram table in host RAM instead).
 # Stop the 32 GB ComfyUI first (`tmux kill-session -t =comfy`): both won't fit in VRAM.
 #
-# For the ultra-lean 6.5 GiB host-RAM / ~12 s boot mode (no vision), run:
+# For the lean ~15 GiB host-RAM / ~12 s boot mode (no vision), run:
 #   bash start-ninfer-novision.sh
 #
 # Usage:
 #   bash start-ninfer.sh [model.ninfer]
 #   DRAFT=2 bash start-ninfer.sh
+#   NGRAM_DRAFT=0 bash start-ninfer.sh      # disable n-gram copy drafting alongside MTP
+#   HOST_CTX_MIB=8192 bash start-ninfer.sh  # RAM for saved chats (fixed at startup, ~12.5 KiB per token)
+#   NVME_CTX_MIB=0 bash start-ninfer.sh     # saved chats in RAM only (default: up to 16 GB more in a scratch file on the NVMe)
 #   NGRAM_RAM=auto bash start-ninfer.sh
 #   VISION=0 bash start-ninfer.sh
 set -euo pipefail
 
-BIN=${BIN:-$HOME/llm/ninfer-v100/ninfer-v100-linux-x64-0.25.0-rtx3090/ninfer-serve}
+BIN=${BIN:-$HOME/llm/ninfer-v100/ninfer-v100-linux-x64-0.27.0-rtx3090/ninfer-serve}
 MODEL=${1:-$HOME/models/llm/qwen4-unbound-ninfer/qwen4-35b-a3b-unbound-q4km-vision.ninfer}
 DEVICE=${DEVICE:-1}
-CTX=${CTX:-131072}
+CTX=${CTX:-524288}
 KV=${KV:-int8}
 DRAFT=${DRAFT:-3}
+NGRAM_DRAFT=${NGRAM_DRAFT:-15}
 PREFILL_CHUNK=${PREFILL_CHUNK:-1024}
 NGRAM_RAM=${NGRAM_RAM:-0}
 VISION=${VISION:-1}
+HOST_CTX_MIB=${HOST_CTX_MIB:-4096}
+NVME_CTX_MIB=${NVME_CTX_MIB:-16384}
 EXTRA_ARGS=${EXTRA_ARGS:-}
 LOG=$HOME/llm/ninfer-server.log
 
@@ -40,20 +46,26 @@ fi
 MODE_ARGS=""
 if [ "$VISION" != "0" ]; then
     MODE_ARGS="--vision"
-    if [ "$MEMLOCK_OK" -eq 0 ]; then
-        MODE_ARGS="$MODE_ARGS --allow-unlocked-host-memory"
-    fi
 else
     MODE_ARGS="--partial-ram-residency"
+fi
+if [ "$MEMLOCK_OK" -eq 0 ]; then  # both modes pin more than the 8 MB the tmux server may lock
+    MODE_ARGS="$MODE_ARGS --allow-unlocked-host-memory"
 fi
 
 SPEC_ARGS=""
 if [ "$DRAFT" -gt 0 ] 2>/dev/null; then
     SPEC_ARGS="--spec mtp --draft-tokens $DRAFT --mtp-joint-acceptance --gdn-async-commit"
+    if [ "$NGRAM_DRAFT" -gt 0 ] 2>/dev/null; then
+        SPEC_ARGS="$SPEC_ARGS --ngram-draft-tokens $NGRAM_DRAFT"
+    fi
 fi
 
 ARGS="$MODEL $MODE_ARGS --host 0.0.0.0 --port 8080 --model-id qwen"
-ARGS="$ARGS --max-concurrency 1 --max-context $CTX --kv-capacity $CTX --kv-dtype $KV"
+ARGS="$ARGS --max-concurrency 1 --max-context $CTX --kv-capacity $CTX --kv-dtype $KV --host-context-mib $HOST_CTX_MIB"
+if [ "$NVME_CTX_MIB" -gt 0 ] 2>/dev/null; then  # grows as needed, removed at exit; ~/llm is on the NVMe even when the model is on the HDD
+    ARGS="$ARGS --context-nvme-mib $NVME_CTX_MIB --context-nvme-dir $HOME/llm"
+fi
 ARGS="$ARGS --prefill-chunk $PREFILL_CHUNK --ngram-ram-mib $NGRAM_RAM"
 ARGS="$ARGS --shared-expert-stream --gdn-head-map --moe-precast-input $SPEC_ARGS $EXTRA_ARGS"
 
@@ -73,7 +85,7 @@ for _ in $(seq 1 180); do  # 6 min: loads from the HDD take ~2-3 min
         exit 1
     fi
     if curl -sf http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
-        echo "ninfer-serve up: $MODEL ($MODE_ARGS, draft=$DRAFT)"
+        echo "ninfer-serve up: $MODEL ($MODE_ARGS, draft=$DRAFT, ngram_draft=$NGRAM_DRAFT, host_ctx=${HOST_CTX_MIB}MiB, nvme_ctx=${NVME_CTX_MIB}MiB)"
         exit 0
     fi
     sleep 2
