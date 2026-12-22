@@ -19,7 +19,9 @@ set -euo pipefail
 
 FP32_FA=${FP32_FA:-1}
 if [ -z "${BIN:-}" ]; then
-    if [ "$FP32_FA" != "0" ] && [ -x "$HOME/llm/llama-volta/build-fp32/bin/llama-server" ]; then
+    if [ "$FP32_FA" != "0" ] && [ -x "$HOME/llm/llama-dev/build-fp32/bin/llama-server" ]; then
+        BIN="$HOME/llm/llama-dev/build-fp32/bin/llama-server"  # llama-volta + our Q6_K patch, 2.7 % faster writing steps (setup/llm-speedup/README.md)
+    elif [ "$FP32_FA" != "0" ] && [ -x "$HOME/llm/llama-volta/build-fp32/bin/llama-server" ]; then
         BIN="$HOME/llm/llama-volta/build-fp32/bin/llama-server"
     else
         BIN="$HOME/llm/llama-volta/build/bin/llama-server"

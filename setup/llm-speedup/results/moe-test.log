@@ -1,0 +1,32 @@
+refusals: ok
+q4_k+q4_k        T=1  12 runs bit-identical; 8 entries vs FP64: normwise 1.66e-03, worst 3.23e-03; combine ok
+q4_k+q4_k        T=3  12 runs bit-identical; 9 entries vs FP64: normwise 1.66e-03, worst 3.15e-03; combine ok
+q4_k+q4_k        T=8  12 runs bit-identical; 9 entries vs FP64: normwise 1.69e-03, worst 2.98e-03; combine ok
+q4_k+q4_k        T=9  12 runs bit-identical; 9 entries vs FP64: normwise 1.70e-03, worst 2.91e-03; combine ok
+q4_k+q4_k        T=64 10 runs bit-identical; 9 entries vs FP64: normwise 1.69e-03, worst 3.00e-03; combine ok
+q4_k+q4_k        T=64 tensor cores vs exact FP64: normwise 2.15e-03
+q4_k+q4_k        T=1024 10 runs bit-identical; 9 entries vs FP64: normwise 1.71e-03, worst 2.87e-03; combine ok
+q4_k+q4_k        T=1024 tensor cores vs exact FP64: normwise 1.71e-03
+q4_k+q4_k        T=4608 10 runs bit-identical; 9 entries vs FP64: normwise 1.81e-03, worst 3.05e-03; combine ok
+q4_k+q4_k        T=4608 tensor cores vs exact FP64: normwise 1.81e-03
+q4_k+q4_k        CPU-served misses: 40 experts, bit-identical to the GPU
+offloaded_moe at [256, 2048, 512] top-8: ok
+== q4_k+q4_k exit 0
+FAIL: --only q6_k+q4_k matches none of the formats
+refusals: ok
+== q6_k+q4_k exit 1
+refusals: ok
+q4_k+q6_k        T=1  12 runs bit-identical; 8 entries vs FP64: normwise 1.71e-03, worst 2.97e-03; combine ok
+q4_k+q6_k        T=3  12 runs bit-identical; 9 entries vs FP64: normwise 1.70e-03, worst 3.36e-03; combine ok
+q4_k+q6_k        T=8  12 runs bit-identical; 9 entries vs FP64: normwise 1.73e-03, worst 2.65e-03; combine ok
+q4_k+q6_k        T=9  12 runs bit-identical; 9 entries vs FP64: normwise 1.73e-03, worst 2.81e-03; combine ok
+q4_k+q6_k        T=64 10 runs bit-identical; 9 entries vs FP64: normwise 1.69e-03, worst 2.97e-03; combine ok
+q4_k+q6_k        T=64 tensor cores vs exact FP64: normwise 1.85e-03
+q4_k+q6_k        T=1024 10 runs bit-identical; 9 entries vs FP64: normwise 1.91e-03, worst 2.94e-03; combine ok
+q4_k+q6_k        T=1024 tensor cores vs exact FP64: normwise 1.91e-03
+q4_k+q6_k        T=4608 10 runs bit-identical; 9 entries vs FP64: normwise 1.87e-03, worst 3.53e-03; combine ok
+q4_k+q6_k        T=4608 tensor cores vs exact FP64: normwise 1.87e-03
+q4_k+q6_k        CPU-served misses: 40 experts, bit-identical to the GPU
+offloaded_moe at [256, 2048, 512] top-8: ok
+== q4_k+q6_k exit 0
+UNIT-DONE

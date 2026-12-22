@@ -1,0 +1,13 @@
+llama-server up: /ho
+new seed 1 LOOKUP 60/60 at 97727 tokens, wrong [], 162s
+new seed 2 LOOKUP 60/60 at 97727 tokens, wrong [], 15s
+new seed 3 LOOKUP 60/60 at 97727 tokens, wrong [], 16s
+new seed 4 LOOKUP 60/60 at 97727 tokens, wrong [], 27s
+new seed 5 LOOKUP 60/60 at 97727 tokens, wrong [], 16s
+llama-server up: /ho
+old seed 1 LOOKUP 60/60 at 97727 tokens, wrong [], 176s
+old seed 2 LOOKUP 60/60 at 97727 tokens, wrong [], 16s
+old seed 3 LOOKUP 60/60 at 97727 tokens, wrong [], 15s
+old seed 4 LOOKUP 59/60 at 97727 tokens, wrong [(1758, 59, 187)], 20s
+old seed 5 LOOKUP 60/60 at 97727 tokens, wrong [], 17s
+ALL-DONE

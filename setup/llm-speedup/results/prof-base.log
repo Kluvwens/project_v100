@@ -1,0 +1,48 @@
+ninfer-serve up: /home/alara/models/llm/qwen4-unbound-ninfer/qwen4-35b-a3b-unbound-q4km-vision.ninfer (--vision --allow-unlocked-host-memory, draft=3, ngram_draft=15, host_ctx=4096MiB, nvme_ctx=16384MiB)
+24k read 8.96 s
+24k read 8.99 s
+24k read 8.94 s
+24k read 8.91 s
+24k read 9.0 s
+24k read 8.98 s
+span 23.90 s, GPU kernels busy 99.2 %, gaps > 0.2 ms: 18 totalling 138 ms, tiny gaps 64 ms, launches 25954
+ 45.0 %    10764 ms    319x    33743 us  void <unnamed>::gate_up_registers_kernel<<unnamed>::Dims<(int)2048, (int)512, (bool)0>, (ninfer::QType)34, (in
+ 16.4 %     3921 ms    226x    17350 us  void <unnamed>::down_kernel<<unnamed>::Dims<(int)2048, (int)512, (bool)0>, (ninfer::QType)34, (int)8>(MoeDispa
+  5.7 %     1366 ms    698x     1956 us  void cutlass::Kernel2<cutlass_70_tensorop_f16_s884gemm_relu_f16_128x128_tn_align8>(T1::Params)
+  5.2 %     1234 ms    224x     5511 us  void offloaded_moe::hmma::<unnamed>::marlin::gate_up_kernel<(ninfer::QType)35>(const __nv_bfloat16 *, MoeDispa
+  5.1 %     1227 ms    825x     1488 us  volta_fp16_s884gemm_fp16_128x128_ldg8_f2f_tn
+  4.4 %     1052 ms     54x    19473 us  void <unnamed>::wide_attention_hmma_quad_kernel<(int)16, (int)2, (bool)1>(const __nv_bfloat16 *, const signed 
+  3.9 %      942 ms   1853x      509 us  volta_fp16_s884gemm_fp16_128x128_ldg8_f2f_stages_32x1_tn
+  2.7 %      640 ms     68x     9405 us  void offloaded_moe::hmma::<unnamed>::down_q6_wide_kernel<(bool)0>(MoeDispatch, MoeExpertSource, offloaded_moe:
+  1.5 %      359 ms    470x      764 us  <unnamed>::stats_kernel(const __nv_bfloat16 *, const float *, const __nv_bfloat16 *, int, int, int, float, flo
+  1.3 %      321 ms    470x      683 us  volta_s884gemm_fp16_256x128_ldg8_tn
+  1.2 %      297 ms    898x      330 us  <unnamed>::collapse_f16_kernel(const __half *, const __half *, const float *, const float *, const float *, fl
+  1.1 %      264 ms    453x      583 us  <unnamed>::combine_inject_vec8_kernel(const __nv_bfloat16 *, const float *, const float *, const __nv_bfloat16
+  1.0 %      249 ms    318x      784 us  gated_delta_net::chunked::<unnamed>::volta_gdn_prepare_wy_wu_kernel(const __half *, const __nv_bfloat16 *, con
+  1.0 %      233 ms     48x     4862 us  void offloaded_moe::hmma::<unnamed>::marlin::gate_up_kernel<(ninfer::QType)34>(const __nv_bfloat16 *, MoeDispa
+  1.0 %      231 ms   2210x      104 us  void <unnamed>::finish_rows8_f16<(bool)0>(const __half *, int, int, float, const float *, const float *, __nv_
+  0.9 %      220 ms    318x      691 us  gated_delta_net::chunked::<unnamed>::volta_gdn_state_passing_kernel(const __half *, __half *, const __half *, 
+  0.9 %      204 ms    318x      640 us  gated_delta_net::chunked::<unnamed>::volta_gdn_chunk_output_kernel(const __half *, const __half *, const __hal
+  0.8 %      201 ms    344x      584 us  <unnamed>::projection_wide_hmma_kernel(const __nv_bfloat16 *, int, int, <unnamed>::Segments, float *)
+  0.6 %      149 ms   2228x       67 us  void <unnamed>::tokens_to_f16_warp<(int)8>(const __nv_bfloat16 *, int, __half *, float *)
+  0.6 %      140 ms    159x      880 us  volta_fp16_s884gemm_fp16_256x128_ldg8_f2f_tn
+  0.4 %      105 ms    159x      661 us  void causal_conv1d_prefill_vec8_kernel<CausalConvSplitOutput3<uint4, (int)256, (int)256, (int)512>>(const __nv
+  0.4 %      101 ms      6x    16815 us  ninfer::<unnamed>::gather_kernel(const ninfer::GatherCopy *, unsigned int, unsigned int)
+  0.4 %       92 ms    222x      414 us  <unnamed>::score_sm70_kernel(const __nv_bfloat16 *, const int *, const int *, const __nv_bfloat16 *, int, int,
+  0.3 %       75 ms    159x      475 us  void rmsnorm_warp_bf16x2_kernel<(RmsEpilogue)3, (int)512, (bool)0, (int)0>(const __nv_bfloat162 *, const __nv_
+  0.2 %       59 ms    426x      138 us  <unnamed>::tokens_to_f16_k4096(const __nv_bfloat16 *, int, __half *, float *)
+  0.2 %       56 ms    318x      176 us  void gated_delta_net::chunked::<unnamed>::volta_gdn_prepare_qk_kernel<(bool)1>(const __nv_bfloat16 *, const __
+  0.2 %       50 ms    903x       56 us  void <unnamed>::ggml_rows_to_f16<(ninfer::QType)9, (int)4>(const unsigned char *, int, int, __half *, float *)
+  0.2 %       48 ms    222x      217 us  <unnamed>::select_kernel(const float *, int, const int *, int, int *, int *)
+  0.2 %       44 ms    453x       98 us  <unnamed>::route_kernel(const float *, int, int, int, int *, float *, float *)
+  0.2 %       43 ms    321x      134 us  volta_fp16_s884gemm_fp16_64x64_ldg8_f2f_tn
+  0.2 %       41 ms    838x       49 us  <unnamed>::finish_rows8_f16_split(const __half *, int, int, int, float, const float *, const float *, __nv_bfl
+  0.1 %       33 ms    268x      125 us  <unnamed>::split_vector_kernel(const uint4 *, int, int, <unnamed>::SplitTargets)
+memcpy kind 1 2 0 ms
+memcpy kind 2 15 7 ms
+memcpy kind 8 66 3 ms
+[qwen4-35b-a3b] prefill-trace [0+12544]: run_call=3067.1ms dflash=0.0ms prefetch=0.0ms wait=1384.6ms after=4.2ms total=4459.7ms
+[qwen4-35b-a3b] prefill-trace [12544+12184]: run_call=3069.0ms dflash=0.0ms prefetch=0.0ms wait=1357.8ms after=3.7ms total=4430.5ms
+[qwen4-35b-a3b] prefill-trace [24728+5]: run_call=4.8ms dflash=0.0ms prefetch=0.0ms wait=12.7ms after=0.0ms total=17.6ms
+[qwen4-35b-a3b] prefill-trace last [24733+1]: before=0.0ms run_call=4.1ms sample=0.0ms wait=7.5ms cache=0.0ms lease=1.0ms vram=0.0ms total=12.7ms
+PROFILE-DONE

@@ -1,0 +1,17 @@
+llama-server up: /home/alara/models/llm/muse-glimmer-1.5-unb
+old
+  q1: 60/60 prompt 35262 56s
+LOOKUP 60/60 at 35262 tokens, wrong [], 56s
+old
+  q1: 60/60 prompt 97727 160s
+LOOKUP 60/60 at 97727 tokens, wrong [], 160s
+HARD_TOOLS 20/20, bad_calls=0, errs=0, 138.0s
+llama-server up: /home/alara/models/llm/muse-glimmer-1.5-unb
+new
+  q1: 60/60 prompt 35262 51s
+LOOKUP 60/60 at 35262 tokens, wrong [], 51s
+new
+  q1: 59/60 prompt 97727 144s
+LOOKUP 59/60 at 97727 tokens, wrong [(1758, 59, 187)], 144s
+HARD_TOOLS 20/20, bad_calls=0, errs=0, 140.5s
+ALL-DONE

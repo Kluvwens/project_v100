@@ -1,0 +1,40 @@
+diff --git a/src/ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.cu b/src/ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.cu
+index 0271f2e40..470b30ba8 100644
+--- a/src/ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.cu
++++ b/src/ops/offloaded_sparse_moe/cuda/expert_hmma_sm70.cu
+@@ -118,7 +118,8 @@ static int q6_rs_min_columns() {
+ bool serves(QType gate_up, QType down) noexcept {
+     const bool g = gate_up == QType::GGML_Q8_0 || gate_up == QType::GGML_Q4_K || gate_up == QType::GGML_Q5_K ||
+                    gate_up == QType::GGML_Q6_K;
+-    const bool d = down == QType::GGML_Q8_0 || down == QType::GGML_Q5_K || down == QType::GGML_Q6_K;
++    const bool d = down == QType::GGML_Q8_0 || down == QType::GGML_Q4_K || down == QType::GGML_Q5_K ||
++                   down == QType::GGML_Q6_K;
+     return g && d;
+ }
+ 
+@@ -2531,7 +2532,7 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const
+     const int narrow_dn = down == QType::GGML_Q6_K ? (q6_use_wide ? std::min(narrow, q6_min) : std::max(narrow, columns)) : narrow;
+     const bool narrow_gate_up = narrow_gu > 0 && (gate_up == QType::GGML_Q4_K || gate_up == QType::GGML_Q5_K ||
+                                                  gate_up == QType::GGML_Q6_K || (gate_up == QType::GGML_Q8_0 && q8_warp));
+-    const bool narrow_down = narrow_dn > 0 && (down == QType::GGML_Q5_K || down == QType::GGML_Q6_K ||
++    const bool narrow_down = narrow_dn > 0 && (down == QType::GGML_Q4_K || down == QType::GGML_Q5_K || down == QType::GGML_Q6_K ||
+                                            (down == QType::GGML_Q8_0 && q8_warp));
+     const auto max_tiles      = [&](int n, int cols, int limit) { // no job holds more than the call's columns
+         const int widest = std::min(limit, columns);
+@@ -2709,6 +2710,8 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const
+         };
+         if (down == QType::GGML_Q8_0) {
+             wide ? launch(marlin::down_kernel<QType::GGML_Q8_0, 32>, 32) : launch(marlin::down_kernel<QType::GGML_Q8_0, 16>, 16);
++        } else if (down == QType::GGML_Q4_K) {
++            wide ? launch(marlin::down_kernel<QType::GGML_Q4_K, 32>, 32) : launch(marlin::down_kernel<QType::GGML_Q4_K, 16>, 16);
+         } else if (down == QType::GGML_Q5_K) {
+             wide ? launch(marlin::down_kernel<QType::GGML_Q5_K, 32>, 32) : launch(marlin::down_kernel<QType::GGML_Q5_K, 16>, 16);
+         } else {
+@@ -2736,6 +2739,7 @@ void experts_qwen4_a3b(QType gate_up, QType down, const __nv_bfloat16* x, const
+                 launch_down<QType::GGML_Q8_0>(dispatch, source, record, job_records, flags, base, jobs, h_rows, outputs, stream, skip_down);
+             }
+             break;
++        case QType::GGML_Q4_K: launch_down<QType::GGML_Q4_K>(dispatch, source, record, job_records, flags, base, jobs, h_rows, outputs, stream, skip_down); break;
+         case QType::GGML_Q5_K: launch_down<QType::GGML_Q5_K>(dispatch, source, record, job_records, flags, base, jobs, h_rows, outputs, stream, skip_down); break;
+         default:
+             if (q6_wide) {

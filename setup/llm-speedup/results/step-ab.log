@@ -1,0 +1,9 @@
+base       code   58.35 ms/step (sd 0.32)  accepted/step 1.421   41.5 tok/s  runs [41, 38, 40, 48, 41, 40, 47, 37]
+base       prose  58.72 ms/step (sd 0.11)  accepted/step 1.130   36.3 tok/s  runs [35, 37, 34, 39, 34, 36, 37, 38]
+q6         code   56.64 ms/step (sd 0.16)  accepted/step 1.435   43.0 tok/s  runs [43, 45, 40, 42, 46, 41, 46, 39]
+q6         prose  56.52 ms/step (sd 0.12)  accepted/step 1.286   40.4 tok/s  runs [39, 40, 42, 37, 38, 39, 43, 44]
+all        code   56.20 ms/step (sd 0.16)  accepted/step 1.339   41.6 tok/s  runs [39, 39, 41, 42, 44, 42, 48, 39]
+all        prose  56.27 ms/step (sd 0.23)  accepted/step 1.356   41.9 tok/s  runs [36, 45, 42, 37, 47, 39, 44, 46]
+base2      code   58.58 ms/step (sd 0.21)  accepted/step 1.421   41.3 tok/s  runs [41, 38, 40, 47, 41, 40, 47, 37]
+base2      prose  58.72 ms/step (sd 0.13)  accepted/step 1.130   36.3 tok/s  runs [35, 37, 34, 39, 34, 36, 37, 38]
+ALL-DONE

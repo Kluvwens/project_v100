@@ -4,8 +4,8 @@
 # (Q4_K_M + Q5_K/Q6_K cap + Q8_0 engram + vision) on
 # the 32 GB V100: 512k ctx, INT8 KV, MTP-3, 100% of all 10,240 experts in VRAM (~28.4 GiB, 4.06 GiB
 # free via elastic KV), --vision ready (~192 ms encode, 1.75 s total, ~24 GiB host RSS / 37 GiB free),
-# and the 20.35 GiB n-gram table read via O_DIRECT NVMe (NGRAM_RAM=0, ~143-158 t/s decode, ~1,985 t/s
-# 22k prefill; pass NGRAM_RAM=auto to hold the n-gram table in host RAM instead).
+# and the 20.35 GiB n-gram table read via O_DIRECT NVMe (NGRAM_RAM=0, ~143-158 t/s decode, ~4,700 t/s
+# prefill; pass NGRAM_RAM=auto to hold the n-gram table in host RAM instead).
 # Stop the 32 GB ComfyUI first (`tmux kill-session -t =comfy`): both won't fit in VRAM.
 #
 # For the lean ~15 GiB host-RAM / ~12 s boot mode (no vision), run:
@@ -21,7 +21,8 @@
 #   VISION=0 bash start-ninfer.sh
 set -euo pipefail
 
-BIN=${BIN:-$HOME/llm/ninfer-v100/ninfer-v100-linux-x64-0.27.0-rtx3090/ninfer-serve}
+# Our 0.27.0 build: prompts read ~69 % faster than the release (setup/llm-speedup/README.md). Release: BIN=$HOME/llm/ninfer-v100/ninfer-v100-linux-x64-0.27.0-rtx3090/ninfer-serve
+BIN=${BIN:-$HOME/llm/ninfer-v100/ninfer-0.27.0-q4k-down/ninfer-serve}
 MODEL=${1:-$HOME/models/llm/qwen4-unbound-ninfer/qwen4-35b-a3b-unbound-q4km-vision.ninfer}
 DEVICE=${DEVICE:-1}
 CTX=${CTX:-524288}

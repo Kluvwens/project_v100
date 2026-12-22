@@ -1,0 +1,7 @@
+built
+test exit 0 ok 242 fail 0
+q6only     code   57.04 ms/step (sd 0.28)  accepted/step 1.435   42.7 tok/s  runs [43, 45, 40, 42, 46, 41, 46, 39]
+q6only     prose  57.01 ms/step (sd 0.16)  accepted/step 1.286   40.1 tok/s  runs [39, 40, 42, 37, 38, 39, 43, 43]
+q6-ub1024  code   57.16 ms/step (sd 0.20)  accepted/step 1.435   42.6 tok/s  runs [43, 45, 40, 42, 46, 41, 46, 39]
+q6-ub1024  prose  57.05 ms/step (sd 0.12)  accepted/step 1.286   40.1 tok/s  runs [39, 40, 42, 37, 37, 39, 43, 43]
+ALL-DONE
