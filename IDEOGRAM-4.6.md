@@ -365,7 +365,7 @@ through the node's own enhancer code, same benches and sampling (`setup/qwen35-e
   `~/.cache/magic-prompt-slots/` (T2I prompt 6,955 tokens = 1.0 GB, /video 969 tokens; 12 newest kept, key = model
   file + prompt text); later jobs restore it in 0.25 s (T2I) / 0.07 s (/video) instead of reading it (~3.5 s / 0.45 s).
   A llama-server build refuses slots saved by another one (HTTP 400). After the 2026-12-21 llama-volta rebuild every job
-  therefore read its prompt the slow way ("system prompt cache skipped" in the ComfyUI log). Since the 2026-12-22 audit
+  therefore read its prompt the slow way ("system prompt cache skipped" in the ComfyUI log). Since 2026-12-23 01:55 UTC
   the node reads it again and replaces the file, so a rebuild costs one slow job per prompt; nothing to delete by hand.
 - Measured on the live ComfyUIs, same prompts and seeds (bot graphs through test-graphs.py):
 
