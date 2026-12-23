@@ -234,6 +234,7 @@ To recheck correctness and speed against SDPA:
 | `start-comfy16.sh` | the same as `CARD=16 bash start-comfy.sh` (the bot's `small_start_script`) |
 | `restart-bot-when-idle.sh` | restart the bot (USR1) once it has no jobs and both ComfyUIs are idle |
 | `start-llm.sh <model.gguf>` | (re)start llama-server in tmux `llm` on :8080 with the V100 Qwen preset (its default, Qwen3.8-27B, was deleted 2026-12-22) |
+| `archive/` | finished one-off scripts whose models or nodes are gone (pDMD, Regenerate-2K and MOSS-heal tests, Qwen4 v1.0 to v1.3 swaps); kept for reference, not runnable |
 | `llm-test.py` | short and ~22k-token chat requests against :8080; prints server-side speeds |
 | `h3-test.py [w h secs [steps]]` | queue one H3 job through the API and report timing |
 | `run-h3-test.sh [w h secs [steps]]` | run `h3-test.py` while logging GPU/RAM/swap, then print peaks and the ComfyUI log |
