@@ -6,7 +6,6 @@
 import os
 import re
 import threading
-import time
 
 HOME = os.path.expanduser("~")
 src = open(os.path.join(HOME, "edit-timing.py")).read()

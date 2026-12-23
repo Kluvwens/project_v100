@@ -17,8 +17,6 @@ import json
 import os
 import random
 import re
-import subprocess
-import sys
 import time
 import urllib.request
 

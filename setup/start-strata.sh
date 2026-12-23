@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # (Re)start RustingStrata v1.8.7 in tmux session "llm" on :8080, LAN-visible.
-# Defaults to Qwen4-35B-A3B-Unbound (Q4_K_M + Q8_0 engram + mmproj-Q8_0) on the 32 GB V100,
-# 131k ctx, q8 KV, and MTP-2 (~103-127 t/s decode, ~1,989 t/s 22k prefill, 25.3 GiB VRAM).
+# No model on disk for it right now: its default, the Qwen4-35B-A3B-Unbound v1.0 GGUFs (Q4_K_M + Q8_0 engram + mmproj-Q8_0),
+# was deleted 2026-12-22. ninfer (start-ninfer.sh) is the engine in use. Measured with those files on the 32 GB V100: 131k ctx, q8 KV, and MTP-2 (~103-127 t/s decode, ~1,989 t/s 22k prefill, 25.3 GiB VRAM).
 # Stop the 32 GB ComfyUI first (`tmux kill-session -t =comfy`): both won't fit in VRAM.
 # Supports `--auto-unload` (set AUTO_UNLOAD=600) and `POST http://v100.local:8080/api/unload`.
 #
 # Usage:
 #   bash start-strata.sh [model.gguf]
-#   PLE=~/models/llm/qwen4-unbound/Qwen4-35B-A3B-Unbound-engram-Q8_0.gguf bash start-strata.sh
+#   PLE=engram.gguf MMPROJ=mmproj.gguf bash start-strata.sh model.gguf
 set -euo pipefail
 
 RS=${RS:-$HOME/.local/bin/rustingstrata}
-# The GGUFs live on the HDD since 2026-12-09 (~/models/llm/qwen4-unbound is a symlink to /mnt/hdd/llm/qwen4-unbound), so loads are slower; ninfer is the default engine.
 DIR=${DIR:-$HOME/models/llm/qwen4-unbound}
 MODEL=${1:-$DIR/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf}
 PLE=${PLE:-$DIR/Qwen4-35B-A3B-Unbound-engram-Q8_0.gguf}
@@ -39,7 +38,7 @@ rm -f "$HOME/llm/strata-server.log"
 tmux new -d -s llm "CUDA_DEVICE_ORDER=PCI_BUS_ID $RS serve $ARGS $EXTRA_ARGS 2>&1 | tee $HOME/llm/strata-server.log"
 
 for _ in $(seq 1 90); do
-    if ! tmux has-session -t llm 2>/dev/null; then
+    if ! tmux has-session -t =llm 2>/dev/null; then
         echo "RustingStrata exited early; last log lines:"
         tail -25 "$HOME/llm/strata-server.log"
         exit 1

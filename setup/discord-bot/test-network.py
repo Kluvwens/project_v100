@@ -330,6 +330,22 @@ async def main():
     ok("an H3 · Image job isn't taken as 'the loaded model'", bot.loaded_model() != "h3image")
     bot.last_image_model = "kroma"
     ok("...a 16 GB card model is", bot.loaded_model() == "kroma")
+    with open(bot.JOB_LOG, encoding="utf-8") as f:
+        logged = f.read()
+    for job_id, model, ran_on in ((24, "h3image", "big"), (25, "animaika", "big")):
+        j = make_job(job_id, model=model)
+        j.lane = ran_on
+        bot.log_job(j, "done", 1.0)
+        ok(f"...and stays it after a {model} job on the 32 GB card", bot.loaded_model() == "kroma")
+    bot.last_image_model = None
+    ok("...the same when read back from the job log", bot.loaded_model() != "h3image"
+       and bot.logged_jobs()[-1]["lane"] == "big")
+    j = make_job(26, model="animaika")
+    j.lane = "small"
+    bot.log_job(j, "done", 1.0)
+    ok("...until the 16 GB card runs another model", bot.loaded_model() == j.params["model"])
+    with open(bot.JOB_LOG, "w", encoding="utf-8") as f:  # the checks below read the log too
+        f.write(logged)
 
     # state.json from before the lanes: a job already in ComfyUI was on the 32 GB card; a waiting one gets its card
     with open(bot.STATE, "w", encoding="utf-8") as f:

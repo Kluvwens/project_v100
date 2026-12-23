@@ -12,13 +12,11 @@ servers (port 8080 makes the bot hold new video-lane jobs while it answers):
          -ngl 99 -c 16384 -fa on --port 8080 [--image-min-tokens N --image-max-tokens N]
 usage: ~/ComfyUI/venv/bin/python ideogram-edit-bench.py URL qwen|enhancer OUT.json [--look] [--hints] [--guards] [--seeds 1,2,3]
 """
-import base64
 import json
 import re
 import sys
 import time
 import urllib.request
-from io import BytesIO
 
 import numpy as np
 import torch

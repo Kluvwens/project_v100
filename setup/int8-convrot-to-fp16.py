@@ -7,7 +7,6 @@
 import json
 import sys
 
-import torch
 from comfy_kitchen.backends.eager.quantization import dequantize_int8_convrot_weight, dequantize_int8_simple
 from safetensors import safe_open
 from safetensors.torch import save_file

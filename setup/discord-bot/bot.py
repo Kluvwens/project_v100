@@ -297,30 +297,34 @@ def log_job(job, outcome, seconds=None, reason=None, **extra):
             _job_log_stat = (st.st_mtime_ns, st.st_size)
         except OSError:
             _job_log_stat = None
-    if job.kind == "image" and outcome == "done" and job.params["model"] not in graphs.NO_AUTO_MODELS:
+    if job.kind == "image" and outcome == "done" and auto_model(job.params["model"], job.lane):
         last_image_model = job.params["model"]
 
 
 last_image_model = None  # model of the last finished image job; read from jobs.jsonl on first use
 
 
+def auto_model(model, lane):
+    """Whether a job of this model leaves a model loaded that /imagine may pick by itself. Slow models (H3, the /edit
+    default) are never picked. With two cards only the image card's models are (an H3 · Image job would wait behind the
+    videos), and only when the job ran on that card, not when the big one took it over. lane None: logged before the lanes."""
+    home = home_lane("image", "animaika")
+    return model in graphs.ALL_MODELS and model not in graphs.NO_AUTO_MODELS and home_lane("image", model) == home \
+        and lane in (None, home)
+
+
 def loaded_model():
     """The image model the GPU will have loaded when a new job's turn comes: the newest queued or running image
     job's, else the last one that ran, else the config default. /imagine uses it when no model is picked."""
     global last_image_model
-    # slow models (H3, the /edit default) are never picked this way. With two cards only the image card's models
-    # are: an H3 · Image job would wait behind the videos on the big card
-    def auto(m):
-        return m in graphs.ALL_MODELS and m not in graphs.NO_AUTO_MODELS and \
-            home_lane("image", m) == home_lane("image", "animaika")
-
     for j in reversed(active() + queue):
-        if j.kind == "image" and auto(j.params["model"]):
+        if j.kind == "image" and auto_model(j.params["model"], j.lane):
             return j.params["model"]
     if last_image_model is None:
         last_image_model = next((r["params"]["model"] for r in reversed(logged_jobs()) if r["kind"] == "image"
-                                 and r["outcome"] == "done" and auto(r["params"].get("model"))), "")
-    if auto(last_image_model):
+                                 and r["outcome"] == "done"
+                                 and auto_model(r["params"].get("model"), r.get("lane"))), "")
+    if auto_model(last_image_model, None):
         return last_image_model
     return DEFAULTS.get("model", "animaika")
 

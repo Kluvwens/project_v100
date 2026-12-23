@@ -304,21 +304,26 @@ class EnhancerChat:
         path, url, t0 = os.path.join(SLOT_DIR, name), self.server.url, time.time()
         try:
             if os.path.exists(path):
-                r = _post(url + "/slots/0?action=restore", {"filename": name}, timeout=120, check=False)
-                os.utime(path)
-                log.info("Magic Prompt: system prompt restored (%s tokens) in %.2f s", r.get("n_restored"), time.time() - t0)
-            else:
-                _post(url + "/v1/chat/completions", {
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": "."}],
-                    "max_tokens": 1, "temperature": 0.0}, check=False)
-                tmp = "%s.tmp%d" % (key, self.server.port)  # both cards may save the same prompt at once
-                r = _post(url + "/slots/0?action=save", {"filename": tmp}, timeout=120, check=False)
-                os.replace(os.path.join(SLOT_DIR, tmp), path)
-                saved = sorted((os.path.join(SLOT_DIR, f) for f in os.listdir(SLOT_DIR) if f.endswith(".bin")),
-                               key=os.path.getmtime, reverse=True)
-                for old in saved[SLOT_KEEP:]:
-                    os.unlink(old)
-                log.info("Magic Prompt: system prompt read and saved (%s tokens) in %.2f s", r.get("n_saved"), time.time() - t0)
+                try:
+                    r = _post(url + "/slots/0?action=restore", {"filename": name}, timeout=120, check=False)
+                    os.utime(path)
+                    log.info("Magic Prompt: system prompt restored (%s tokens) in %.2f s", r.get("n_restored"),
+                             time.time() - t0)
+                    self.slot = key
+                    return
+                except RuntimeError as e:  # HTTP error: saved by another llama-server build. Read it again, replace the file
+                    log.warning("Magic Prompt: saved system prompt doesn't load (%s), reading it again", e)
+            _post(url + "/v1/chat/completions", {
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": "."}],
+                "max_tokens": 1, "temperature": 0.0}, check=False)
+            tmp = "%s.tmp%d" % (key, self.server.port)  # both cards may save the same prompt at once
+            r = _post(url + "/slots/0?action=save", {"filename": tmp}, timeout=120, check=False)
+            os.replace(os.path.join(SLOT_DIR, tmp), path)
+            saved = sorted((os.path.join(SLOT_DIR, f) for f in os.listdir(SLOT_DIR) if f.endswith(".bin")),
+                           key=os.path.getmtime, reverse=True)
+            for old in saved[SLOT_KEEP:]:
+                os.unlink(old)
+            log.info("Magic Prompt: system prompt read and saved (%s tokens) in %.2f s", r.get("n_saved"), time.time() - t0)
             self.slot = key
         except (OSError, ValueError, RuntimeError, KeyError) as e:  # the request below just reads it the slow way
             log.warning("Magic Prompt: system prompt cache skipped: %s", e)

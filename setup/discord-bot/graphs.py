@@ -64,7 +64,6 @@ ALL_MODELS = IMAGINE_MODELS
 # card ("big", :8188); every other image model fits the 16 GB card ("small", :8189), so pictures don't wait behind
 # videos and the two don't evict each other's models.
 BIG_FAMILIES = {"h3img", "h3image"}
-LANES = ("big", "small")
 
 
 def lane(kind, model=None):
@@ -113,6 +112,8 @@ IMAGINE_HINTS = {"qwen21base": "photo look unless you name a style", "qwen21": "
 def edit_model(prompt):
     """/edit with no model picked and Edit this: base Qwen, except background removal (redqw21 cuts out reliably)."""
     return EDIT_RGBA_MODEL if mw.QI21_RGBA_EDIT.search(prompt) else EDIT_MODEL
+
+
 REALISM_WARNING = ("⚠️ **Qwen 2.1** turns most prompts into realistic photos. Name a style (anime, watercolor…) "
                    "if you want something else.")
 SHAPES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 832),
@@ -249,8 +250,8 @@ STYLE_FITS = {"strong": ("stronger (Anima default, ~1.5x slower; H3: 12 steps), 
                          "strong"),
               "light": ("lighter: SnapRef v3, a light nudge toward the picture's look, faster", "light")}
 STYLE_GUIDANCE = {"fast": 9.0, "hires": 9.0, "full": 12.0}
-CHAR_AND_STYLE_CONFLICT ="SnapRef can't combine a character picture and a style picture in one image yet, so the style picture was skipped"
-VIDEO_SHAPES ={"landscape": (864, 480), "portrait": (480, 864)}
+CHAR_AND_STYLE_CONFLICT = "SnapRef can't combine a character picture and a style picture in one image yet, so the style picture was skipped"
+VIDEO_SHAPES = {"landscape": (864, 480), "portrait": (480, 864)}
 VIDEO_FRAMES = {5: 124, 10: 243, 20: 481}
 # /video seconds 20 (owner only, user's call 2026-12-07): MiniMaxH3ContextWindows, 124-frame windows, 39 overlap,
 # pyramid fuse, every Pika step sampled window by window (sequential_steps 6, carry 5 frames). Tested 2026-12-07
@@ -371,7 +372,7 @@ def image_magic(p, pictures=False):
 
 def image(p, anima_prefix=""):
     """p: model, prompt, negative, shape, quality, rating, seed, and for edits refs ([{file, size}], the ComfyUI input
-    names and (w, h) of 1-3 pictures), for Anima optionally character (ComfyUI input name of a character picture)
+    names and (w, h) of 1-6 pictures), for Anima optionally character (ComfyUI input name of a character picture)
     -> (API graph, note(s) for the user joined with "; ", or None)."""
     _, family, unet = ALL_MODELS[p["model"]]
     prompt, quality, negative = p["prompt"], p["quality"], p.get("negative") or ""

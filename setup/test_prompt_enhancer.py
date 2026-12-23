@@ -220,6 +220,40 @@ class PromptChecks(unittest.TestCase):
             node.EnhancerChat(server, 2048, 0.7, 20, 0.8)("SYSTEM", "idea", None, 1)
             self.assertEqual(calls, ["slots/0?action=restore", "v1/chat/completions"])
 
+    def test_system_prompt_cache_from_old_build(self):
+        """A slot file another llama-server build saved (HTTP 400 on restore) is replaced, so the next job restores."""
+        import tempfile
+        calls = []
+
+        def post(url, body, timeout=600, check=True):
+            calls.append(url.split("/", 3)[-1])
+            if "action=save" in url:
+                with open(os.path.join(slots, body["filename"]), "wb") as f:
+                    f.write(b"new")
+                return {"n_saved": 7000}
+            if "action=restore" in url:
+                with open(os.path.join(slots, body["filename"]), "rb") as f:
+                    if f.read() != b"new":
+                        raise RuntimeError("llama-server HTTP 400: Unable to restore slot")
+                return {"n_restored": 7000}
+            return {"choices": [{"message": {"content": "{}"}}], "usage": {"completion_tokens": 1}}
+        with tempfile.TemporaryDirectory() as slots, patch.object(node, "SLOT_DIR", slots), \
+                patch.object(node, "_post", side_effect=post):
+            server = types.SimpleNamespace(url="http://localhost:1", port=1, model_id="qwen3vl|1|2")
+            first = node.EnhancerChat(server, 2048, 0.7, 20, 0.8)
+            first("SYSTEM", "idea", None, 1)
+            path = os.path.join(slots, first.slot + ".bin")
+            with open(path, "wb") as f:
+                f.write(b"old build")
+            calls.clear()
+            node.EnhancerChat(server, 2048, 0.7, 20, 0.8)("SYSTEM", "idea", None, 1)
+            self.assertEqual(calls, ["slots/0?action=restore", "v1/chat/completions", "slots/0?action=save",
+                                     "v1/chat/completions"])
+            self.assertEqual(os.listdir(slots), [first.slot + ".bin"])
+            calls.clear()
+            node.EnhancerChat(server, 2048, 0.7, 20, 0.8)("SYSTEM", "idea", None, 1)
+            self.assertEqual(calls, ["slots/0?action=restore", "v1/chat/completions"])
+
     def test_short_mode(self):
         """Short rewrite: count tag from the prompt, unasked medium and writing taken out, never fails the job."""
         self.assertEqual(pe.count_tag("a skinny elderly man feeding pigeons"), "1boy")

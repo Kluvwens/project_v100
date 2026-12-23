@@ -11,8 +11,7 @@
 #   call). If passed, v100_fp16 limits it to the RoPE/adaLN ops; its fp8/int8/nvfp4 kernels don't compile on sm_70.
 ARGS=("$@")
 [[ ${#ARGS[@]} -eq 0 ]] && ARGS=(--fp16-unet)
-# Cards are pinned by UUID: the 16 GB card enumerates first (GPU 0), so plain indexes would swap them, and a slot
-# change can't move a job to the wrong card. Override: GPU=<uuid or index> PORT=<port> bash start-comfy.sh
+CARD=${CARD:-32}
 if [[ -L ~/ComfyUI/output && $(readlink ~/ComfyUI/output) == /mnt/hdd/* ]] && ! mountpoint -q /mnt/hdd; then
     echo "ComfyUI ($CARD): /mnt/hdd is not mounted (~/ComfyUI/output points there)"
     exit 1
@@ -22,7 +21,9 @@ if [[ -L ~/ComfyUI/input && ! -d ~/ComfyUI/input/ ]]; then
     echo "ComfyUI ($CARD): ~/ComfyUI/input points to $(readlink ~/ComfyUI/input), which doesn't exist"
     exit 1
 fi
-if [[ ${CARD:-32} == 16 ]]; then
+# Cards are pinned by UUID: the 16 GB card enumerates first (GPU 0), so plain indexes would swap them, and a slot
+# change can't move a job to the wrong card. Override: GPU=<uuid or index> PORT=<port> bash start-comfy.sh
+if [[ $CARD == 16 ]]; then
     GPU=${GPU:-GPU-17b166e3-ccc3-8371-2f2b-2e9185a98bee}
     PORT=${PORT:-8189}
     NAME=comfy16

@@ -2,7 +2,6 @@
 # phase-correlation shift vs the input (see qi21-shift-probe.py). "flip" uses the mirrored bookshop: if that also
 # moves left, the bias is in the model/code, not the picture's content.
 #   [SEEDS=8] ~/ComfyUI/venv/bin/python qi21-shift-stats.py [setup ...]
-import importlib.util
 import os
 import sys
 

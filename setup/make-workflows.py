@@ -968,7 +968,6 @@ def run(name, seed):
 
 
 if __name__ == "__main__":
-    import sys
     if len(sys.argv) > 2 and sys.argv[1] == "--run":
         run(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 42)
         sys.exit()
