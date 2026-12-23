@@ -164,7 +164,7 @@ To recheck correctness and speed against SDPA:
   - Cloned and built at `~/llm/llama-volta` using the fork's SM70 guide: CUDA 12.9, arch 70, CUDA graphs, no web UI.
   - The build took ~10 min. `cmake` and `ninja` come from the small venv `~/llm/tools`, so no sudo was needed.
   - OpenSSL wasn't found, so only llama.cpp's own HTTPS model downloads are disabled.
-- **Model:** bartowski `Qwen3.8-27B-Q4_K_M.gguf` (17.4 GB) at `~/models/llm/`. Its SHA-256 matches Hugging Face's.
+- **Model:** bartowski `Qwen3.8-27B-Q4_K_M.gguf` (17.4 GB) at `~/models/llm/`. Its SHA-256 matches Hugging Face's. **Deleted 2026-12-22** (user's call); `start-llm.sh` needs a model path until it is downloaded again.
 - **Start:** `bash ~/start-llm.sh [model.gguf]` runs it in tmux session `llm` on :8080 (LAN-visible).
   - It uses the fork's tested V100 32 GB preset: 131k context, batch/ubatch 4096, flash-attn, q8_0 KV cache.
   - Log: `~/llm/server.log`.
@@ -233,7 +233,7 @@ To recheck correctness and speed against SDPA:
 | `start-comfy.sh` | (re)start ComfyUI in tmux; extra args are passed through. `CARD=16` = the 16 GB card's one (:8189, tmux `comfy16`) |
 | `start-comfy16.sh` | the same as `CARD=16 bash start-comfy.sh` (the bot's `small_start_script`) |
 | `restart-bot-when-idle.sh` | restart the bot (USR1) once it has no jobs and both ComfyUIs are idle |
-| `start-llm.sh [model.gguf]` | (re)start llama-server in tmux `llm` on :8080 with the V100 Qwen preset |
+| `start-llm.sh <model.gguf>` | (re)start llama-server in tmux `llm` on :8080 with the V100 Qwen preset (its default, Qwen3.8-27B, was deleted 2026-12-22) |
 | `llm-test.py` | short and ~22k-token chat requests against :8080; prints server-side speeds |
 | `h3-test.py [w h secs [steps]]` | queue one H3 job through the API and report timing |
 | `run-h3-test.sh [w h secs [steps]]` | run `h3-test.py` while logging GPU/RAM/swap, then print peaks and the ComfyUI log |

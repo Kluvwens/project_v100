@@ -105,16 +105,12 @@ The bot starts each one on its own when a job for that card comes in. The script
 | Start or restart ComfyUI (32 GB card) | `ssh alara@v100.local "bash ~/start-comfy.sh"` |
 | Start or restart ComfyUI (16 GB card) | `ssh alara@v100.local "bash ~/start-comfy16.sh"` |
 | Stop ComfyUI | `ssh alara@v100.local "tmux kill-session -t =comfy"` (16 GB card: `-t =comfy16`; the `=` stops `comfy` from matching `comfy16`) |
-| Start the LLM — `llama-volta` (`Qwen3.8-27B`, ~50 t/s; updated `4b808fee4` w/ MTMD) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-llm.sh"` |
-| Start the LLM — `llama-volta` with **Muse-Glimmer-1.5-30B-Unbound** (our patched build since 2026-12-22, `Q4_K_M` + `Q8_0` vision + DFlash-2 `Q4_0` `n_max=7` + FP32 FA, ~63–80 t/s code/edit, 24.6 GiB VRAM @ 262k, model name `glimmer`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-glimmer.sh"` |
-| Start the LLM — `RustingStrata` v1.8.7 (`Qwen4-35B-A3B` GGUF, ~103–127 t/s, vision + `/api/unload`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-strata.sh"` |
+| Start the LLM — `llama-volta` with **Muse-Glimmer-1.5-30B-Unbound** (our patched build since 2026-12-22, on the boot SSD, `Q4_K_M` + `Q8_0` vision + DFlash-2 `Q4_0` `n_max=7` + FP32 FA, ~63–80 t/s code/edit, 24.6 GiB VRAM @ 262k, model name `glimmer`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-glimmer.sh"` |
 | Start the LLM — `ninfer-v100` v0.27.0 (`Qwen4-35B-A3B` Unbound **v1.3** `.ninfer`, current default, our patched build since 2026-12-22: reads ~4,700 t/s (see `setup/llm-speedup/README.md`), writes ~170–190 t/s, 23 s load, vision + `O_DIRECT` NVMe) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh"` |
-| Same, Unbound **v2.0** on NVMe (22 s load, new v2.0 `mmproj-Q8_0`, 28.5 GiB VRAM; ready for testing) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh ~/models/llm/qwen4-unbound-v2.0-ninfer/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
+| Same, Unbound **v2.0** from the HDD (~2–3 min load; moved there 2026-12-22, new v2.0 `mmproj-Q8_0`, 28.5 GiB VRAM; ready for testing) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh ~/models/llm/qwen4-unbound-v2.0-ninfer/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
 | Same, Unbound **v1.4** from the HDD archive (~2–3 min load; tested 2026-12-14, not adopted: RP leans v1.3, code level, better tool calling per its card) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh /mnt/hdd/llm/qwen4-unbound-v1.4/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
-| Same, Unbound **v1.2** from the HDD archive (~2–3 min load; default 12-10 to 12-11, level with v1.3 on RP) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh /mnt/hdd/llm/qwen4-unbound-v1.2/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
-| Same, Unbound **v1.0** from the HDD archive (~2–3 min load; better at code, see `QWEN4-UNBOUND-V10-V12.md`; v1.1 deleted 2026-12-10) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer.sh /mnt/hdd/llm/qwen4-unbound-v1/qwen4-35b-a3b-unbound-q4km-vision.ninfer"` |
 | Start the LLM — `ninfer-v100` lean text-only (no vision, ~15 GiB RAM, ~12 s boot) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-ninfer-novision.sh"` |
-| Start the LLM — `ninfer-v100` with **Inkling-2-Mini-Unbound v3.1** (exact build, ~100–148 t/s, vision, model name `inkling`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-inkling.sh"` |
+| Start the LLM — `ninfer-v100` with **Inkling-2-Mini-Unbound v3.1** (exact build, on the HDD since 2026-12-22, ~100–148 t/s, vision, model name `inkling`) | `ssh alara@v100.local "tmux kill-session -t =comfy; bash ~/start-inkling.sh"` |
 | Stop the LLM | `ssh alara@v100.local "tmux kill-session -t =llm"` (when swapping Qwen and Glimmer, wait about a minute before starting the other, or it may not get port 8080) |
 | Watch one live (Ctrl-B then D to leave it running) | `ssh -t alara@v100.local "tmux attach -t =comfy"` (or `=comfy16`, `llm`) |
 
@@ -130,7 +126,7 @@ The server has no thinking cap (user's call, 2026-12-11), because `--default-thi
 The bot treats the card as busy while a tmux session named `llm` or `benchllm` exists, also while the model is still loading, or while anything answers on `:8080`. Nothing stops a job the bot is already running: the commands above kill it with ComfyUI, so check `/queue` first.
 - **To give the card back, stop the tmux `=llm` session.** RustingStrata's `/api/unload` and `AUTO_UNLOAD` free the VRAM but keep `/health` answering, so jobs go on waiting. With `AUTO_UNLOAD`, the next chat request also loads the model again, even if ComfyUI has the card by then.
 
-RustingStrata accepts only the `v100.local` name (and localhost). If you reach the box by its IP address, start it with `ALLOWED_HOSTS=v100.local,<ip> bash ~/start-strata.sh`.
+RustingStrata has no model since 2026-12-22 (the Unbound v1.0 GGUF files were deleted): download one again before using `start-strata.sh`. RustingStrata accepts only the `v100.local` name (and localhost). If you reach the box by its IP address, start it with `ALLOWED_HOSTS=v100.local,<ip> bash ~/start-strata.sh`.
 
 ### ComfyUI updates and rollback
 

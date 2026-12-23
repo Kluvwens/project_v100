@@ -52,7 +52,7 @@ done
 rm -f "$LOG"
 tmux new -d -s llm "ulimit -l unlimited 2>/dev/null || true; LD_LIBRARY_PATH=/usr/local/cuda/lib64 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$DEVICE NINFER_SM70_TENSOR_CORES=1 $BIN $ARGS $EXTRA_ARGS 2>&1 | tee $LOG"
 
-for _ in $(seq 1 60); do
+for _ in $(seq 1 180); do  # 6 min: on the HDD since 2026-12-22, loads take ~2-3 min
     if ! tmux has-session -t =llm 2>/dev/null; then
         echo "ninfer-serve exited early; last log lines:"
         tail -25 "$LOG"

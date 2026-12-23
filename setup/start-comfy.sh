@@ -51,7 +51,9 @@ if [[ -f $LOG ]]; then
 fi
 # TORCHINDUCTOR_COMPILE_THREADS=1: v100_fp16's few fused kernels compile in-process instead of through a pool of
 # 12 workers that then stays resident (~0.5 GB RAM)
-tmux new -d -s "$NAME" "cd ~/ComfyUI && CUDA_VISIBLE_DEVICES=$GPU TORCHINDUCTOR_COMPILE_THREADS=1 venv/bin/python main.py --listen 0.0.0.0 --port $PORT ${EXTRA[*]} ${ARGS[*]} 2>&1 | tee $LOG"
+# prlimit --core=1: the kernel skips the crash dump. On 2026-12-22 Ubuntu's apport took 14 min to write a 19 GB one, and the
+# dead ComfyUI looked hung all that time (job 873). The error itself is still in the log.
+tmux new -d -s "$NAME" "cd ~/ComfyUI && CUDA_VISIBLE_DEVICES=$GPU TORCHINDUCTOR_COMPILE_THREADS=1 prlimit --core=1:1 venv/bin/python main.py --listen 0.0.0.0 --port $PORT ${EXTRA[*]} ${ARGS[*]} 2>&1 | tee $LOG"
 
 for _ in $(seq 1 60); do
     curl -s -o /dev/null -m 2 "http://127.0.0.1:$PORT/system_stats" && { echo "ComfyUI ($NAME, :$PORT) up with: ${ARGS[*]}"; exit 0; }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # (Re)start ashalliants/ninfer-3090 v0.27.0 (V100 build) in tmux session "llm" on :8080, LAN-visible.
-# Defaults to our converted Qwen4-35B-A3B-Unbound v1.3 (since 2026-12-11; v1.2 and v1.0 are archived in /mnt/hdd/llm/qwen4-unbound-v1.2/ and -v1/)
+# Defaults to our converted Qwen4-35B-A3B-Unbound v1.3 (since 2026-12-11; v1.2 and v1.0 were deleted 2026-12-22, v1.4 and v2.0 are in /mnt/hdd/llm/)
 # (Q4_K_M + Q5_K/Q6_K cap + Q8_0 engram + vision) on
 # the 32 GB V100: 512k ctx, INT8 KV, MTP-3, 100% of all 10,240 experts in VRAM (~28.4 GiB, 4.06 GiB
 # free via elastic KV), --vision ready (~192 ms encode, 1.75 s total, ~24 GiB host RSS / 37 GiB free),
