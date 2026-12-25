@@ -27,7 +27,7 @@ MODELS = {
     "moss": ("MOSS · SFT (best at text in images)", "moss", "moss_image_sft_fp16.safetensors"),
     # MOSS-Image Base, what SnapRef Moss v4 was trained on (2026-12-24, setup/snapref-moss-test.py): with SFT's 4-step
     # LoRA it keeps a character's outfit better than SFT at the same speed; full = the author's 28 steps, CFG 4
-    "mossbase": ("MOSS · Base (best for character pictures)", "moss", "moss_image_base_fp16.safetensors"),
+    "mossbase": ("MOSS · Base (best for 3+ character pictures)", "moss", "moss_image_base_fp16.safetensors"),
     "kromoss": ("MOSS · Kromoss (lodestones finetune)", "kromoss", "kromoss_fp16.safetensors"),
     # user's PornMaster Moss MIX V2 (2026-11-08): released as int8_convrot, decoded to fp16 with setup/int8_to_fp16.py;
     # SFT plus merged changes, so SFT's 4-step LoRA fits (6 s warm, more photo-real faces than SFT)
@@ -105,7 +105,7 @@ EDIT_MODELS = {"qwen21base": "base Qwen 2.1 (default, ~19 s; best with 1-2 pictu
 IMAGINE_HINTS = {"qwen21base": "photo look unless you name a style", "qwen21": "photo look unless you name a style",
                  "noctq": "photo look; full = CFG 3, negative works",
                  "omni": "photo look; uncensored; no full mode",
-                 "mossbase": "character + style pictures; up to 6 characters",
+                 "mossbase": "up to 6; also character + style together",
                  "h3": "plain sentences", "h3full": "plain sentences",
                  "h3chroma": "sentences or tags, illustrated, good anthro",
                  "h3image": "photos, paintings, text; weak anthro",
@@ -267,7 +267,7 @@ ANIMA_PICTURES_MAX = "the Anima models take 3 pictures at most, so the rest were
 # girl's uniform and hair clip); "stitch" (side by side in one reference, the node's documented way) keeps both.
 # Since 2026-12-16 "group" = SnapRef v3 two_characters ("two"); the older side-by-side stitch stays as "stitch".
 PICTURE_LAYOUTS = {"same": ("same character (other angles) or same style (default)", "separate"),
-                   "group": ("different characters (MOSS up to 6, Anima 2): one per picture; say who is where and their outfit", "two"),
+                   "group": ("different characters (Anima 2, MOSS up to 6): one per picture; say who is where and their outfit", "two"),
                    "stitch": ("different characters side by side (older; sometimes better for furry pairs)",
                               "stitch")}
 # SnapRef "strength (log)" for style mode: 0 = as trained (set from the 2026-11-29 multi-picture test)

@@ -1584,8 +1584,8 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
 
 @bot.tree.command(description="Make an image. Optional: model, shape, quality, character or style picture, lora, seed")
 @app_commands.describe(prompt="What to draw. Anima models like danbooru tags; Krea 2 and MOSS like plain sentences.",
-                       character="Anima / MOSS: a character to draw (looks + outfit). Prompt = just the scene. "
-                                 "Best: MOSS Base",
+                       character="A character to draw (looks + outfit); prompt = the scene. 1-2: Anima. 3-6 or with style: "
+                                 "MOSS Base",
                        character_fit="Anima only: how to follow the picture (default SnapRef v3: looks + exact outfit)",
                        style="Copy this picture's art style: Anima, H3 or MOSS Base (~1 min; also with character)",
                        style_fit="With style: stronger (default on Anima + MOSS) or lighter. H3: stronger = 12 steps",
@@ -1595,7 +1595,7 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
                        picture_4="A fourth picture (MOSS only)",
                        picture_5="A fifth picture (MOSS only; 5-6 different characters can be iffy)",
                        picture_6="A sixth picture (MOSS only; 5-6 different characters can be iffy)",
-                       pictures="With picture_2-6: same character (default) or different ones (MOSS 6, Anima 2)",
+                       pictures="With picture_2-6: same character (default) or different ones (Anima 2, MOSS 6)",
                        model="Empty = the loaded one (no wait). Anima: anime/furry. Krea 2, Qwen 2.1: realistic. "
                              "MOSS: text",
                        shape="Image shape (default square)",
@@ -2525,14 +2525,14 @@ def help_text(channel, topic=None):
         return (
             "**Character picture** (`/imagine character`, Anima or MOSS): add a picture of a character and write only the "
             "scene; looks and outfit come from the picture. More pictures: `picture_2` to `picture_6`.\n"
-            "- **MOSS · Base** is the best at it (~10 s; full = 28 steps, ~1 min): plain sentences (`An anime illustration "
-            "of one young woman in a cafe, holding a cup`). **MOSS · PornMaster** also works well.\n"
-            "- **Anima**: tags (`1girl, solo, sitting, cafe`), ~10 s. `character_fit` **loose** lets the outfit change; "
-            "the **art style from model/prompt** choices don't copy the picture's art style.\n"
-            "- **Different characters**: one per picture, set `pictures` to *different characters*. MOSS takes 6 (5-6 can be iffy): give the "
-            "count, then each one's place *and outfit*, or clothes swap (`exactly three characters: on the left a woman in a "
-            "navy coat, in the middle a fox man in a green cape, …`). Anima takes 2 (`1girl, 1boy, walking`); if they "
-            "blend, try *side by side*.\n\n"
+            "- **1-2 characters: Anima** (fast ~10 s, full ~35 s looks best). Tags: `1girl, solo, sitting, cafe`. "
+            "`character_fit` **loose** lets the outfit change; the **art style from model/prompt** choices don't copy the "
+            "picture's art style.\n"
+            "- **3-6 characters, or a character + a style picture: MOSS · Base** (~10 s, full ~1 min; 5-6 can be iffy). "
+            "Plain sentences: give the count, then each one's place *and outfit*, or clothes swap (`exactly three characters: "
+            "on the left a woman in a navy coat, in the middle a fox man in a green cape, …`).\n"
+            "- **Different characters**: one per picture, and set `pictures` to *different characters*. If two blend on "
+            "Anima (`1girl, 1boy, walking`), try *side by side*.\n\n"
             "**Style picture** (`/imagine style`): copies a picture's art style while you write the subject and scene.\n"
             "- On **Anima** it's a nudge; `style_fit` **stronger** (default) may borrow bits of the picture's character.\n"
             "- **MOSS · Base** takes it **together with `character`**: `stronger` (default) shows clearly, ~1 min (always `full`).\n"

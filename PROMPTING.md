@@ -94,7 +94,7 @@ and may copy held props. Pose words like "looking up" are weaker on both.
 - **Text in images:** put it in quotes in a sentence. `\n` or real line breaks control line layout.
 - The guide's negative is `nsfw, worst quality, bad anatomy, watermark, jpeg artifact`, but the bot's 4/8-step
   LoRAs run at CFG 1, so no negative prompt applies (MOSS · Base at `full` runs CFG 4 and uses it).
-- **With a `character` picture** (SnapRef Moss v4, best on MOSS · Base): plain sentences about the scene; looks and outfit
+- **With a `character` picture** (SnapRef Moss v4; pick MOSS · Base for 3-6 characters or character + style, Anima for 1-2): plain sentences about the scene; looks and outfit
   come from the picture. Name the medium and the head count ("An anime illustration of one young woman alone in…"), then the
   framing, action, place and light. For furry characters say what they are ("one anthropomorphic fox man").
 - **Several characters (up to 6):** give the count, then for each one a place, who they are, **their outfit** and an action
