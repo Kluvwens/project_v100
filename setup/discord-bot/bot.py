@@ -247,7 +247,7 @@ def describe(job):
         elif p["model"] in graphs.H3_STYLE_MODELS and "style" in have:
             ref = f" · style transfer ({graphs.h3_style_steps(p)} steps)"
         magic = " + Magic Prompt" if graphs.image_magic(p, pictures=bool(have & {"character", "style"})) else ""
-        return f"{label}{lora}{magic} · {graphs.quality_text(p)} · {p['shape']}{rating}{ref} · seed {p['seed']}"
+        return f"{label}{lora}{magic} · {graphs.quality_text(p, have)} · {p['shape']}{rating}{ref} · seed {p['seed']}"
     if job.kind == "song":
         has_cover = bool(p.get("cover")) or any(k == "cover" for k, _, _ in job.uploads)
         plan = p.get("plan") or ("melody" if has_cover else "full")
@@ -372,7 +372,7 @@ def speed_key(kind, p, pending=()):
                 p.get("quality") == "high", p.get("lora") == "eros")
     if kind == "song":
         return kind, p.get("seconds"), p.get("plan"), bool(p.get("cover")) or "cover" in pending
-    return (kind, p.get("model"), p.get("quality"), len(refs),
+    return (kind, p.get("model"), "full" if graphs.moss_full(p, pending) else p.get("quality"), len(refs),
             any(p.get(k) or k in pending for k in ("character", "style")))
 
 
@@ -1235,7 +1235,9 @@ def can_steal(job):
     """True if an idle 32 GB card may run this queued 16 GB-card job: only short fast jobs (<= 2 edit refs) so a
     newly-arrived video never waits behind a multi-minute hi-res edit."""
     return (job.ready and job.kind == "image" and not job.prompt_id and lane_of(job) == "small"
-            and job.params.get("quality") == "fast" and len(job.params.get("refs") or []) <= 2
+            and job.params.get("quality") == "fast"
+            and not graphs.moss_full(job.params, [k for k, _, _ in job.uploads])  # 28 steps, ~1 min
+            and len(job.params.get("refs") or []) <= 2
             and job.params.get("model") not in graphs.NO_AUTO_MODELS)
 
 
@@ -1600,7 +1602,7 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
                              "MOSS: text",
                        shape="Image shape (default square)",
                        quality="fast (default), full or hi-res (H3 · Image: 2 MP, hi-res 4 MP)",
-                       negative="Things to avoid. Only used at full quality by Anima models and NoctQ.",
+                       negative="Things to avoid. Only used at full quality by Anima models, NoctQ and MOSS Base.",
                        rating="Anima models only: how spicy (default safe; safe still often comes out NSFW)",
                        lora="Extra LoRA. Furry: Qwen 2.1. rdbt: MOSS SFT/PornMaster. Realism: Ideogram 4.6. Else skipped",
                        magic_prompt=IMAGE_MAGIC_HELP,
@@ -1633,10 +1635,18 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
         return await answer(interaction, f"I don't know the quality \"{clip(picked_quality, 40)}\". Pick one from the "
                                          "`quality` list.")
 
+    extras = [a for a in (picture_2, picture_3, picture_4, picture_5, picture_6) if a]
+    # the Anima models take 3 pictures and 2 different characters at most
+    many = len(extras) > 2 or bool(character and pictures == "group" and len(extras) > 1)
+
     def takes_pictures(m):
-        """Can this model use the attached character / style pictures?"""
+        """Can this model use all the attached character / style pictures?"""
+        if m in models and many and models[m][1] == "anima":
+            return False
         if character:
             return m in models and (graphs.supports_both(m) if style else graphs.supports_character(m))
+        if many:
+            return m == "mossbase"
         return m in models and models[m][1] == "anima"  # style alone: Anima is the quick one, the others on request
 
     if model is None and quality in graphs.OWNER_QUALITIES:
@@ -1649,14 +1659,15 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
             model = DEFAULTS.get("model", "animaika")
         if (character or style) and not takes_pictures(model):
             # a character picture needs an Anima or MOSS model: the default one if it fits, else animaika
-            # (both pictures: MOSS Base)
+            # (both pictures, or more than Anima takes: MOSS Base)
             default = DEFAULTS.get("model", "animaika")
-            model = default if takes_pictures(default) else "mossbase" if character and style else "animaika"
+            model = default if takes_pictures(default) else "mossbase" if many or (character and style) else "animaika"
             loaded = False
         # Discord hides optional options under "+N optional", so say what there is
         which = ", the one that's loaded" if loaded else ""
         if (character or style) and not loaded and takes_pictures(model):
             which = (" (character + style together needs it)" if character and style
+                     else " (the Anima models take 3 pictures or 2 different characters at most)" if many
                      else " (a character picture needs an Anima or MOSS model)" if character
                      else " (fast default for style; pick H3 · Pika for full style transfer)")
         hint = f" ({graphs.IMAGINE_HINTS[model]})" if model in graphs.IMAGINE_HINTS else ""
@@ -1684,7 +1695,6 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
         ack += f"\n-# `magic_prompt` was skipped: {why}." if why else ""
     uploads = []
     main = "character" if character else "style"
-    extras = [a for a in (picture_2, picture_3, picture_4, picture_5, picture_6) if a]
     if character or style:
         skipped = graphs.CHARACTER_SKIPPED if character else graphs.STYLE_SKIPPED
         ok_model = graphs.supports_character(model) if character else graphs.supports_style(model)
@@ -1701,7 +1711,7 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
                 ack += f"\n-# {graphs.ANIMA_PICTURES_MAX[0].upper()}{graphs.ANIMA_PICTURES_MAX[1:]}."
                 extras = extras[:2]
             if style and graphs.supports_both(model) and quality != "full":
-                params["quality"] = "full"  # stored, so the time estimate and Again fit
+                # not stored as "full": another model picked in the menu under the result would then run at full too
                 ack += "\n-# A style picture on MOSS · Base always runs at `full` (28 steps, ~1 min); fewer steps barely show it."
             # extras fill picture_2 first, whichever of the two options they came in
             both = [("style", style)] if character and style else []
@@ -2506,7 +2516,8 @@ def help_text(channel, topic=None):
             "Leave `model` empty to use the one that's already loaded: switching models takes extra time. "
             "The `model` list marks it as \"loaded, no wait\".\n\n"
             "**Quality**: **fast** is the default. **full** gives Anima models their real finetune style and makes the "
-            "negative prompt work (Qwen 2.1: 25 steps instead of 8; NoctQ: CFG 3, negative works too; Omni: always 8). "
+            "negative prompt work (Qwen 2.1: 25 steps instead of 8; NoctQ: CFG 3, negative works too; Omni: always 8; MOSS · Base: "
+            "28 steps, negative works too). "
             "**hi-res** renders at 1.5x size (Anima, Krea 2 and Qwen 2.1; H3 · Image: 4 MP instead of 2).\n\n"
             f"{graphs.REALISM_WARNING}\n"
             f"Qwen 2.1 also auto-enhances short prompts ({graphs.mw.QI21_SHORT_WORDS} words or less, no quotes); write "

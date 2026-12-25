@@ -143,12 +143,12 @@ IDEO_MP = {"fast": 1, "full": 2, "hires": 4}
 IDEO_EDIT_MP = {"fast": 1, "full": 2, "hires": 2}
 
 
-def quality_text(p):
-    """The quality as the job lines show it: H3 · Image's and Ideogram's are sizes."""
+def quality_text(p, pending=()):
+    """The quality as the job lines show it: H3 · Image's and Ideogram's are sizes. pending: as in moss_full."""
     family = ALL_MODELS.get(p.get("model"), (None, None))[1]
     if family == "h3image":
         return f"{H3IMAGE_MP.get(p['quality'], 2)} MP"
-    if moss_full(p):
+    if moss_full(p, pending):
         return "full"
     if family == "ideogram":
         return f"{(IDEO_EDIT_MP if p.get('refs') else IDEO_MP).get(p['quality'], 1)} MP"
@@ -249,9 +249,10 @@ def supports_both(model):
     return model == "mossbase"
 
 
-def moss_full(p):
-    """MOSS Base's 28-step recipe: at full quality, and always with a style picture (4 steps hardly show the style)."""
-    return p.get("model") == "mossbase" and (p.get("quality") == "full" or bool(p.get("style")))
+def moss_full(p, pending=()):
+    """MOSS Base's 28-step recipe: at full quality, and always with a style picture (4 steps hardly show the style).
+    pending: keys of attachments that aren't in the params yet (a queued job's pictures are added when it runs)."""
+    return p.get("model") == "mossbase" and (p.get("quality") == "full" or bool(p.get("style")) or "style" in pending)
 
 
 def h3_style_steps(p):
@@ -286,6 +287,8 @@ STYLE_FITS = {"strong": ("stronger (Anima + MOSS default; Anima ~1.5x slower; H3
                          "strong"),
               "light": ("lighter: a light nudge toward the picture's look (faster on Anima)", "light")}
 STYLE_GUIDANCE = {"fast": 9.0, "hires": 9.0, "full": 12.0}
+NEGATIVE_IGNORED = ("the negative prompt only works at full quality on the Anima models, NoctQ and MOSS · Base, so it was "
+                    "ignored")
 CHAR_AND_STYLE_CONFLICT = ("a character and a style picture together only work with MOSS · Base, so the style picture "
                            "was skipped")
 VIDEO_SHAPES = {"landscape": (864, 480), "portrait": (480, 864)}
@@ -472,7 +475,7 @@ def image(p, anima_prefix=""):
         if (mw.QI21_RGBA_EDIT if refs else mw.QI21_RGBA_ASK).search(prompt):
             notes.append("H3 can't make transparent backgrounds; pick a Qwen 2.1 model for that")
         if negative:
-            notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+            notes.append(NEGATIVE_IGNORED)
         g["noise"]["inputs"]["noise_seed"] = p["seed"]
         g["save"]["inputs"]["filename_prefix"] = "discord/img"
         return _api(g), "; ".join(notes) or None
@@ -495,7 +498,7 @@ def image(p, anima_prefix=""):
         if (mw.QI21_RGBA_EDIT if refs else mw.QI21_RGBA_ASK).search(prompt):
             notes.append("Ideogram can't make transparent backgrounds; pick a Qwen 2.1 model for that")
         if negative:
-            notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+            notes.append(NEGATIVE_IGNORED)
         for n in g.values():
             for key in ("seed", "noise_seed"):
                 if key in n["inputs"]:
@@ -516,7 +519,7 @@ def image(p, anima_prefix=""):
             if mw.QI21_RGBA_ASK.search(prompt):
                 notes.append("H3 can't make transparent backgrounds; pick a Qwen 2.1 model for that")
             if negative:
-                notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+                notes.append(NEGATIVE_IGNORED)
             g["noise"]["inputs"]["noise_seed"] = p["seed"]
             g["save"]["inputs"]["filename_prefix"] = "discord/img"
             return _api(g), "; ".join(notes) or None
@@ -544,7 +547,7 @@ def image(p, anima_prefix=""):
         if (mw.QI21_RGBA_EDIT if refs else mw.QI21_RGBA_ASK).search(prompt):
             notes.append("H3 can't make transparent backgrounds; pick a Qwen 2.1 model for that")
         if negative:
-            notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+            notes.append(NEGATIVE_IGNORED)
         g["noise"]["inputs"]["noise_seed"] = p["seed"]
         g["save"]["inputs"]["filename_prefix"] = "discord/img"
         return _api(g), "; ".join(notes) or None
@@ -671,9 +674,9 @@ def image(p, anima_prefix=""):
     if family in MOSS_FAMILIES:
         moss_pictures(g, p)
     if hires and family in ("moss", "kromoss"):
-        notes.append("MOSS models have no hi-res mode, so this is the standard render")
-    elif negative and not (family == "anima" and quality == "full"):
-        notes.append("the negative prompt only works with Anima models and NoctQ at full quality, so it was ignored")
+        notes.append("MOSS models have no hi-res mode, so this is the standard size")
+    if negative and not (family == "anima" and quality == "full"):
+        notes.append(NEGATIVE_IGNORED)
     if "latent" in g:
         w, h = SHAPES[p["shape"]]
         if hires and family == "qwen21":  # Qwen 2.1 renders 2K natively, so hi-res is just a bigger canvas

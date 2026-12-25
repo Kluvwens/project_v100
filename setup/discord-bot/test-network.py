@@ -841,8 +841,49 @@ async def main():
     p_none = await imagine_params(character="PIC", style="PIC")
     p_ab = await imagine_params(model="animaika", character="PIC", style="PIC")
     ok("/imagine character + style: fine on MOSS Base at full (also picked when no model is given), else refused",
-       p_mb.get("model") == "mossbase" and p_mb.get("quality") == "full" and p_mb.get("ref_layout") == "two" and p_mb.get("style_fit") == "strong"
+       p_mb.get("model") == "mossbase" and G.quality_text(p_mb, ["style"]) == "full" and p_mb.get("ref_layout") == "two" and p_mb.get("style_fit") == "strong"
        and p_none.get("model") == "mossbase" and p_ab == {} and p_ms == {})
+    # 2026-12-25: no model given and more pictures than Anima takes -> MOSS Base, whatever Anima model is loaded
+    three = dict(character="PIC", picture_2="PIC", picture_3="PIC")
+    with patch.object(bot, "loaded_model", lambda: "novafurry"):
+        p_6 = await imagine_params(**three, picture_4="PIC", picture_5="PIC", picture_6="PIC")
+        p_3g = await imagine_params(**three, pictures="group")
+        p_3 = await imagine_params(**three)
+        p_3st = await imagine_params(**three, pictures="stitch")
+        p_2g = await imagine_params(character="PIC", picture_2="PIC", pictures="group")
+        p_s4 = await imagine_params(style="PIC", picture_2="PIC", picture_3="PIC", picture_4="PIC")
+        p_s3 = await imagine_params(style="PIC", picture_2="PIC", picture_3="PIC")
+        p_own = await imagine_params(model="animaika", **three, picture_4="PIC")
+    with patch.object(bot, "loaded_model", lambda: "moss"):
+        p_sft = await imagine_params(**three, picture_4="PIC")
+        p_sfts = await imagine_params(style="PIC", picture_2="PIC", picture_3="PIC", picture_4="PIC")
+    ok("/imagine without a model: 4+ pictures or 3+ different characters go to MOSS Base",
+       [p.get("model") for p in (p_6, p_3g, p_s4, p_sfts)] == ["mossbase"] * 4)
+    ok("/imagine without a model: what the loaded model can take stays on it, a picked model is kept",
+       [p.get("model") for p in (p_3, p_3st, p_2g, p_s3, p_own, p_sft)] == ["novafurry"] * 4 + ["animaika", "moss"])
+    # a style picture on MOSS Base is a 28-step job, also while the picture still waits in job.uploads or after the menu
+    p_st = await imagine_params(model="mossbase", style="PIC")
+    ok("MOSS Base style: the picked quality is stored, so the menu's next model doesn't run at full",
+       p_st.get("quality") == "fast")
+    base = {"prompt": "a cafe", "shape": "square", "seed": 1, "quality": "fast"}
+    def queued(model, pictures=(), **kw):
+        j = make_job(70)
+        j.params.clear()
+        j.params.update(base, model=model, **kw)
+        j.uploads = [(k, k + ".png", "/nowhere") for k in pictures]
+        j.ready, j.prompt_id, j.lane = True, None, "small"
+        return j
+    ok("the 32 GB card doesn't take MOSS Base style jobs, but still takes fast ones",
+       not bot.can_steal(queued("mossbase", ["style"])) and not bot.can_steal(queued("mossbase", style="s.png"))
+       and bot.can_steal(queued("mossbase", ["character"])) and bot.can_steal(queued("animaika", ["style"])))
+    ok("time estimates: MOSS Base style counts as full, queued or logged",
+       bot.speed_key("image", {**base, "model": "mossbase"}, ["style"])
+       == bot.speed_key("image", {**base, "model": "mossbase", "style": "s.png"})
+       == bot.speed_key("image", {**base, "model": "mossbase", "style": "s.png", "quality": "full"})
+       != bot.speed_key("image", {**base, "model": "mossbase", "character": "a.png"}))
+    ok("a queued MOSS Base style job shows full", "· full ·" in bot.describe(queued("mossbase", ["style"])))
+    _, n_neg = G.image({**mp, "quality": "hires", "negative": "hat"})
+    ok("MOSS hi-res says the negative prompt was ignored too", G.NEGATIVE_IGNORED in n_neg and "hi-res" in n_neg)
 
     for tp in (discord.ChannelType.text, discord.ChannelType.private):
         a = interaction_for()

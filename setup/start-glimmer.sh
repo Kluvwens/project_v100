@@ -58,7 +58,12 @@ elif [ "$SPEC" != "none" ] && [ "$SPEC" != "dflash2" ]; then
     exit 2
 fi
 
+# whatever serves :8080 now; Mistral 5's 45 GiB of pinned RAM takes some seconds after the kill to come back
+OLD=$(ss -Htlnp 'sport = :8080' | grep -oP 'pid=\K[0-9]+' | sort -u || true)
 tmux kill-session -t =llm 2>/dev/null || true
+for pid in $OLD; do
+    for _ in $(seq 1 120); do [ -d "/proc/$pid" ] || break; sleep 0.5; done
+done
 for _ in $(seq 1 40); do
     ss -Htln 'sport = :8080' | grep -q . || break
     sleep 0.5

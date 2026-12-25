@@ -172,7 +172,7 @@ After any update, check that the ComfyUI log shows `[v100_fp16] MiniMax H3: fp32
 | Settings (limits, admins, default model) | `ssh -t alara@v100.local "nano ~/discord-bot/config.toml"`, then restart it |
 | Last 10 jobs | `ssh alara@v100.local "tail -10 ~/discord-bot/jobs.jsonl"` |
 | Jobs that failed or couldn't be posted | `ssh alara@v100.local "grep -E '\"outcome\": \"(failed\|undelivered)\"' ~/discord-bot/jobs.jsonl \| tail"` |
-| Test the network-drop handling (no Discord, no GPU) | `ssh alara@v100.local "rm -rf ~/bot-test; mkdir ~/bot-test && cp ~/discord-bot/{bot,graphs,comfy,media,test-network}.py ~/discord-bot/config.toml ~/bot-test/ && cd ~/bot-test && ~/discord-bot/venv/bin/python test-network.py; rm -rf ~/bot-test"` |
+| Test the network-drop handling (no Discord, no GPU) | `ssh alara@v100.local "rm -rf ~/bot-test; mkdir ~/bot-test && cp ~/discord-bot/{bot,graphs,comfy,media,test-network,test-graphs}.py ~/discord-bot/config{,.example}.toml ~/bot-test/ && cd ~/bot-test && ~/discord-bot/venv/bin/python test-network.py; rm -rf ~/bot-test"` |
 
 In Discord: `/pause` and `/resume` (owner only). `/character_adapter` (owner only) sets what `/imagine character` uses by default: SnapRef v1a (default), SnapRef v2a (strict) or the old Ref Adapter. Anyone can pick per job with `/imagine character_fit` (scene = v1a, strict = v2a). `/queue` shows what's waiting, and `/cancel 12` cancels job #12. React with 🗑️ to a result to delete it.
 

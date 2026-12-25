@@ -8,6 +8,7 @@ diffusion_models/kromoss_fp16.safetensors	10164655440	2026-10-28
 diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors	20958205608	2026-10-28
 diffusion_models/minimax_h3_image_pruned_fp8_scaled.safetensors	20967101288	2026-11-10
 diffusion_models/minimax_h3_ref2va_pruned_fp8_scaled.safetensors	20958205608	2026-10-28
+diffusion_models/moss_image_base_fp16.safetensors	10164655440	2026-12-25
 diffusion_models/moss_image_sft_fp16.safetensors	10164655440	2026-10-28
 diffusion_models/noctQUncensoredRealismBuiltOn_v40Base_fp8.safetensors	7250959200	2026-11-02
 diffusion_models/novaFurryAM_v30_fp16.safetensors	4182532032	2026-10-28
@@ -48,6 +49,8 @@ loras/snapref_v2a.safetensors	381821960	2026-11-11
 loras/snapref_v2s_pre1.safetensors	543395968	2026-11-29
 loras/snapref_v3.safetensors	763737160	2026-12-16
 loras/Style_transfer_merge_latetame2.safetensors	193871296	2026-12-05
+snapref_moss/isnetis.onnx	176069933	2026-12-25
+snapref_moss/snapref_moss_v4.safetensors	2906824000	2026-12-25
 text_encoders/qwen_3_06b_base_fp16.safetensors	1192134784	2026-10-28
 text_encoders/qwen3.5_9b_fp8_gptq.safetensors	9867057624	2026-10-28
 text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors	15687142551	2026-10-28
