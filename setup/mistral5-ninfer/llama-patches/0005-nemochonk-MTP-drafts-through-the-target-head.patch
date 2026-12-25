@@ -1,0 +1,69 @@
+From 76aed9bafd7f416e7ffc51fe8693b1dbc05a0b2d Mon Sep 17 00:00:00 2001
+From: x <x@localhost>
+Date: Wed, 23 Dec 2026 16:10:59 +0000
+Subject: [PATCH 5/5] nemochonk: MTP drafts through the target head
+
+---
+ src/llama-context.cpp    |  4 ++++
+ src/models/nemochonk.cpp | 15 +++++++++++++--
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0e8027c33..69183c087 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -262,6 +262,10 @@ llama_context::llama_context(
+         cparams.ctx_other = params.ctx_other;
+     }
+ 
++    if (model.arch == LLM_ARCH_NEMOCHONK && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.output == nullptr) {
++        cparams.ctx_other = params.ctx_other; // drafts through the target's output matrix
++    }
++
+     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH ||
+             ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) &&
+              params.ctx_type == LLAMA_CONTEXT_TYPE_MTP)) {
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 432628c93..c4c6716c9 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -2,6 +2,9 @@
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <cstdlib>
++#include <cstring>
++
+ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
+@@ -87,8 +90,11 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
+     const int64_t n_stream = hparams.dsv4_hc_mult;
+ 
+     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
+-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+     const auto nf = nextn_flags(ml);
++    // an MTP-only file repeats the target's output matrix: LLAMA_MTP_SHARE_TARGET_IO=head drafts through the target's instead
++    const char * share_io = std::getenv("LLAMA_MTP_SHARE_TARGET_IO");
++    const bool share_head = nf.trunk && share_io && (std::strcmp(share_io, "head") == 0 || std::strcmp(share_io, "output") == 0);
++    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, share_head ? TENSOR_NOT_REQUIRED | TENSOR_SKIP : 0);
+     if (nf.trunk && !ml.load_mtp) {
+         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
+     }
+@@ -230,7 +236,12 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
+     }
+     cb(x, "result_norm", -1);
+     res->t_embd = x;
+-    res->t_logits = build_lora_mm(model.output, x);
++    auto * head = model.output;
++    if (head == nullptr) {
++        // while the memory is measured there is no target yet: the embedding has the same shape
++        head = cparams.ctx_other ? llama_get_model(cparams.ctx_other)->output : model.tok_embd;
++    }
++    res->t_logits = build_lora_mm(head, x);
+     cb(res->t_logits, "result_output", -1);
+ }
+ 
+-- 
+2.43.0
+

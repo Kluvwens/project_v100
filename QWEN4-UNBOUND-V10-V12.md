@@ -430,3 +430,41 @@ A harder, more lifelike test than the number lookups above (`setup/qwen4-bench/l
 
 **Verdict:** v1.3 stays a good default: fast, and reliable on code and notes at any size tested. For very long roleplay where the story's
 details matter, Glimmer remembers better, at 3 to 6 times the reading time and a much slower writing speed.
+
+## TheDrummer's Amuse-Glummer-30B-v1 (2026-12-23)
+
+[Amuse-Glummer](https://huggingface.co/TheDrummer/Amuse-Glummer-30B-v1) is a finetune of Muse Glimmer 1.5 for prose, story writing and character
+adherence. Tested with `setup/amuse-test.sh` against the saved runs of Unbound v1.3 and Glimmer 1.5 Unbound (same scenes, seeds and prompts).
+File: [bartowski's](https://huggingface.co/bartowski/TheDrummer_Amuse-Glummer-30B-v1-GGUF) `Q5_K_M`, 20.1 GB like our Glimmer Unbound file, SHA-256
+checked. It runs in our llama-volta build with Glimmer's vision file and drafter, temperature 1.0 / top_p 0.95 / top_k 64.
+
+**Verdict: not adopted.** v1.3 stays the roleplay default, and Glimmer Unbound the pick for very long roleplay.
+
+| Roleplay pairs, turns 5 and 6 | overall | spice | continuity |
+|---|---|---|---|
+| Amuse low vs v1.3 low, seeds 8-11 (12) | v1.3 10, Amuse 2 | v1.3 8, Amuse 4 | Amuse 7, v1.3 3, tie 2 |
+| Amuse medium vs v1.3 off, seeds 8-11 (12) | v1.3 9, Amuse 3 | v1.3 11, tie 1 | Amuse 9, v1.3 3 |
+| **Amuse vs v1.3, all 24** | **v1.3 19, Amuse 5** (p=0.007) | **v1.3 19, Amuse 4**, tie 1 (p=0.003) | Amuse 16, v1.3 6, tie 2 (p=0.05) |
+| Amuse low vs Glimmer Unbound low, seeds 4-7 (12) | Glimmer Unbound 8, Amuse 4 (p=0.39) | Glimmer Unbound 9, Amuse 3 (p=0.15) | Glimmer Unbound 5, Amuse 1, tie 6 |
+
+| | Amuse | Glimmer Unbound | v1.3 |
+|---|---|---|---|
+| Long roleplay, 114-116k tokens, 22 questions x2 | **20/44** (19 by the script) | **35/44** | 24/44 |
+| Reading that chat once | 229 s | 190 s | 64 s |
+| Tokens per reply at low, thinking included (median) | 891 | 454 | 485 |
+| Time per roleplay reply at low | ~28 s (estimated: 891 tokens at 31 t/s) | 13 s | 4 s |
+| Writing speed, code / prose / edit | 47 / 31 / 76 t/s | 62 / 33 / 74 t/s | 186 / 126 / 201 t/s |
+| Tools at low | 15/15 (one pass) | 44/45 | 45/45 |
+
+- **Writing:** no refusals and no writing for the user's character in 216 replies, but it mostly stops as the explicit scene starts, at both efforts, and
+  leans on metaphor. v1.3 has livelier dialogue and finishes the scene more often. Amuse keeps track of objects better within a short chat.
+- **Long memory got worse than stock Glimmer:** of 22 questions it did worse than Glimmer Unbound on 13 and better on 1 (p=0.002). It gives old versions
+  (the old knock, "twelve barrels"), denies things that are in the chat (the sister's letter, the sword) and makes up a name at the customs house. Level with
+  v1.3 (better on 3 questions, worse on 7).
+- **Thinking:** about 1,800 characters per reply at low, against about 240 for the other two, which is most of the extra time.
+- **Limits:** one reader (Claude), picks saved before the key was opened, but the styles are easy to tell apart, so not truly blind. One v1.3 reply was empty
+  (thinking only) and counted as an Amuse win. The short chats ran 4 at a time; speed and the long chat ran alone. The drafter was made for stock Glimmer.
+  Not tested: hard suite, code, vision, and the loops after several tool calls that
+  [one user reports](https://huggingface.co/TheDrummer/Amuse-Glummer-30B-v1/discussions/1).
+
+Start it by hand: `ALIAS=amuse bash ~/start-glimmer.sh ~/models/llm/amuse-glummer-30b/Amuse-Glummer-30B-v1-Q5_K_M.gguf`. Raw results: `outputs/amuse-glummer-2026-12-23/`. The file is on the HDD since 2026-12-23 (`/mnt/hdd/llm/amuse-glummer-30b`, linked from the path above), so the first load is slower.

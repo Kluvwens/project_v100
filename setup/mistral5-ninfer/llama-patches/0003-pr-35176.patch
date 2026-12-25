@@ -1,0 +1,67 @@
+From 97d99bd4c65e0328c28375cf6888caa125f80b7a Mon Sep 17 00:00:00 2001
+From: x <x@localhost>
+Date: Wed, 23 Dec 2026 15:46:14 +0000
+Subject: [PATCH 3/5] pr 35176
+
+---
+ src/llama-graph.cpp      | 7 ++++---
+ src/llama-graph.h        | 3 ++-
+ src/models/nemochonk.cpp | 2 +-
+ 3 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 9a115c043..076ba5ad4 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3681,7 +3681,8 @@ ggml_tensor * llm_graph_context::build_attn(
+         ggml_tensor * v_mla, // TODO: remove
+             float     kq_scale,
+             int       il,
+-        ggml_tensor * mask) const {
++        ggml_tensor * mask,
++            int64_t   n_kv_max) const {
+     GGML_ASSERT(v_mla == nullptr);
+ 
+     if (inp->self_k_rot[il]) {
+@@ -3727,9 +3728,9 @@ ggml_tensor * llm_graph_context::build_attn(
+     }
+ 
+     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
+-    const auto & kv_rows = inp->self_attn_mask.rows;
++    auto * kv_rows = mask ? nullptr : inp->self_attn_mask.rows;
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
++    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
+             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+     cb(cur, "kqv_out", il);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 36680e459..51c95e005 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1454,7 +1454,8 @@ struct llm_graph_context {
+             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
+                   float   kq_scale,
+                     int   il,
+-            ggml_tensor * mask = nullptr) const;
++            ggml_tensor * mask = nullptr,
++                int64_t   n_kv_max = 0) const;
+ 
+     llm_graph_input_attn_k  * build_attn_inp_k() const;
+ 
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index de7b9fa1d..432628c93 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -313,7 +313,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
+     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+     auto * mask = build_indexer_mask(inp, x, il);
+-    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
++    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask, mask ? hparams.indexer_top_k : 0);
+ }
+ 
+ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+-- 
+2.43.0
+

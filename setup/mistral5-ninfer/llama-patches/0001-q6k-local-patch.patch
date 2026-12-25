@@ -1,0 +1,40 @@
+From a04d30d2c3640b1b6e75d8fe2310f1066f900bdd Mon Sep 17 00:00:00 2001
+From: x <x@localhost>
+Date: Wed, 23 Dec 2026 15:46:14 +0000
+Subject: [PATCH 1/5] q6k local patch
+
+---
+ ggml/src/ggml-cuda/mmq-config.cuh | 3 +++
+ ggml/src/ggml-cuda/mmq.cuh        | 2 +-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-config.cuh b/ggml/src/ggml-cuda/mmq-config.cuh
+index f8de67b65..313db8e78 100644
+--- a/ggml/src/ggml-cuda/mmq-config.cuh
++++ b/ggml/src/ggml-cuda/mmq-config.cuh
+@@ -142,6 +142,9 @@ static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_conf
+     if (type == GGML_TYPE_Q4_K && (J == 16 || (J == 8 && arch == GGML_CUDA_CC_VOLTA))) {
+         return { type, 128, 1, 64, J, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, fallback };
+     }
++    if (type == GGML_TYPE_Q6_K && J == 8 && arch == GGML_CUDA_CC_VOLTA) {
++        return { type, 128, 1, 64, J, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, fallback };
++    }
+     if (arch == GGML_CUDA_CC_VOLTA && type == GGML_TYPE_Q6_K && J >= 48) {
+         return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
+     }
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 18ac3ce8c..a38e49396 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1142,7 +1142,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+     }
+     // One block per SM underfills the 64-row Q4_K kernel on Volta and Turing.
+     // Keep full-K requests, expert routing and wide matrices on their usual paths.
+-    if constexpr (type == GGML_TYPE_Q4_K && J <= 16) {
++    if constexpr ((type == GGML_TYPE_Q4_K && J <= 16) || (type == GGML_TYPE_Q6_K && J == 8)) {
+         if (!args.force_full_k && !args.ids_dst && ntzw == 1 && args.ntj == 1 && config.I == 64 &&
+                 (cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_TURING) && ntiles_dst < 3*nsm) {
+             nblocks_stream_k = std::min(nwork, nsm * (cc == GGML_CUDA_CC_VOLTA ? 3 : 2));
+-- 
+2.43.0
+
