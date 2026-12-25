@@ -25,6 +25,9 @@ MODELS = {
     "wulver": ("Krea 2 · Wulver v0.5", "krea", "Wulver_v0.5_fp8_e4m3fn.safetensors"),
     "kroma": ("Krea 2 · Kroma v0.3.1", "krea", "kroma-v0.3.1-turbo-opd_fp8_scaled.safetensors"),
     "moss": ("MOSS · SFT (best at text in images)", "moss", "moss_image_sft_fp16.safetensors"),
+    # MOSS-Image Base, what SnapRef Moss v4 was trained on (2026-12-24, setup/snapref-moss-test.py): with SFT's 4-step
+    # LoRA it keeps a character's outfit better than SFT at the same speed; full = the author's 28 steps, CFG 4
+    "mossbase": ("MOSS · Base (best for character pictures)", "moss", "moss_image_base_fp16.safetensors"),
     "kromoss": ("MOSS · Kromoss (lodestones finetune)", "kromoss", "kromoss_fp16.safetensors"),
     # user's PornMaster Moss MIX V2 (2026-11-08): released as int8_convrot, decoded to fp16 with setup/int8_to_fp16.py;
     # SFT plus merged changes, so SFT's 4-step LoRA fits (6 s warm, more photo-real faces than SFT)
@@ -102,6 +105,7 @@ EDIT_MODELS = {"qwen21base": "base Qwen 2.1 (default, ~19 s; best with 1-2 pictu
 IMAGINE_HINTS = {"qwen21base": "photo look unless you name a style", "qwen21": "photo look unless you name a style",
                  "noctq": "photo look; full = CFG 3, negative works",
                  "omni": "photo look; uncensored; no full mode",
+                 "mossbase": "character + style pictures; up to 6 characters",
                  "h3": "plain sentences", "h3full": "plain sentences",
                  "h3chroma": "sentences or tags, illustrated, good anthro",
                  "h3image": "photos, paintings, text; weak anthro",
@@ -144,6 +148,8 @@ def quality_text(p):
     family = ALL_MODELS.get(p.get("model"), (None, None))[1]
     if family == "h3image":
         return f"{H3IMAGE_MP.get(p['quality'], 2)} MP"
+    if moss_full(p):
+        return "full"
     if family == "ideogram":
         return f"{(IDEO_EDIT_MP if p.get('refs') else IDEO_MP).get(p['quality'], 1)} MP"
     return p["quality"]
@@ -207,31 +213,61 @@ CHARACTER_FITS = {
 CHARACTER_ADAPTER = "snapref3"
 TWO_NEEDS_V3 = "two characters need SnapRef v3, so v3 was used"
 TWO_MAX = ("SnapRef v3 takes two characters at most, so the 3 pictures were put side by side (v2a) instead")
-CHARACTER_SKIPPED = "the character picture only works with the Anima models, so it was skipped"
+CHARACTER_SKIPPED = "the character picture only works with the Anima and MOSS models, so it was skipped"
 # H3 · Pika and H3 · 20 steps also support /imagine style: (1-frame Ref2VA + Ashmotv Style Transfer latetame2 LoRA,
 # tested 2026-12-04, outputs/h3-style-2026-12-04/index.html; at the bot's ~2 MP (1760x1184) 2026-12-05, warm:
 # Pika 6-step ~25 s, Pika 12-step ~44 s)
 H3_STYLE_MODELS = {"h3", "h3full"}
-STYLE_SKIPPED = "the style picture only works with Anima models and H3 · Pika / 20 steps, so it was skipped"
+STYLE_SKIPPED = "the style picture only works with the Anima models, MOSS · Base and H3 · Pika / 20 steps, so it was skipped"
+# SnapRef Moss v4 (0ppxnhximxr/SnapRef-Moss-v4, custom_nodes/ComfyUI-SnapRef-Moss; setup/snapref-moss-test.py,
+# outputs/snapref-moss-2026-12-24): character and style pictures on the MOSS models, its own adapter and node next to
+# the Anima SnapRef. Made for MOSS-Image Base, but the few-step SFT / PornMaster / Kromoss recipes keep characters too.
+# New compared with Anima: up to six different (user's call 2026-12-25; 5-6 can be iffy) characters, and a character plus a style picture in one image (Mix).
+# Tested 2026-12-25: faces are right up to 6 people, outfits swap from 3 on unless the prompt names each person's
+# outfit (then right in all 26 test pictures with 3-6 people). Style does next to nothing at 4 or 8 steps (and far
+# above its normal strength it copies the picture's clothes), so it is only offered on MOSS Base, always at 28 steps.
+MOSS_FAMILIES = {"moss", "kromoss"}
+SNAPREF_MOSS_ADAPTER = "snapref_moss_v4.safetensors"
+MOSS_BASE = "moss_image_base_fp16.safetensors"
+MOSS_NEG = ("text, logo, watermark, signature, blurry face, bad anatomy, extra limbs, malformed hands, duplicate, "
+            "split panels")   # MOSS · Base at full (CFG 4), after the user's own negative
+# style_fit on MOSS Base (28 steps, 2026-12-25), next to a character (at 1.0) or alone: 1.5 is clearly inked and keeps
+# the prompt's scene and clothes, 1.0 is a nudge, 2.0 copied the ink picture's castle and armor in 2 of 3 scenes
+MOSS_STYLE_STRENGTH = {"strong": 1.5, "light": 1.0}
+
+
+def supports_character(model):
+    return model in ALL_MODELS and ALL_MODELS[model][1] in {"anima"} | MOSS_FAMILIES
 
 
 def supports_style(model):
-    return model in ALL_MODELS and (ALL_MODELS[model][1] == "anima" or model in H3_STYLE_MODELS)
+    return model in ALL_MODELS and (ALL_MODELS[model][1] == "anima" or model == "mossbase" or model in H3_STYLE_MODELS)
+
+
+def supports_both(model):
+    """A character and a style picture in one image: only SnapRef Moss was trained on that."""
+    return model == "mossbase"
+
+
+def moss_full(p):
+    """MOSS Base's 28-step recipe: at full quality, and always with a style picture (4 steps hardly show the style)."""
+    return p.get("model") == "mossbase" and (p.get("quality") == "full" or bool(p.get("style")))
 
 
 def h3_style_steps(p):
     """Steps of an /imagine H3 style transfer: 6 (Pika) at fast, 12 (Pika res_multistep/beta) for anything more.
     All render at ~2 MP, so hi-res means the 12-step pass too."""
     return 12 if (p["quality"] != "fast" or p["model"] == "h3full" or p.get("style_fit") == "strong") else 6
-# /imagine picture_2 / picture_3: more pictures for the SnapRef node's image_2 / image_3 (the same character from
+# /imagine picture_2 to picture_6: more pictures for the SnapRef node's image_2 / image_3 (the same character from
 # other angles, or more pictures in the same style); stored as params["picture_2"] / ["picture_3"]
-EXTRA_PICTURES = ("picture_2", "picture_3")
+EXTRA_PICTURES = ("picture_2", "picture_3", "picture_4", "picture_5", "picture_6")
+ANIMA_PICTURES_MAX = "the Anima models take 3 pictures at most, so the rest were skipped"
 # /imagine pictures: what picture_2 / picture_3 are -> (choice name, SnapRef multi_layout). Tested 2026-11-29
 # (outputs/snapref-multi-2026-11-29): two different characters fed "separate" bleed into each other (the boy got the
 # girl's uniform and hair clip); "stitch" (side by side in one reference, the node's documented way) keeps both.
 # Since 2026-12-16 "group" = SnapRef v3 two_characters ("two"); the older side-by-side stitch stays as "stitch".
 PICTURE_LAYOUTS = {"same": ("same character (other angles) or same style (default)", "separate"),
-                   "group": ("2 different characters (v3): prompt = 1girl, 1boy / 2girls etc. + only the scene", "two"),
+                   "group": ("different characters (MOSS up to 6, Anima 2): one per picture; say who is where and their outfit", "two"),
                    "stitch": ("different characters side by side (older; sometimes better for furry pairs)",
                               "stitch")}
 # SnapRef "strength (log)" for style mode: 0 = as trained (set from the 2026-11-29 multi-picture test)
@@ -246,11 +282,12 @@ STYLE_STRENGTH = 0.0
 # Since 2026-12-16 (user's call after outputs/snapref-v3-2026-12-16): "stronger" is the Anima default (bot.py stores
 # it on every new Anima style job), "lighter" = SnapRef v3 style mode. A job without style_fit (made before) keeps
 # the old subtle v2s, so Again repeats it. H3 style: "stronger" = 12 steps, its default stays 6 (lighter = 6).
-STYLE_FITS = {"strong": ("stronger (Anima default, ~1.5x slower; H3: 12 steps), may borrow bits of its character",
+STYLE_FITS = {"strong": ("stronger (Anima + MOSS default; Anima ~1.5x slower; H3: 12 steps), may borrow bits of its character",
                          "strong"),
-              "light": ("lighter: SnapRef v3, a light nudge toward the picture's look, faster", "light")}
+              "light": ("lighter: a light nudge toward the picture's look (faster on Anima)", "light")}
 STYLE_GUIDANCE = {"fast": 9.0, "hires": 9.0, "full": 12.0}
-CHAR_AND_STYLE_CONFLICT = "SnapRef can't combine a character picture and a style picture in one image yet, so the style picture was skipped"
+CHAR_AND_STYLE_CONFLICT = ("a character and a style picture together only work with MOSS · Base, so the style picture "
+                           "was skipped")
 VIDEO_SHAPES = {"landscape": (864, 480), "portrait": (480, 864)}
 VIDEO_FRAMES = {5: 124, 10: 243, 20: 481}
 # /video seconds 20 (owner only, user's call 2026-12-07): MiniMaxH3ContextWindows, 124-frame windows, 39 overlap,
@@ -370,6 +407,31 @@ def image_magic(p, pictures=False):
     return IMAGE_MAGIC[ALL_MODELS[p["model"]][1]]
 
 
+def moss_pictures(g, p):
+    """Put SnapRef Moss (after the LoRAs) into a MOSS graph for the job's character / style pictures. The node reads
+    the pictures from ComfyUI's input folder itself. picture_2 to picture_6 belong to the character if there is one."""
+    extra = [p[k] for k in EXTRA_PICTURES if p.get(k)]
+    chars = [p["character"], *extra] if p.get("character") else []
+    styles = ([p["style"]] + ([] if chars else extra)) if p.get("style") and supports_style(p["model"]) else []
+    if not chars and not styles:
+        return
+    head = g["slg" if "slg" in g else "sampler"]["inputs"]  # skip-layer guidance goes after SnapRef, as in its workflow
+    style = MOSS_STYLE_STRENGTH.get(p.get("style_fit"), MOSS_STYLE_STRENGTH["strong"]) if styles else 1.0
+    inputs = {"model": head["model"], "vae": ["vae", 0], "adapter": SNAPREF_MOSS_ADAPTER,
+              # the node's Style mode ignores style_strength, so a style picture alone goes through strength
+              "strength": 1.0 if chars else style, "fidelity": 1.0, "style_share": -1.0,
+              "character_strength": 1.0, "style_strength": style if chars else 1.0,
+              "mode": "Mix" if chars and styles else "Character" if chars else "Style",
+              # several character pictures: one person each, or more views of the same one
+              "multi_character": len(chars) > 1 and p.get("ref_layout") in ("two", "stitch")}
+    if chars and styles:
+        inputs["mix_roles"] = ",".join(["char"] * len(chars) + ["style"] * (8 - len(chars)))
+    for i, name in enumerate(chars + styles, 1):
+        inputs[f"reference_{i}"] = name
+    g["snapref"] = {"class_type": "SnapRefMoss", "inputs": inputs}
+    head["model"] = ["snapref", 0]
+
+
 def image(p, anima_prefix=""):
     """p: model, prompt, negative, shape, quality, rating, seed, and for edits refs ([{file, size}], the ComfyUI input
     names and (w, h) of 1-6 pictures), for Anima optionally character (ComfyUI input name of a character picture)
@@ -379,7 +441,7 @@ def image(p, anima_prefix=""):
     hires = quality == "hires"
     refs = p.get("refs") or []
     notes = []
-    if p.get("character") and family != "anima":  # e.g. the model menu under a result switched away from Anima
+    if p.get("character") and not supports_character(p["model"]):  # e.g. the model menu under a result switched away
         notes.append(CHARACTER_SKIPPED)
     if p.get("style") and not supports_style(p["model"]):
         notes.append(STYLE_SKIPPED)
@@ -532,6 +594,9 @@ def image(p, anima_prefix=""):
             key = "character" if p.get("character") else "style"
             adapter = (p.get("char_adapter") or CHARACTER_ADAPTER) if key == "character" else "style"
             extra = [p[k] for k in EXTRA_PICTURES if p.get(k)]
+            if len(extra) > 2:
+                notes.append(ANIMA_PICTURES_MAX)
+                extra = extra[:2]
             layout = p.get("ref_layout") or "separate"
             two = key == "character" and layout == "two" and bool(extra)
             if two and len(extra) > 1:  # v3 reads two characters at most: three go side by side
@@ -584,6 +649,15 @@ def image(p, anima_prefix=""):
                     g[k]["inputs"]["model"] = ["snapref", 0]
     elif family == "krea":
         g = mw.image_graph(unet, *KREA, prompt, "", 8, 1.0, "er_sde", hires=(8, 0.3, "pixel") if hires else None)
+    elif moss_full(p):  # SnapRef Moss's own recipe: 28 steps, CFG 4, skip-layer guidance
+        g = mw.image_graph(unet, *MOSS, prompt, ", ".join(filter(None, [negative, MOSS_NEG])), 28, 4.0, "euler",
+                           slg="22")
+        g["slg"]["inputs"]["end_percent"] = 1.0
+        negative = ""  # used, so no "ignored" note below
+        if lora:
+            g["lora_x"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+                "model": ["unet", 0], "lora_name": lora[1], "strength_model": lora[2]}}
+            g["slg"]["inputs"]["model"] = ["lora_x", 0]
     elif family == "moss":
         g = mw.image_graph(unet, *MOSS, prompt, "", 4, 1.0, "euler",
                            lora=("moss_image_sft_4step_v2.0.safetensors", 1.0))
@@ -594,6 +668,8 @@ def image(p, anima_prefix=""):
     else:
         g = mw.image_graph(unet, *MOSS, prompt, "", 8, 1.0, "euler",
                            lora=("kromoss_8step_dmd2_lora.safetensors", 1.0))
+    if family in MOSS_FAMILIES:
+        moss_pictures(g, p)
     if hires and family in ("moss", "kromoss"):
         notes.append("MOSS models have no hi-res mode, so this is the standard render")
     elif negative and not (family == "anima" and quality == "full"):

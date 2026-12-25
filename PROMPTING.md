@@ -87,13 +87,21 @@ and may copy held props. Pose words like "looking up" are weaker on both.
 - **Kroma v0.3.1:** the card has no prompt notes. Its teacher model was trained on booru and e621 tags, so tags
   probably work too.
 
-## MOSS SFT and Kromoss: `/imagine`
+## MOSS SFT, Base and Kromoss: `/imagine`
 
 - Natural language, tags (order: quality → score → meta → year → character → series → artist → general) or a
   JSON layout (experimental) are all accepted. English is best.
 - **Text in images:** put it in quotes in a sentence. `\n` or real line breaks control line layout.
 - The guide's negative is `nsfw, worst quality, bad anatomy, watermark, jpeg artifact`, but the bot's 4/8-step
-  LoRAs run at CFG 1, so no negative prompt applies.
+  LoRAs run at CFG 1, so no negative prompt applies (MOSS · Base at `full` runs CFG 4 and uses it).
+- **With a `character` picture** (SnapRef Moss v4, best on MOSS · Base): plain sentences about the scene; looks and outfit
+  come from the picture. Name the medium and the head count ("An anime illustration of one young woman alone in…"), then the
+  framing, action, place and light. For furry characters say what they are ("one anthropomorphic fox man").
+- **Several characters (up to 6):** give the count, then for each one a place, who they are, **their outfit** and an action
+  ("on the far left, a silver-haired woman in a navy military coat dress and red scarf, waving…"). Naming the outfits is what
+  stops clothes from swapping (from 3 people on); picture order doesn't place anyone.
+- **With a `style` picture** (MOSS · Base only, always the 28-step recipe): describe the subject, clothes and setting; the
+  picture only gives the look.
 
 ## MiniMax H3 images and edits (`/imagine` and `/edit`: `h3`, `h3full`, `h3chroma`, `h3image`)
 

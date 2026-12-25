@@ -217,9 +217,18 @@ def describe(job):
         have = {k for k, _, _ in job.uploads} | {k for k in ("character", "style", *graphs.EXTRA_PICTURES)
                                                  if p.get(k)}
         n = 1 + sum(k in have for k in graphs.EXTRA_PICTURES)
+        n = min(n, 3) if family == "anima" else n
         pics = f"{n} pictures" if n > 1 else "picture"
         ref = ""
-        if family == "anima" and "character" in have:
+        if family in graphs.MOSS_FAMILIES and not graphs.supports_style(p["model"]):
+            have -= {"style"}
+        if family in graphs.MOSS_FAMILIES and have & {"character", "style"}:
+            several = n > 1 and p.get("ref_layout") in ("two", "stitch")
+            what = (f"{n} characters from pictures" if several else f"character from {pics}") if "character" in have \
+                else f"style from {pics}"
+            both = " + style picture" if {"character", "style"} <= have else ""
+            ref = f" · {what}{both}{' (lighter style)' if 'style' in have and p.get('style_fit') == 'light' else ''}"
+        elif family == "anima" and "character" in have:
             layout = p.get("ref_layout")
             two = layout == "two" and n == 2
             side = n > 1 and (layout == "stitch" or (layout == "two" and n > 2))
@@ -1575,15 +1584,18 @@ EDIT_LORA_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in graphs.
 
 @bot.tree.command(description="Make an image. Optional: model, shape, quality, character or style picture, lora, seed")
 @app_commands.describe(prompt="What to draw. Anima models like danbooru tags; Krea 2 and MOSS like plain sentences.",
-                       character="Anima only: a character to draw (looks + outfit). Prompt = just the scene. Fast "
-                                 "~10 s",
-                       character_fit="How to follow the character picture (default SnapRef v3: looks + exact outfit)",
-                       style="Anima or H3 (Pika/20-step): copy this picture's art style. Prompt = subject + scene",
-                       style_fit="With style: Anima stronger (default) or lighter (faster). H3: stronger = 12 steps",
+                       character="Anima / MOSS: a character to draw (looks + outfit). Prompt = just the scene. "
+                                 "Best: MOSS Base",
+                       character_fit="Anima only: how to follow the picture (default SnapRef v3: looks + exact outfit)",
+                       style="Copy this picture's art style: Anima, H3 or MOSS Base (~1 min; also with character)",
+                       style_fit="With style: stronger (default on Anima + MOSS) or lighter. H3: stronger = 12 steps",
                        picture_2="More of the same character (other angle, close-up) or the same style. Needs "
                                  "character/style",
                        picture_3="A third picture of the same character or style",
-                       pictures="With picture_2/3: same character (default) or 2 different characters (v3)",
+                       picture_4="A fourth picture (MOSS only)",
+                       picture_5="A fifth picture (MOSS only; 5-6 different characters can be iffy)",
+                       picture_6="A sixth picture (MOSS only; 5-6 different characters can be iffy)",
+                       pictures="With picture_2-6: same character (default) or different ones (MOSS 6, Anima 2)",
                        model="Empty = the loaded one (no wait). Anima: anime/furry. Krea 2, Qwen 2.1: realistic. "
                              "MOSS: text",
                        shape="Image shape (default square)",
@@ -1605,13 +1617,12 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
                   character: discord.Attachment | None = None, character_fit: str | None = None,
                   style: discord.Attachment | None = None, style_fit: str | None = None,
                   picture_2: discord.Attachment | None = None,
-                  picture_3: discord.Attachment | None = None, pictures: str | None = None,
+                  picture_3: discord.Attachment | None = None,
+                  picture_4: discord.Attachment | None = None,
+                  picture_5: discord.Attachment | None = None,
+                  picture_6: discord.Attachment | None = None, pictures: str | None = None,
                   lora: str | None = None, magic_prompt: bool | None = None,
                   seed: app_commands.Range[int, 0, 2 ** 32 - 1] | None = None):
-    if character and style:
-        return await answer(interaction, "A `character` picture and a `style` picture can't go in the same image "
-                                         "(SnapRef was never trained on both) — pick one. Put more pictures of the "
-                                         "same character or style in `picture_2` / `picture_3`.")
     # model is optional and defaults to whatever is loaded, so people who don't care don't trigger a reload
     # (switching models costs 15-35 s of disk reads, and 45% of jobs used to switch)
     ack = ""
@@ -1622,8 +1633,11 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
         return await answer(interaction, f"I don't know the quality \"{clip(picked_quality, 40)}\". Pick one from the "
                                          "`quality` list.")
 
-    def is_anima(m):
-        return m in models and models[m][1] == "anima"
+    def takes_pictures(m):
+        """Can this model use the attached character / style pictures?"""
+        if character:
+            return m in models and (graphs.supports_both(m) if style else graphs.supports_character(m))
+        return m in models and models[m][1] == "anima"  # style alone: Anima is the quick one, the others on request
 
     if model is None and quality in graphs.OWNER_QUALITIES:
         model = "h3image"
@@ -1633,19 +1647,22 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
         loaded = model in models  # a DM-only model loaded by a DM job isn't offered in the server
         if not loaded:
             model = DEFAULTS.get("model", "animaika")
-        if (character or style) and not is_anima(model):
-            # a character or style picture needs an Anima model: the default one if it is Anima, else animaika
+        if (character or style) and not takes_pictures(model):
+            # a character picture needs an Anima or MOSS model: the default one if it fits, else animaika
+            # (both pictures: MOSS Base)
             default = DEFAULTS.get("model", "animaika")
-            model, loaded = (default if is_anima(default) else "animaika"), False
+            model = default if takes_pictures(default) else "mossbase" if character and style else "animaika"
+            loaded = False
         # Discord hides optional options under "+N optional", so say what there is
         which = ", the one that's loaded" if loaded else ""
-        if (character or style) and not loaded and is_anima(model):
-            which = (" (a character picture needs an Anima model)" if character
+        if (character or style) and not loaded and takes_pictures(model):
+            which = (" (character + style together needs it)" if character and style
+                     else " (a character picture needs an Anima or MOSS model)" if character
                      else " (fast default for style; pick H3 · Pika for full style transfer)")
         hint = f" ({graphs.IMAGINE_HINTS[model]})" if model in graphs.IMAGINE_HINTS else ""
         ack = (f"\nModel: **{models[model][0]}**{which}{hint}.\n-# Optional: `model`, `shape` "
                "(portrait, landscape, tall, wide), `quality` (full, hi-res), `negative`, `rating`, `character` "
-               "(+ `character_fit`) or `style` (+ `picture_2`, `picture_3`), "
+               "(+ `character_fit`) or `style` (+ `picture_2` to `picture_6`), "
                "`lora`, `magic_prompt`, `seed`. The menus under the result switch model or shape too.")
     elif model not in models:
         # the list is autocomplete, so Discord lets people type anything: accept a model's name as well as its key
@@ -1653,6 +1670,10 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
                      None)
         if model is None:
             return await answer(interaction, "I don't know that model. Pick one from the `model` list.")
+    if character and style and not graphs.supports_both(model):
+        return await answer(interaction, "A `character` picture and a `style` picture only go in the same image with "
+                                         "**MOSS · Base**. Pick that model, or leave out one of the two. More pictures "
+                                         "of the same character or style go in `picture_2` to `picture_6`.")
     rating = rating or DEFAULTS.get("anima_rating", "safe")
     params = {"prompt": prompt, "model": model, "shape": shape, "quality": quality, "negative": negative,
               "rating": rating, "seed": seed, "lora": lora}
@@ -1663,10 +1684,10 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
         ack += f"\n-# `magic_prompt` was skipped: {why}." if why else ""
     uploads = []
     main = "character" if character else "style"
-    extras = [a for a in (picture_2, picture_3) if a]
+    extras = [a for a in (picture_2, picture_3, picture_4, picture_5, picture_6) if a]
     if character or style:
         skipped = graphs.CHARACTER_SKIPPED if character else graphs.STYLE_SKIPPED
-        ok_model = is_anima(model) if character else graphs.supports_style(model)
+        ok_model = graphs.supports_character(model) if character else graphs.supports_style(model)
         if not ok_model:
             ack += f"\n-# {skipped[0].upper()}{skipped[1:]}."
         elif not refusal(interaction, "image"):
@@ -1674,15 +1695,22 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
             await interaction.response.defer(ephemeral=True, thinking=True)
             h3_style = bool(style and model in graphs.H3_STYLE_MODELS)
             if h3_style and extras:
-                ack += "\n-# H3 style transfer uses one style picture, so `picture_2` / `picture_3` were skipped."
+                ack += "\n-# H3 style transfer uses one style picture, so `picture_2` to `picture_6` were skipped."
                 extras = []
+            if len(extras) > 2 and models[model][1] == "anima":
+                ack += f"\n-# {graphs.ANIMA_PICTURES_MAX[0].upper()}{graphs.ANIMA_PICTURES_MAX[1:]}."
+                extras = extras[:2]
+            if style and graphs.supports_both(model) and quality != "full":
+                params["quality"] = "full"  # stored, so the time estimate and Again fit
+                ack += "\n-# A style picture on MOSS · Base always runs at `full` (28 steps, ~1 min); fewer steps barely show it."
             # extras fill picture_2 first, whichever of the two options they came in
-            for key, a in ((main, character or style), *zip(graphs.EXTRA_PICTURES, extras)):
+            both = [("style", style)] if character and style else []
+            for key, a in ((main, character or style), *zip(graphs.EXTRA_PICTURES, extras), *both):
                 try:
                     _, data = await read_attachment(a, ("image",))
                     png, _ = await asyncio.to_thread(media.image, data)
                 except media.MediaError as e:
-                    return await answer(interaction, f"The {main} picture {e}" if key == main else
+                    return await answer(interaction, f"The {key} picture {e}" if key in (main, "style") else
                                         f"`{a.filename}` {e}")
                 uploads.append((key, file_name(a, ".png"), png))
             if character:
@@ -1698,13 +1726,17 @@ async def imagine(interaction: discord.Interaction, prompt: app_commands.Range[s
                     # side by side: v2a (the clean one in the 2026-12-16 test) unless a character_fit was picked
                     if pictures == "stitch" and not character_fit:
                         params["char_adapter"] = graphs.SNAPREF_STITCH_ADAPTER
+                if style:  # MOSS Base only (checked above)
+                    params["style_fit"] = graphs.STYLE_FITS[style_fit or "strong"][1]
+                if character_fit and models[model][1] in graphs.MOSS_FAMILIES:
+                    ack += "\n-# `character_fit` is for the Anima models; MOSS always keeps the looks and outfit."
             elif h3_style:  # H3: stronger = 12 steps, the default stays 6
                 if style_fit == "strong":
                     params["style_fit"] = "strong"
             else:  # Anima: stronger by default since 2026-12-16 (stored, so Again keeps it); lighter = SnapRef v3
                 params["style_fit"] = graphs.STYLE_FITS[style_fit or "strong"][1]
     elif extras:
-        ack += "\n-# `picture_2` / `picture_3` add to a `character` or `style` picture, so they were ignored."
+        ack += "\n-# `picture_2` to `picture_6` add to a `character` or `style` picture, so they were ignored."
     if style_fit and not style:
         ack += "\n-# `style_fit` only matters with a `style` picture, so it was ignored."
     if pictures in ("group", "stitch") and not (character and extras):
@@ -2491,21 +2523,19 @@ def help_text(channel, topic=None):
             "`lora` adds an extra look to the model its name mentions.")
     if topic == "pictures":
         return (
-            "**Character picture** (`/imagine character`, Anima models): add a picture of a character and write only "
-            "the scene (`1girl, solo, sitting in a cafe, rain outside`). The bot keeps their looks and outfit; no name "
-            "or outfit tags needed. fast ~10 s, full ~30 s. Pose words like \"looking up\" are weaker.\n"
-            "- `character_fit`: **v3** (default) keeps the looks and the exact outfit; **loose** lets the outfit "
-            "change to suit the scene; the two **art style from model/prompt** choices don't copy the picture's art "
-            "style, so add style or artist tags.\n"
-            "- `picture_2` / `picture_3` add other views of the same character, ~2-4 s each.\n"
-            "- **Two different characters**: one per picture (`character` + `picture_2`), set `pictures` to *2 "
-            "different characters*, and write the scene with a people tag (`1girl, 1boy, walking side by side, park`). "
-            "Outfits can sometimes swap. If they blend (more often with furry pairs), try *side by side* (also for "
-            "three characters; say who is where).\n\n"
-            "**Style picture** (`/imagine style`, Anima or H3): copies a picture's art style while you write the "
-            "subject and scene. Can't be combined with `character`.\n"
-            "- On **Anima** it's a nudge: `style_fit` **stronger** (default, ~15 s) may borrow bits of the picture's "
-            "character, **lighter** (~10 s) is gentler; `picture_2` / `picture_3` add more examples.\n"
+            "**Character picture** (`/imagine character`, Anima or MOSS): add a picture of a character and write only the "
+            "scene; looks and outfit come from the picture. More pictures: `picture_2` to `picture_6`.\n"
+            "- **MOSS · Base** is the best at it (~10 s; full = 28 steps, ~1 min): plain sentences (`An anime illustration "
+            "of one young woman in a cafe, holding a cup`). **MOSS · PornMaster** also works well.\n"
+            "- **Anima**: tags (`1girl, solo, sitting, cafe`), ~10 s. `character_fit` **loose** lets the outfit change; "
+            "the **art style from model/prompt** choices don't copy the picture's art style.\n"
+            "- **Different characters**: one per picture, set `pictures` to *different characters*. MOSS takes 6 (5-6 can be iffy): give the "
+            "count, then each one's place *and outfit*, or clothes swap (`exactly three characters: on the left a woman in a "
+            "navy coat, in the middle a fox man in a green cape, …`). Anima takes 2 (`1girl, 1boy, walking`); if they "
+            "blend, try *side by side*.\n\n"
+            "**Style picture** (`/imagine style`): copies a picture's art style while you write the subject and scene.\n"
+            "- On **Anima** it's a nudge; `style_fit` **stronger** (default) may borrow bits of the picture's character.\n"
+            "- **MOSS · Base** takes it **together with `character`**: `stronger` (default) shows clearly, ~1 min (always `full`).\n"
             "- For a full style transfer at about 2 MP pick **H3 · Pika** (~25 s), or **H3 · 20 steps** / "
             "`quality: full` / `style_fit: stronger` (~45 s, 12 steps). One picture.")
     if topic == "edit":

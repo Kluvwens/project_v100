@@ -794,6 +794,56 @@ async def main():
        and "style_fit" not in p_h3 and p_h3s.get("style_fit") == "strong"
        and G.h3_style_steps({**p_h3, "quality": "fast"}) == 6)
 
+    # SnapRef Moss v4 (2026-12-24): character / style pictures on the MOSS models
+    mp = {"model": "moss", "prompt": "a cafe", "shape": "portrait", "quality": "fast", "negative": "", "seed": 1}
+    m_c, mn_c = G.image({**mp, "character": "a.png", "picture_2": "b.png"})
+    mi = m_c["snapref"]["inputs"]
+    ok("MOSS character: SnapRef Moss after the 4-step LoRA, picture_2 = more views of the same character",
+       mn_c is None and m_c["snapref"]["class_type"] == "SnapRefMoss" and mi["mode"] == "Character"
+       and mi["model"] == ["lora", 0] and m_c["sampler"]["inputs"]["model"] == ["snapref", 0]
+       and (mi["reference_1"], mi["reference_2"]) == ("a.png", "b.png") and mi["multi_character"] is False)
+    m_g, _ = G.image({**mp, "model": "pornmaster", "lora": "rdbt", "character": "a.png", "picture_2": "b.png",
+                      "picture_3": "c.png", "picture_4": "d.png", "picture_5": "e.png", "picture_6": "f.png",
+                      "ref_layout": "two"})
+    ok("MOSS group: six different characters, style LoRA kept",
+       m_g["snapref"]["inputs"]["multi_character"] is True and m_g["snapref"]["inputs"]["reference_6"] == "f.png"
+       and "lora_x" in m_g)
+    a_4, an_4 = G.image({**mp, "model": "animaika", "rating": "safe", "character": "a.png", "picture_2": "b.png",
+                         "picture_3": "c.png", "picture_4": "d.png", "picture_6": "f.png"})
+    ok("Anima takes three pictures: the rest are skipped with a note",
+       "refimg3" in a_4 and "refimg4" not in a_4 and G.ANIMA_PICTURES_MAX in an_4)
+    m_m, mn_m = G.image({**mp, "model": "mossbase", "character": "a.png", "picture_2": "b.png", "style": "s.png", "style_fit": "light"})
+    mi = m_m["snapref"]["inputs"]
+    ok("MOSS character + style = Mix; the style card comes after the character cards; lighter = 0.6",
+       mn_m is None and mi["mode"] == "Mix" and mi["reference_3"] == "s.png"
+       and mi["mix_roles"].split(",")[:3] == ["char", "char", "style"]
+       and mi["style_strength"] == G.MOSS_STYLE_STRENGTH["light"])
+    m_s, _ = G.image({**mp, "model": "mossbase", "style": "s.png", "picture_2": "t.png"})
+    ok("MOSS Base style: Style mode, extra pictures are more style examples, 28 steps even at fast",
+       m_s["snapref"]["inputs"]["mode"] == "Style"
+       and m_s["snapref"]["inputs"]["strength"] == G.MOSS_STYLE_STRENGTH["strong"] == 1.5 and m_s["snapref"]["inputs"]["reference_2"] == "t.png"
+       and m_s["sampler"]["inputs"]["steps"] == 28 and G.quality_text({**mp, "model": "mossbase", "style": "s.png"}) == "full")
+    m_k, mn_k = G.image({**mp, "model": "kromoss", "style": "s.png", "picture_2": "t.png"})
+    ok("style on the few-step MOSS models is skipped with a note", "snapref" not in m_k and G.STYLE_SKIPPED in mn_k)
+    m_f, mn_f = G.image({**mp, "model": "mossbase", "quality": "full", "negative": "hat", "character": "a.png"})
+    ok("MOSS Base full = 28 steps CFG 4 with the negative, SnapRef before skip-layer guidance",
+       mn_f is None and m_f["sampler"]["inputs"]["steps"] == 28 and m_f["sampler"]["inputs"]["cfg"] == 4.0
+       and m_f["neg"]["inputs"]["text"].startswith("hat, ") and m_f["slg"]["inputs"]["model"] == ["snapref", 0]
+       and m_f["snapref"]["inputs"]["model"] == ["unet", 0] and m_f["sampler"]["inputs"]["model"] == ["slg", 0])
+    ok("MOSS without pictures has no SnapRef node", "snapref" not in G.image(mp)[0])
+    mj = make_job(69)
+    mj.params.update(model="mossbase", character="a.png", picture_2="b.png", style="s.png", ref_layout="two")
+    ok("describe(): MOSS shows the characters and the style picture",
+       "2 characters from pictures + style picture" in bot.describe(mj))
+    p_mb = await imagine_params(model="mossbase", character="PIC", style="PIC", picture_2="PIC", picture_4="PIC",
+                                pictures="group")
+    p_ms = await imagine_params(model="moss", character="PIC", style="PIC")
+    p_none = await imagine_params(character="PIC", style="PIC")
+    p_ab = await imagine_params(model="animaika", character="PIC", style="PIC")
+    ok("/imagine character + style: fine on MOSS Base at full (also picked when no model is given), else refused",
+       p_mb.get("model") == "mossbase" and p_mb.get("quality") == "full" and p_mb.get("ref_layout") == "two" and p_mb.get("style_fit") == "strong"
+       and p_none.get("model") == "mossbase" and p_ab == {} and p_ms == {})
+
     for tp in (discord.ChannelType.text, discord.ChannelType.private):
         a = interaction_for()
         a.channel.type = tp
